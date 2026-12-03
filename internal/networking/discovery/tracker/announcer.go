@@ -112,10 +112,15 @@ func newAnnouncerFromProviders(providers []provider, infoHash [20]byte, peerID i
 
 func parseProviders(providerURLs []string) ([]provider, error) {
 	providers := make([]provider, len(providerURLs))
+	originCounts := make(map[string]int)
 	for index, raw := range providerURLs {
 		parsed, err := parseProvider(raw)
 		if err != nil {
 			return nil, fmt.Errorf("tracker provider %d: %w", index+1, err)
+		}
+		originCounts[parsed.display]++
+		if count := originCounts[parsed.display]; count > 1 {
+			parsed.display += " #" + strconv.Itoa(count)
 		}
 		providers[index] = parsed
 	}
@@ -273,9 +278,8 @@ func parseProvider(raw string) (provider, error) {
 	if err := validateHTTPProviderQuery(parsed.RawQuery); err != nil {
 		return provider{}, err
 	}
-	displayURL := *parsed
-	displayURL.RawQuery = ""
-	displayURL.ForceQuery = false
+	// 私有 Tracker 的路径和查询参数都可能包含访问密钥。
+	displayURL := url.URL{Scheme: parsed.Scheme, Host: parsed.Host}
 	scopeURL := *parsed
 	if query, err := url.ParseQuery(scopeURL.RawQuery); err == nil {
 		scopeURL.RawQuery = query.Encode()

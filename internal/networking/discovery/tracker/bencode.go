@@ -93,7 +93,8 @@ func parseHTTPAnnounceResponse(packet []byte) (announceResponse, error) {
 		return announceResponse{}, errors.New("HTTP tracker response has a malformed compact peer list")
 	}
 	if failureSet {
-		return announceResponse{}, errors.New("tracker returned an error: " + string(failure))
+		// Tracker 的错误正文可能回显含密钥的请求 URL。
+		return announceResponse{}, errors.New("tracker rejected the announce request")
 	}
 	if !intervalSet || interval <= 0 || interval > math.MaxUint32 {
 		return announceResponse{}, errors.New("HTTP tracker interval is missing or invalid")

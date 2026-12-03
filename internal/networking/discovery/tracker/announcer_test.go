@@ -5,6 +5,19 @@ import (
 	"time"
 )
 
+func TestPrivateTrackerDisplay(t *testing.T) {
+	urls := []string{"https://example.org:8080/secret/announce?token=private", "https://example.org:8080/other"}
+	providers, err := parseProviders(urls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"https://example.org:8080", "https://example.org:8080 #2"} {
+		if providers[i].display != want || providers[i].announceURL.String() != urls[i] {
+			t.Errorf("provider %d display or announce URL is incorrect", i)
+		}
+	}
+}
+
 func TestEffectiveAnnounceInterval(t *testing.T) {
 	tests := []struct {
 		name      string
