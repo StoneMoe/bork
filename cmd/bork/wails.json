@@ -3,6 +3,9 @@
   "name": "bork",
   "outputfilename": "bork",
   "build:dir": "../../build",
+  "postBuildHooks": {
+    "windows/*": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../../scripts/check-windows-runtime.ps1 ${bin}"
+  },
   "wailsjsdir": "../../build",
   "frontend:dir": "../../frontend",
   "frontend:install": "npm ci",
