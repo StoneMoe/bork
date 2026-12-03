@@ -174,7 +174,8 @@ func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
 		},
 	}
 	client.sendDiscoveryProbes(now)
-	if client.trackerSweepAttempts != 1 || client.trackerSweepPackets != uint64(trackerPortSweepRadius)*2 {
+	client.sendTrackerPortSweep(netip.MustParseAddrPort("198.51.100.30:40000"), now)
+	if client.trackerSweepAttempts != 1 || client.trackerSweepPackets != 0 {
 		t.Fatalf("tracker sweep counters = %d attempts, %d packets", client.trackerSweepAttempts, client.trackerSweepPackets)
 	}
 	remembered := client.discoveredAddresses[address]
@@ -183,7 +184,7 @@ func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
 		t.Fatal("tracker sweep repeated before discovery backoff elapsed")
 	}
 	client.sendDiscoveryProbes(remembered.nextProbe)
-	if client.trackerSweepAttempts != 2 || client.trackerSweepPackets != uint64(trackerPortSweepRadius)*4 {
+	if client.trackerSweepAttempts != 2 || client.trackerSweepPackets != 0 {
 		t.Fatalf("repeated tracker sweep counters = %d attempts, %d packets", client.trackerSweepAttempts, client.trackerSweepPackets)
 	}
 }

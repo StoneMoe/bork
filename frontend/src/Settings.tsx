@@ -475,7 +475,7 @@ export default function Settings(props: SettingsProps) {
           <div class="diagnostic-section">
             <div class="diagnostic-heading"><span>{t("UDP 打洞探测")}</span></div>
             <code class="diagnostic-value">
-              {t("已执行 {attempts} 轮端口预测，共发送 {packets} 个预测探测包", {
+              {t("已尝试 {attempts} 轮端口预测，{packets} 个探测包已进入发送队列", {
                 attempts: (connectivity()?.trackerSweepAttempts || 0).toLocaleString(locale()),
                 packets: (connectivity()?.trackerSweepPackets || 0).toLocaleString(locale()),
               })}

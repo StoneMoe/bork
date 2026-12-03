@@ -53,7 +53,7 @@ func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 		c.logger.Info("discovered peer candidate", "source", hint.Source, "address", address)
 		c.sendHelloProbe(address)
 		if hint.Source == discovery.SourceTracker {
-			c.sendTrackerPortSweep(address)
+			c.sendTrackerPortSweep(address, now)
 		}
 	}
 	if changed {
@@ -61,16 +61,22 @@ func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 	}
 }
 
-func (c *Client) sendTrackerPortSweep(observed netip.AddrPort) {
+func (c *Client) sendTrackerPortSweep(observed netip.AddrPort, now time.Time) {
+	// 所有 Tracker 候选共用一个额度，普通握手仍可立即进入控制队列。
+	if now.Before(c.nextTrackerSweep) {
+		return
+	}
 	candidates := trackerPortSweepCandidates(observed, trackerPortSweepRadius)
 	if len(candidates) == 0 {
 		return
 	}
 	c.trackerSweepAttempts++
-	c.trackerSweepPackets += uint64(len(candidates))
-	c.logger.Info("probing tracker candidate port window", "address", observed, "radius", trackerPortSweepRadius, "attempt", c.trackerSweepAttempts, "packets", len(candidates))
+	c.nextTrackerSweep = now.Add(discoveryProbeInterval)
 	for _, candidate := range candidates {
-		c.sendHelloProbe(candidate)
+		if err := c.sendPacketOnPath(Path{address: candidate}, c.helloProbePacket, true); err != nil {
+			break
+		}
+		c.trackerSweepPackets++
 	}
 }
 
@@ -325,6 +331,7 @@ func (c *Client) sendSessionHelloOnPath(session *Session, path Path) {
 }
 
 func (c *Client) sendDiscoveryProbes(now time.Time) {
+	previousAttempts := c.trackerSweepAttempts
 	for address, remembered := range c.discoveredAddresses {
 		if discoveryExpired(remembered.expiresAt, now) || c.addressHasSessionPath(address) || now.Before(remembered.nextProbe) {
 			continue
@@ -337,8 +344,11 @@ func (c *Client) sendDiscoveryProbes(now time.Time) {
 		// tracker hint arrives. Repeat the bounded prediction window alongside
 		// the normal backoff probes so both peers eventually overlap in time.
 		if remembered.source == discovery.SourceTracker {
-			c.sendTrackerPortSweep(address)
+			c.sendTrackerPortSweep(address, now)
 		}
+	}
+	if c.trackerSweepAttempts != previousAttempts {
+		c.publishStateChange()
 	}
 }
 

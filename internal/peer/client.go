@@ -65,6 +65,7 @@ type Client struct {
 	admissionKey             [32]byte
 	helloProbePacket         []byte
 	discoveredAddresses      map[netip.AddrPort]discoveredAddress
+	nextTrackerSweep         time.Time
 	trackerSweepAttempts     uint64
 	trackerSweepPackets      uint64
 	remotePeers              map[identity.PeerID]*RemotePeer
