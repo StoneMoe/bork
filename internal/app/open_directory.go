@@ -19,6 +19,7 @@ func openDirectory(path string) error {
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("open log directory: %w", err)
 	}
-	_ = command.Process.Release()
+	// 文件管理器可能保持运行。后台等待能回收子进程，也能让界面立即返回。
+	go command.Wait()
 	return nil
 }
