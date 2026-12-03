@@ -31,6 +31,7 @@ const (
 	// each destination. Probe a small, bounded window around tracker-observed
 	// IPv4 ports so two peers can still establish the first authenticated path.
 	trackerPortSweepRadius = 16
+	maxTrackerSweepRounds  = 3
 
 	likeForLikeMargin = 5
 )
@@ -41,6 +42,7 @@ type discoveredAddress struct {
 	expiresAt     time.Time
 	nextProbe     time.Time
 	probeInterval time.Duration
+	sweepRounds   int // 同一地址的 Tracker 公告只延长有效期，保留已用轮数。
 }
 
 func (c *Client) addDiscoveryHint(hint discovery.Hint) {
@@ -63,7 +65,8 @@ func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 
 func (c *Client) sendTrackerPortSweep(observed netip.AddrPort, now time.Time) {
 	// 所有 Tracker 候选共用一个额度，普通握手仍可立即进入控制队列。
-	if now.Before(c.nextTrackerSweep) {
+	hint := c.discoveredAddresses[observed]
+	if now.Before(c.nextTrackerSweep) || hint.sweepRounds >= maxTrackerSweepRounds {
 		return
 	}
 	candidates := trackerPortSweepCandidates(observed, trackerPortSweepRadius)
@@ -71,6 +74,8 @@ func (c *Client) sendTrackerPortSweep(observed netip.AddrPort, now time.Time) {
 		return
 	}
 	c.trackerSweepAttempts++
+	hint.sweepRounds++
+	c.discoveredAddresses[observed] = hint
 	c.nextTrackerSweep = now.Add(discoveryProbeInterval)
 	for _, candidate := range candidates {
 		if err := c.sendPacketOnPath(Path{address: candidate}, c.helloProbePacket, true); err != nil {

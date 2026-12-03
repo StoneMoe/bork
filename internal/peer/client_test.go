@@ -187,4 +187,14 @@ func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
 	if client.trackerSweepAttempts != 2 || client.trackerSweepPackets != 0 {
 		t.Fatalf("repeated tracker sweep counters = %d attempts, %d packets", client.trackerSweepAttempts, client.trackerSweepPackets)
 	}
+	for range maxTrackerSweepRounds {
+		now = client.discoveredAddresses[address].nextProbe
+		client.addDiscoveryHintAt(discovery.Hint{
+			Address: address, Source: discovery.SourceTracker, ExpiresAt: now.Add(time.Minute),
+		}, now)
+		client.sendDiscoveryProbes(now)
+	}
+	if client.trackerSweepAttempts != maxTrackerSweepRounds {
+		t.Fatalf("refreshed hint triggered %d rounds", client.trackerSweepAttempts)
+	}
 }
