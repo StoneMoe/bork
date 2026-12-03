@@ -13,6 +13,7 @@ const english: Record<string, string> = {
   "已连接 Tracker，等待成员": "Connected to tracker, waiting for members",
   "请确认双方使用完全相同的邀请链接，并尽量使用相同版本的 Bork。": "Confirm that both sides use the exact same invitation link and preferably the same Bork version.",
   "正在连接 Tracker 并搜索局域网成员。": "Connecting to the tracker and searching for members on the local network.",
+  "正在搜索局域网成员。": "Searching for members on the local network.",
   "按键说话设置失败": "Could not configure push to talk",
   "音频设置恢复失败": "Could not restore audio settings",
   "未知错误": "Unknown error",

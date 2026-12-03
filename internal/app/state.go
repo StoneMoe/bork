@@ -114,6 +114,8 @@ type AppSnapshot struct {
 }
 
 type Diagnostics struct {
+	STUNEnabled      bool                      `json:"stunEnabled"`
+	TrackerEnabled   bool                      `json:"trackerEnabled"`
 	LogPath          string                    `json:"logPath,omitempty"`
 	ListenAddress    string                    `json:"listenAddress"`
 	Candidates       []endpoint.Candidate      `json:"candidates"`

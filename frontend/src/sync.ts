@@ -27,6 +27,8 @@ const emptyState = new app.AppSnapshot({
     playbackDevices: [],
   },
   diagnostics: {
+    stunEnabled: false,
+    trackerEnabled: false,
     logPath: "",
     listenAddress: "",
     candidates: [],
