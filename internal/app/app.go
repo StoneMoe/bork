@@ -666,7 +666,7 @@ func (a *App) snapshot() AppSnapshot {
 		}
 		state.Diagnostics = projectDiagnostics(networkSnapshot, peerSnapshot.Connectivity)
 	}
-	state.Diagnostics.LogPath = a.config.LogPath()
+	state.Diagnostics.LogPath = a.config.LogPath
 	state.Diagnostics.STUNEnabled = len(a.config.Network.STUNServers) > 0
 	state.Diagnostics.TrackerEnabled = len(a.config.Network.TrackerURLs) > 0
 	return state

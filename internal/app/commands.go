@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -44,15 +43,10 @@ func (a *App) GetDiagnosticReport() (string, error) {
 
 func (a *App) OpenLogDirectory() error {
 	a.waitForStartup()
-	path := a.config.LogPath()
-	if path == "" {
-		return errors.New("log path is unavailable")
+	if a.config.LogPath == "" {
+		return errors.New("file logging is not enabled")
 	}
-	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create log directory: %w", err)
-	}
-	return openDirectory(directory)
+	return openDirectory(filepath.Dir(a.config.LogPath))
 }
 
 func (a *App) GetSnapshot() AppSnapshot {

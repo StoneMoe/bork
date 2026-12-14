@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -24,6 +25,7 @@ func run(args []string) int {
 	flags := flag.NewFlagSet("bork", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	showVersion := flags.Bool("version", false, "print version and exit")
+	logToFile := flags.Bool("log-file", false, "also write logs to logs/bork.log in the Bork config directory for this run")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -50,13 +52,17 @@ func run(args []string) int {
 		return 2
 	}
 	var handler slog.Handler = slog.NewTextHandler(os.Stderr, nil)
-	logFile, logErr := logging.Open(cfg.LogPath())
-	if logErr != nil {
-		fmt.Fprintf(os.Stderr, "bork: persistent log unavailable: %v\n", logErr)
-	} else {
-		defer logFile.Close()
-		// An invalid Windows console or a failed rotation must not silence the other output.
-		handler = slog.NewMultiHandler(handler, slog.NewTextHandler(logFile, nil))
+	if *logToFile {
+		path := filepath.Join(filepath.Dir(cfg.FilePath), "logs", "bork.log")
+		logFile, err := logging.Open(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bork: persistent log unavailable: %v\n", err)
+		} else {
+			defer logFile.Close()
+			cfg.LogPath = path
+			// An invalid Windows console or a failed rotation must not silence the other output.
+			handler = slog.NewMultiHandler(handler, slog.NewTextHandler(logFile, nil))
+		}
 	}
 	logger := slog.New(handler)
 	logger.Info("application starting", "version", app.BuildVersion, "os", runtime.GOOS, "arch", runtime.GOARCH)

@@ -130,6 +130,7 @@ const english: Record<string, string> = {
   "诊断报告已复制": "Diagnostic report copied",
   "报告包含本机和远端的 IP 地址，请仅与可信的人分享。": "The report includes local and remote IP addresses. Share it only with people you trust.",
   "打开日志目录": "Open log folder",
+  "文件日志默认关闭。需要时请使用 --log-file 启动 Bork。": "File logging is off by default. Start Bork with --log-file to enable it.",
   "日志文件：{path}": "Log file: {path}",
   "本机端点": "Local endpoint",
   "正在打开本机 UDP 端点。": "Opening the local UDP endpoint.",

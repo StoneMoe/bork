@@ -21,6 +21,7 @@ import (
 
 type AppConfig struct {
 	FilePath string        `yaml:"-"`
+	LogPath  string        `yaml:"-"` // Set only when this process opened a log file.
 	Network  NetworkConfig `yaml:"network"`
 }
 
@@ -29,13 +30,6 @@ type NetworkConfig struct {
 	STUNServers []string `yaml:"stun_servers"`
 	TrackerURLs []string `yaml:"tracker_urls"`
 	PortMapping bool     `yaml:"port_mapping"`
-}
-
-func (c AppConfig) LogPath() string {
-	if c.FilePath == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(c.FilePath), "logs", "bork.log")
 }
 
 func LoadAppConfig() (AppConfig, error) {

@@ -1,6 +1,9 @@
 package app
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,8 +12,26 @@ import (
 	"bork/internal/peer"
 )
 
+func TestDiagnosticsWithFileLoggingDisabled(t *testing.T) {
+	dir := t.TempDir()
+	application := NewApp(config.AppConfig{FilePath: filepath.Join(dir, "config.yml")}, nil)
+	close(application.startupDone)
+	if application.snapshot().Diagnostics.LogPath != "" {
+		t.Fatal("diagnostics advertised an inactive log file")
+	}
+	if _, err := application.GetDiagnosticReport(); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.OpenLogDirectory(); err == nil {
+		t.Fatal("log directory opened without file logging")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "logs")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("diagnostics should leave the log directory absent, got %v", err)
+	}
+}
+
 func TestDiagnosticReportOmitsLocalPath(t *testing.T) {
-	application := NewApp(config.AppConfig{FilePath: "/home/private-user/bork/config.yml"}, nil)
+	application := NewApp(config.AppConfig{LogPath: "/home/private-user/bork/logs/bork.log"}, nil)
 	close(application.startupDone)
 	application.lastDiagnostics.PortMappingError = "gateway unavailable"
 	report, err := application.GetDiagnosticReport()

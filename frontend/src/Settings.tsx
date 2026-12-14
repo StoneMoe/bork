@@ -434,14 +434,18 @@ export default function Settings(props: SettingsProps) {
             <button type="button" disabled={props.busy} onClick={() => void copyDiagnostics()}>
               {diagnosticsCopied() ? t("诊断报告已复制") : t("复制诊断报告")}
             </button>
-            <button type="button" disabled={props.busy || !diagnostics().logPath} onClick={() => void props.runAction(Backend.OpenLogDirectory)}>
-              {t("打开日志目录")}
-            </button>
+            <Show when={diagnostics().logPath}>
+              <button type="button" disabled={props.busy} onClick={() => void props.runAction(Backend.OpenLogDirectory)}>
+                {t("打开日志目录")}
+              </button>
+            </Show>
           </div>
           <p class="diagnostic-note">{t("报告包含本机和远端的 IP 地址，请仅与可信的人分享。")}</p>
-          <Show when={diagnostics().logPath}>
-            <p class="diagnostic-log-path">{t("日志文件：{path}", { path: diagnostics().logPath || "" })}</p>
-          </Show>
+          <p class="diagnostic-log-path">
+            {diagnostics().logPath
+              ? t("日志文件：{path}", { path: diagnostics().logPath || "" })
+              : t("文件日志默认关闭。需要时请使用 --log-file 启动 Bork。")}
+          </p>
           <div class="diagnostic-section">
             <div class="diagnostic-heading"><span>{t("版本")}</span></div>
             <code class="diagnostic-value">{props.state.version}</code>

@@ -12,6 +12,10 @@
 - Windows 构建必须静态包含 MinGW 的 GCC、C++ 和线程运行库。构建后必须能读取 EXE 的导入表，并拒绝依赖 `libgcc_s_seh-1.dll`、`libgcc_s_dw2-1.dll`、`libgcc_s_sjlj-1.dll`、`libstdc++-6.dll` 或 `libwinpthread-1.dll` 的产物。
 - Microsoft Store 版按商店要求以 MSIX 包交付。
 
+## 诊断日志
+
+- 默认不写入日志文件。只有通过命令行参数 `--log-file` 显式启用后，才在本次运行中写入文件日志。诊断报告的复制功能始终可用。
+
 ## 界面语言
 
 - 界面支持简体中文和英语，语言设置提供“自动”“简体中文”和“English”，默认选择“自动”。
