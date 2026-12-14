@@ -9,6 +9,14 @@ import (
 	"bork/internal/identity"
 )
 
+func TestTrackerRejectsSharedAddressSpace(t *testing.T) {
+	for _, address := range []string{"100.64.0.1:4000", "[::ffff:100.127.255.254]:4000"} {
+		if peers := appendUniquePeer(nil, make(map[netip.AddrPort]struct{}), netip.MustParseAddrPort(address)); len(peers) != 0 {
+			t.Errorf("accepted non-public tracker endpoint %s", address)
+		}
+	}
+}
+
 func TestValidateProviderURLRejectsUDP(t *testing.T) {
 	if err := ValidateProviderURL("udp://tracker.example:6969/announce"); err == nil {
 		t.Fatal("UDP tracker URL must be rejected")

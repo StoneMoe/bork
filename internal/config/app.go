@@ -31,6 +31,13 @@ type NetworkConfig struct {
 	PortMapping bool     `yaml:"port_mapping"`
 }
 
+func (c AppConfig) LogPath() string {
+	if c.FilePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.FilePath), "logs", "bork.log")
+}
+
 func LoadAppConfig() (AppConfig, error) {
 	configDir := os.UserConfigDir
 	if runtime.GOOS == "windows" {
@@ -245,10 +252,10 @@ func validateTrackerURLs(raw []string) ([]string, error) {
 	}
 	providers := make([]string, 0, len(raw))
 	seen := make(map[string]struct{})
-	for _, part := range raw {
+	for index, part := range raw {
 		provider := strings.TrimSpace(part)
 		if err := tracker.ValidateProviderURL(provider); err != nil {
-			return nil, fmt.Errorf("invalid tracker URL %q: %w", provider, err)
+			return nil, fmt.Errorf("invalid tracker URL at position %d: %w", index+1, err)
 		}
 		if _, exists := seen[provider]; exists {
 			continue

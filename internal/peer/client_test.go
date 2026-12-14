@@ -3,6 +3,7 @@ package peer
 import (
 	"log/slog"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"bork/internal/invite"
 	"bork/internal/networking"
 	"bork/internal/networking/discovery"
+	"bork/internal/networking/endpoint"
 )
 
 func TestNewClientUsesEphemeralRoomPeerID(t *testing.T) {
@@ -124,5 +126,98 @@ func TestHistoricalRemoteHintKeepsRoomLifetimeSource(t *testing.T) {
 	remembered := client.discoveredAddresses[address]
 	if remembered.source != discovery.SourceMDNS || !remembered.expiresAt.IsZero() {
 		t.Fatalf("room-lifetime source was replaced: %+v", remembered)
+	}
+}
+
+func TestTrackerPortSweepCandidates(t *testing.T) {
+	observed := netip.MustParseAddrPort("198.51.100.20:40000")
+	got := trackerPortSweepCandidates(observed, 2)
+	want := []netip.AddrPort{
+		netip.MustParseAddrPort("198.51.100.20:40001"),
+		netip.MustParseAddrPort("198.51.100.20:39999"),
+		netip.MustParseAddrPort("198.51.100.20:40002"),
+		netip.MustParseAddrPort("198.51.100.20:39998"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("candidate count = %d, want %d: %v", len(got), len(want), got)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("candidate %d = %v, want %v", index, got[index], want[index])
+		}
+	}
+	if got := trackerPortSweepCandidates(netip.MustParseAddrPort("[2001:db8::1]:40000"), 16); len(got) != 0 {
+		t.Fatalf("IPv6 candidates = %v, want none", got)
+	}
+}
+
+func TestTrackerPortSweepCandidatesStayInPortRange(t *testing.T) {
+	low := trackerPortSweepCandidates(netip.MustParseAddrPort("198.51.100.20:1"), 2)
+	if len(low) != 2 || low[0].Port() != 2 || low[1].Port() != 3 {
+		t.Fatalf("low-port candidates = %v", low)
+	}
+	high := trackerPortSweepCandidates(netip.MustParseAddrPort("198.51.100.20:65535"), 2)
+	if len(high) != 2 || high[0].Port() != 65534 || high[1].Port() != 65533 {
+		t.Fatalf("high-port candidates = %v", high)
+	}
+}
+
+func TestTrackerPredictionSkipsKnownEndpointsOnSharedIP(t *testing.T) {
+	observed := netip.MustParseAddrPort("198.51.100.20:40000")
+	local := netip.MustParseAddrPort("198.51.100.20:40001")
+	known := netip.MustParseAddrPort("198.51.100.20:40002")
+	active := netip.MustParseAddrPort("198.51.100.20:40003")
+	client := &Client{
+		discoveredAddresses: map[netip.AddrPort]discoveredAddress{known: {source: discovery.SourceTracker}},
+		remotePeers: map[identity.PeerID]*RemotePeer{
+			{1}: {activeSession: &Session{authenticated: true, path: Path{address: active}}},
+		},
+	}
+	client.networkSnapshot.Endpoint.Candidates = []endpoint.Candidate{{Address: local.String()}}
+	got := client.unknownTrackerNeighbors(observed)
+	if len(got) != 2*trackerPortSweepRadius-3 || slices.Contains(got, local) || slices.Contains(got, known) || slices.Contains(got, active) {
+		t.Fatalf("unexpected neighbors: %v", got)
+	}
+}
+
+func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
+	now := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
+	address := netip.MustParseAddrPort("198.51.100.20:40000")
+	client := &Client{
+		logger: slog.New(slog.DiscardHandler),
+		discoveredAddresses: map[netip.AddrPort]discoveredAddress{
+			address: {
+				source:        discovery.SourceTracker,
+				nextProbe:     now,
+				probeInterval: discoveryProbeInterval,
+			},
+		},
+	}
+	client.sendDiscoveryProbes(now)
+	other := netip.MustParseAddrPort("198.51.100.30:40000")
+	client.discoveredAddresses[other] = discoveredAddress{source: discovery.SourceTracker}
+	client.sendTrackerPortSweep(other, now)
+	delete(client.discoveredAddresses, other)
+	if client.trackerSweepAttempts != 1 || client.trackerSweepPackets != 0 {
+		t.Fatalf("tracker sweep counters = %d attempts, %d packets", client.trackerSweepAttempts, client.trackerSweepPackets)
+	}
+	remembered := client.discoveredAddresses[address]
+	client.sendDiscoveryProbes(now.Add(time.Millisecond))
+	if client.trackerSweepAttempts != 1 {
+		t.Fatal("tracker sweep repeated before discovery backoff elapsed")
+	}
+	client.sendDiscoveryProbes(remembered.nextProbe)
+	if client.trackerSweepAttempts != 2 || client.trackerSweepPackets != 0 {
+		t.Fatalf("repeated tracker sweep counters = %d attempts, %d packets", client.trackerSweepAttempts, client.trackerSweepPackets)
+	}
+	for range maxTrackerSweepRounds {
+		now = client.discoveredAddresses[address].nextProbe
+		client.addDiscoveryHintAt(discovery.Hint{
+			Address: address, Source: discovery.SourceTracker, ExpiresAt: now.Add(time.Minute),
+		}, now)
+		client.sendDiscoveryProbes(now)
+	}
+	if client.trackerSweepAttempts != maxTrackerSweepRounds {
+		t.Fatalf("refreshed hint triggered %d rounds", client.trackerSweepAttempts)
 	}
 }

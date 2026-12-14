@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 
 	"bork/internal/app"
 	"bork/internal/config"
+	"bork/internal/logging"
 	"bork/internal/webassets"
 )
 
@@ -47,7 +49,17 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "bork: %v\n", err)
 		return 2
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	var handler slog.Handler = slog.NewTextHandler(os.Stderr, nil)
+	logFile, logErr := logging.Open(cfg.LogPath())
+	if logErr != nil {
+		fmt.Fprintf(os.Stderr, "bork: persistent log unavailable: %v\n", logErr)
+	} else {
+		defer logFile.Close()
+		// An invalid Windows console or a failed rotation must not silence the other output.
+		handler = slog.NewMultiHandler(handler, slog.NewTextHandler(logFile, nil))
+	}
+	logger := slog.New(handler)
+	logger.Info("application starting", "version", app.BuildVersion, "os", runtime.GOOS, "arch", runtime.GOARCH)
 	if err := app.RunGUI(cfg, webassets.Files, logger); err != nil {
 		logger.Error("GUI stopped", "error", err)
 		return 1

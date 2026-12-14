@@ -27,12 +27,18 @@ const emptyState = new app.AppSnapshot({
     playbackDevices: [],
   },
   diagnostics: {
+    stunEnabled: false,
+    hasPublicSTUN: false,
+    trackerEnabled: false,
+    logPath: "",
     listenAddress: "",
     candidates: [],
     stun: [],
     tracker: [],
     connectivity: {
       discoveryHints: [],
+      trackerSweepAttempts: 0,
+      trackerSweepPackets: 0,
     },
   },
 });

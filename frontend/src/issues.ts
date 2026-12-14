@@ -72,7 +72,7 @@ function collectNetworkIssues(diagnostics: app.Diagnostics): IssueRecord[] {
       message: diagnostics.discoveryError,
     }));
   }
-  if (diagnostics.portMappingError) {
+  if (diagnostics.portMappingError && !diagnostics.hasPublicSTUN) {
     issues.push(issueRecord({
       type: "network",
       level: "warning",

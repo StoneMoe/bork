@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -27,6 +28,11 @@ const (
 	// maxDiscoveryHints is an untrusted-input safety budget, not a room member limit.
 	maxDiscoveryHints = 2048
 	topologyHintTTL   = 30 * time.Second
+	// Endpoint-dependent NATs commonly allocate a nearby external UDP port for
+	// each destination. Probe a small, bounded window around tracker-observed
+	// IPv4 ports so two peers can still establish the first authenticated path.
+	trackerPortSweepRadius = 16
+	maxTrackerSweepRounds  = 3
 
 	likeForLikeMargin = 5
 )
@@ -37,6 +43,7 @@ type discoveredAddress struct {
 	expiresAt     time.Time
 	nextProbe     time.Time
 	probeInterval time.Duration
+	sweepRounds   int // 同一地址的 Tracker 公告只延长有效期，保留已用轮数。
 }
 
 func (c *Client) addDiscoveryHint(hint discovery.Hint) {
@@ -46,11 +53,72 @@ func (c *Client) addDiscoveryHint(hint discovery.Hint) {
 func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 	address, added, changed := c.rememberDiscoveryHint(hint, now)
 	if added {
+		c.logger.Debug("discovered peer candidate", "source", hint.Source, "address", address)
 		c.sendHelloProbe(address)
+		if hint.Source == discovery.SourceTracker {
+			c.sendTrackerPortSweep(address, now)
+		}
 	}
 	if changed {
 		c.publishStateChange()
 	}
+}
+
+func (c *Client) sendTrackerPortSweep(observed netip.AddrPort, now time.Time) {
+	// 所有 Tracker 候选共用一个额度，普通握手仍可立即进入控制队列。
+	hint := c.discoveredAddresses[observed]
+	if hint.source != discovery.SourceTracker || now.Before(c.nextTrackerSweep) || hint.sweepRounds >= maxTrackerSweepRounds {
+		return
+	}
+	candidates := c.unknownTrackerNeighbors(observed)
+	if len(candidates) == 0 {
+		return
+	}
+	c.trackerSweepAttempts++
+	hint.sweepRounds++
+	c.discoveredAddresses[observed] = hint
+	c.nextTrackerSweep = now.Add(discoveryProbeInterval)
+	for _, candidate := range candidates {
+		if err := c.sendPacketOnPath(Path{address: candidate}, c.helloProbePacket, true); err != nil {
+			break
+		}
+		c.trackerSweepPackets++
+	}
+}
+
+func (c *Client) unknownTrackerNeighbors(observed netip.AddrPort) []netip.AddrPort {
+	candidates := trackerPortSweepCandidates(observed, trackerPortSweepRadius)
+	if len(candidates) == 0 {
+		return nil
+	}
+	// Several members can share a public IP. Skip only exact local, known or
+	// connected endpoints. Known candidates have their own handshake backoff.
+	local := c.networkSnapshot.Endpoint
+	if c.roomNetwork != nil {
+		local = c.roomNetwork.Snapshot().Endpoint
+	}
+	return slices.DeleteFunc(candidates, func(candidate netip.AddrPort) bool {
+		_, known := c.discoveredAddresses[candidate]
+		return known || endpointHasAddress(local, candidate) || c.addressHasSessionPath(candidate)
+	})
+}
+
+func trackerPortSweepCandidates(observed netip.AddrPort, radius uint16) []netip.AddrPort {
+	if !observed.IsValid() || !observed.Addr().Unmap().Is4() || observed.Port() == 0 || radius == 0 {
+		return nil
+	}
+	address := observed.Addr().Unmap()
+	port := uint32(observed.Port())
+	candidates := make([]netip.AddrPort, 0, int(radius)*2)
+	for offset := uint32(1); offset <= uint32(radius); offset++ {
+		if port+offset <= 65535 {
+			candidates = append(candidates, netip.AddrPortFrom(address, uint16(port+offset)))
+		}
+		if port > offset {
+			candidates = append(candidates, netip.AddrPortFrom(address, uint16(port-offset)))
+		}
+	}
+	return candidates
 }
 
 func (c *Client) rememberDiscoveryHint(hint discovery.Hint, now time.Time) (netip.AddrPort, bool, bool) {
@@ -286,6 +354,7 @@ func (c *Client) sendSessionHelloOnPath(session *Session, path Path) {
 }
 
 func (c *Client) sendDiscoveryProbes(now time.Time) {
+	previousAttempts := c.trackerSweepAttempts
 	for address, remembered := range c.discoveredAddresses {
 		if discoveryExpired(remembered.expiresAt, now) || c.addressHasSessionPath(address) || now.Before(remembered.nextProbe) {
 			continue
@@ -294,6 +363,15 @@ func (c *Client) sendDiscoveryProbes(now time.Time) {
 		remembered.nextProbe = now.Add(remembered.probeInterval)
 		c.discoveredAddresses[address] = remembered
 		c.sendHelloProbe(address)
+		// Endpoint-dependent NAT mappings often do not exist when the first
+		// tracker hint arrives. Repeat the bounded prediction window alongside
+		// the normal backoff probes so both peers eventually overlap in time.
+		if remembered.source == discovery.SourceTracker {
+			c.sendTrackerPortSweep(address, now)
+		}
+	}
+	if c.trackerSweepAttempts != previousAttempts {
+		c.publishStateChange()
 	}
 }
 
