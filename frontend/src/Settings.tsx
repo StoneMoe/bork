@@ -87,8 +87,12 @@ export default function Settings(props: SettingsProps) {
   const [now, setNow] = createSignal(Date.now());
   const [dismissedTrackerTooltip, setDismissedTrackerTooltip] = createSignal("");
   const [diagnosticsCopied, setDiagnosticsCopied] = createSignal(false);
+  let copyTimer: number | undefined;
   const clock = window.setInterval(() => setNow(Date.now()), 1000);
-  onCleanup(() => window.clearInterval(clock));
+  onCleanup(() => {
+    window.clearInterval(clock);
+    window.clearTimeout(copyTimer);
+  });
   onMount(() => {
     tabButtons.audio?.focus({ preventScroll: true });
 
@@ -115,13 +119,15 @@ export default function Settings(props: SettingsProps) {
   }
 
   async function copyDiagnostics() {
+    window.clearTimeout(copyTimer);
+    setDiagnosticsCopied(false);
     const copied = await props.runAction(async () => {
       const report = await Backend.GetDiagnosticReport();
-      await ClipboardSetText(report);
+      if (!await ClipboardSetText(report)) throw new Error("无法写入系统剪贴板");
     });
     if (!copied) return;
     setDiagnosticsCopied(true);
-    window.setTimeout(() => setDiagnosticsCopied(false), 1800);
+    copyTimer = window.setTimeout(() => setDiagnosticsCopied(false), 1800);
   }
 
   function updateTheme(next: ThemePreference) {
@@ -428,10 +434,11 @@ export default function Settings(props: SettingsProps) {
             <button type="button" disabled={props.busy} onClick={() => void copyDiagnostics()}>
               {diagnosticsCopied() ? t("诊断报告已复制") : t("复制诊断报告")}
             </button>
-            <button type="button" disabled={props.busy} onClick={() => void props.runAction(Backend.OpenLogDirectory)}>
+            <button type="button" disabled={props.busy || !diagnostics().logPath} onClick={() => void props.runAction(Backend.OpenLogDirectory)}>
               {t("打开日志目录")}
             </button>
           </div>
+          <p class="diagnostic-note">{t("报告包含本机和远端的 IP 地址，请仅与可信的人分享。")}</p>
           <Show when={diagnostics().logPath}>
             <p class="diagnostic-log-path">{t("日志文件：{path}", { path: diagnostics().logPath || "" })}</p>
           </Show>
@@ -472,6 +479,12 @@ export default function Settings(props: SettingsProps) {
               </ol>
             </Show>
           </div>
+          <Show when={diagnostics().portMappingError}>
+            <div class="diagnostic-section">
+              <div class="diagnostic-heading"><span>{t("端口映射错误")}</span></div>
+              <code class="diagnostic-value">{translateMessage(diagnostics().portMappingError || "")}</code>
+            </div>
+          </Show>
           <div class="diagnostic-section">
             <div class="diagnostic-heading"><span>{t("UDP 打洞探测")}</span></div>
             <code class="diagnostic-value">
@@ -484,7 +497,8 @@ export default function Settings(props: SettingsProps) {
           <div class="diagnostic-section">
             <div class="diagnostic-heading"><span>{t("STUN 探测")}</span></div>
             <Show when={stun().length > 0} fallback={
-              <small class="empty-diagnostic">{props.state.room ? t("尚未获得 STUN 探测结果。") : t("加入房间后开始 STUN 探测。")}</small>
+              <small class="empty-diagnostic">{!diagnostics().stunEnabled ? t("已禁用 STUN 探测。")
+                : props.state.room ? t("尚未获得 STUN 探测结果。") : t("加入房间后开始 STUN 探测。")}</small>
             }>
               <ol class="stun-list">
                 <For each={stun()}>{(result) => (
@@ -499,7 +513,8 @@ export default function Settings(props: SettingsProps) {
           <div class="diagnostic-section">
             <div class="diagnostic-heading"><span>{t("Tracker 公告")}</span></div>
             <Show when={trackers().length > 0} fallback={
-              <small class="empty-diagnostic">{props.state.room ? t("尚未产生 Tracker announce 记录。") : t("加入房间后开始 Tracker announce。")}</small>
+              <small class="empty-diagnostic">{!diagnostics().trackerEnabled ? t("已禁用 Tracker 公告。")
+                : props.state.room ? t("尚未产生 Tracker announce 记录。") : t("加入房间后开始 Tracker announce。")}</small>
             }>
               <div class="tracker-groups">
                 <For each={trackerGroups().map((group) => group.provider)}>{(provider, groupIndex) => {

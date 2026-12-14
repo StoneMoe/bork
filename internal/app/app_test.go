@@ -1,12 +1,29 @@
 package app
 
 import (
+	"strings"
 	"testing"
 
 	"bork/internal/config"
 	"bork/internal/invite"
 	"bork/internal/peer"
 )
+
+func TestDiagnosticReportOmitsLocalPath(t *testing.T) {
+	application := NewApp(config.AppConfig{FilePath: "/home/private-user/bork/config.yml"}, nil)
+	close(application.startupDone)
+	application.lastDiagnostics.PortMappingError = "gateway unavailable"
+	report, err := application.GetDiagnosticReport()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(report, "private-user") || !strings.Contains(report, "gateway unavailable") {
+		t.Fatalf("unexpected shared diagnostics: %s", report)
+	}
+	if application.snapshot().Diagnostics.LogPath == "" {
+		t.Fatal("local diagnostics lost the log path")
+	}
+}
 
 func TestSnapshotScopesPeerIDToRoom(t *testing.T) {
 	application := NewApp(config.AppConfig{}, nil)

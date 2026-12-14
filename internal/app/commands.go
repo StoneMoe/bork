@@ -22,6 +22,8 @@ import (
 func (a *App) GetDiagnosticReport() (string, error) {
 	a.waitForStartup()
 	snapshot := a.snapshot()
+	// The absolute path is useful locally but can identify the OS account.
+	snapshot.Diagnostics.LogPath = ""
 	remotePeers := 0
 	if snapshot.Room != nil {
 		remotePeers = len(snapshot.Room.RemotePeers)

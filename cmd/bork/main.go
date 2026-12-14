@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"runtime"
@@ -50,18 +49,17 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "bork: %v\n", err)
 		return 2
 	}
-	logOutput := io.Writer(os.Stderr)
+	var handler slog.Handler = slog.NewTextHandler(os.Stderr, nil)
 	logFile, logErr := logging.Open(cfg.LogPath())
 	if logErr != nil {
 		fmt.Fprintf(os.Stderr, "bork: persistent log unavailable: %v\n", logErr)
 	} else {
 		defer logFile.Close()
-		// Windows GUI binaries can expose an invalid stderr handle. Write the
-		// durable file first so a console error cannot suppress persistent logs.
-		logOutput = io.MultiWriter(logFile, os.Stderr)
+		// An invalid Windows console or a failed rotation must not silence the other output.
+		handler = slog.NewMultiHandler(handler, slog.NewTextHandler(logFile, nil))
 	}
-	logger := slog.New(slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	logger.Info("application starting", "version", app.BuildVersion, "os", runtime.GOOS, "arch", runtime.GOARCH, "config", cfg.FilePath, "log", cfg.LogPath())
+	logger := slog.New(handler)
+	logger.Info("application starting", "version", app.BuildVersion, "os", runtime.GOOS, "arch", runtime.GOARCH)
 	if err := app.RunGUI(cfg, webassets.Files, logger); err != nil {
 		logger.Error("GUI stopped", "error", err)
 		return 1

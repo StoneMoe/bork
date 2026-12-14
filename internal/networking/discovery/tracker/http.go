@@ -2,9 +2,11 @@ package tracker
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -90,7 +92,7 @@ func (a *Announcer) httpAnnounce(
 	defer cancel()
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
 	if err != nil {
-		return announceResponse{}, fmt.Errorf("build HTTP tracker request: %w", err)
+		return announceResponse{}, errors.New("could not build HTTP tracker request")
 	}
 	request.Header.Set("Accept", "text/plain, application/octet-stream")
 	request.Header.Set("Cache-Control", "no-cache")
@@ -105,7 +107,10 @@ func (a *Announcer) httpAnnounce(
 		if ctx.Err() != nil {
 			return announceResponse{}, ctx.Err()
 		}
-		return announceResponse{}, fmt.Errorf("HTTP tracker request: %w", httpErrorWithoutURL(err))
+		if response != nil {
+			return announceResponse{}, errors.New("HTTP tracker redirect rejected")
+		}
+		return announceResponse{}, fmt.Errorf("HTTP tracker request: %w", trackerTransportError(err))
 	}
 	if response == nil || response.Body == nil {
 		return announceResponse{}, errors.New("HTTP tracker returned no response body")
@@ -125,7 +130,7 @@ func (a *Announcer) httpAnnounce(
 		if ctx.Err() != nil {
 			return announceResponse{}, ctx.Err()
 		}
-		return announceResponse{}, fmt.Errorf("read HTTP tracker response: %w", err)
+		return announceResponse{}, fmt.Errorf("read HTTP tracker response: %w", trackerTransportError(err))
 	}
 	if len(body) > maxHTTPTrackerResponseSize {
 		return announceResponse{}, fmt.Errorf("HTTP tracker response exceeds %d bytes", maxHTTPTrackerResponseSize)
@@ -263,10 +268,20 @@ func trackerRedirectPolicy(request *http.Request, via []*http.Request) error {
 	return nil
 }
 
-func httpErrorWithoutURL(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return urlErr.Err
+// Even the inner error of url.Error can include a Location header or other
+// server-controlled text echoing the private announce URL.
+func trackerTransportError(err error) error {
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return context.DeadlineExceeded
 	}
-	return err
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return errors.New("DNS lookup failed")
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return errors.New("TLS certificate verification failed")
+	}
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return errors.New("network connection failed")
+	}
+	return errors.New("invalid or incomplete HTTP response")
 }

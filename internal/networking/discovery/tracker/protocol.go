@@ -9,6 +9,8 @@ import (
 
 const maxAnnouncePeers = 50
 
+var carrierGradeNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 type announceResponse struct {
 	interval  time.Duration
 	peers     []netip.AddrPort
@@ -45,7 +47,7 @@ func appendCompactPeers(peers []netip.AddrPort, seen map[netip.AddrPort]struct{}
 }
 
 func appendUniquePeer(peers []netip.AddrPort, seen map[netip.AddrPort]struct{}, peer netip.AddrPort) []netip.AddrPort {
-	if len(peers) >= maxAnnouncePeers || !usablePeer(peer) {
+	if len(peers) >= maxAnnouncePeers || !UsableEndpoint(peer) {
 		return peers
 	}
 	if _, exists := seen[peer]; exists {
@@ -55,13 +57,12 @@ func appendUniquePeer(peers []netip.AddrPort, seen map[netip.AddrPort]struct{}, 
 	return append(peers, peer)
 }
 
-func usablePeer(peer netip.AddrPort) bool {
+// UsableEndpoint applies the same public address policy to local announcements
+// and untrusted peers returned by the tracker.
+func UsableEndpoint(peer netip.AddrPort) bool {
 	if !peer.IsValid() || peer.Port() == 0 {
 		return false
 	}
 	address := peer.Addr().Unmap()
-	return address.IsGlobalUnicast() &&
-		!address.IsPrivate() &&
-		!address.IsLoopback() &&
-		!address.IsLinkLocalUnicast()
+	return address.IsGlobalUnicast() && !address.IsPrivate() && !carrierGradeNATPrefix.Contains(address)
 }

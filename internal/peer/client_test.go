@@ -3,6 +3,7 @@ package peer
 import (
 	"log/slog"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"bork/internal/invite"
 	"bork/internal/networking"
 	"bork/internal/networking/discovery"
+	"bork/internal/networking/endpoint"
 )
 
 func TestNewClientUsesEphemeralRoomPeerID(t *testing.T) {
@@ -160,6 +162,24 @@ func TestTrackerPortSweepCandidatesStayInPortRange(t *testing.T) {
 	}
 }
 
+func TestTrackerPredictionSkipsKnownEndpointsOnSharedIP(t *testing.T) {
+	observed := netip.MustParseAddrPort("198.51.100.20:40000")
+	local := netip.MustParseAddrPort("198.51.100.20:40001")
+	known := netip.MustParseAddrPort("198.51.100.20:40002")
+	active := netip.MustParseAddrPort("198.51.100.20:40003")
+	client := &Client{
+		discoveredAddresses: map[netip.AddrPort]discoveredAddress{known: {source: discovery.SourceTracker}},
+		remotePeers: map[identity.PeerID]*RemotePeer{
+			{1}: {activeSession: &Session{authenticated: true, path: Path{address: active}}},
+		},
+	}
+	client.networkSnapshot.Endpoint.Candidates = []endpoint.Candidate{{Address: local.String()}}
+	got := client.unknownTrackerNeighbors(observed)
+	if len(got) != 2*trackerPortSweepRadius-3 || slices.Contains(got, local) || slices.Contains(got, known) || slices.Contains(got, active) {
+		t.Fatalf("unexpected neighbors: %v", got)
+	}
+}
+
 func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
 	now := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
 	address := netip.MustParseAddrPort("198.51.100.20:40000")
@@ -174,7 +194,10 @@ func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
 		},
 	}
 	client.sendDiscoveryProbes(now)
-	client.sendTrackerPortSweep(netip.MustParseAddrPort("198.51.100.30:40000"), now)
+	other := netip.MustParseAddrPort("198.51.100.30:40000")
+	client.discoveredAddresses[other] = discoveredAddress{source: discovery.SourceTracker}
+	client.sendTrackerPortSweep(other, now)
+	delete(client.discoveredAddresses, other)
 	if client.trackerSweepAttempts != 1 || client.trackerSweepPackets != 0 {
 		t.Fatalf("tracker sweep counters = %d attempts, %d packets", client.trackerSweepAttempts, client.trackerSweepPackets)
 	}

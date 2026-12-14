@@ -297,9 +297,9 @@ func (a *Announcer) recordSuccess(configured provider, response announceResponse
 		NextAnnounce: now.Add(interval).Format(time.RFC3339), PeerAddresses: addresses,
 	})
 	if len(addresses) > 0 {
-		a.logger.Info("tracker returned peer candidates", "provider", configured.display, "candidate", a.candidate.Address.String(), "port", a.candidate.Port, "count", len(addresses))
+		a.logger.Info("tracker returned peer candidates", "provider", configured.display, "candidate", a.candidate.String(), "count", len(addresses))
 	} else {
-		a.logger.Debug("tracker announce succeeded without peers", "provider", configured.display, "candidate", a.candidate.Address.String(), "port", a.candidate.Port)
+		a.logger.Debug("tracker announce succeeded without peers", "provider", configured.display, "candidate", a.candidate.String())
 	}
 }
 

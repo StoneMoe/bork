@@ -64,7 +64,7 @@ function humanStatus(state: AppState): FriendlyStatus {
   const hints = state.diagnostics.connectivity?.discoveryHints || [];
   if (hints.length > 0) {
     return {
-      title: t("已发现成员，正在建立直连"),
+      title: t("已获得候选地址，正在尝试直连"),
       detail: t("已收到远端地址并正在 UDP 打洞；若长时间无响应，请检查双方防火墙是否允许 Bork。"),
     };
   }

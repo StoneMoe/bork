@@ -18,6 +18,21 @@ type lifecyclePortMapper struct {
 	fail    <-chan error
 }
 
+func TestSTUNFallbackRequiresAnnounceableAddress(t *testing.T) {
+	s := RoomSnapshot{Endpoint: endpoint.Snapshot{Candidates: []endpoint.Candidate{
+		{Type: endpoint.CandidateNIC, Address: "198.51.100.1:4000"},
+		{Type: endpoint.CandidateSTUN, Address: "192.168.0.1:4000"},
+		{Type: endpoint.CandidateSTUN, Address: "100.64.0.1:4000"},
+	}}}
+	if s.HasPublicSTUN() {
+		t.Fatal("a private STUN result would suppress a gateway warning")
+	}
+	s.Endpoint.Candidates = append(s.Endpoint.Candidates, endpoint.Candidate{Type: endpoint.CandidateSTUN, Address: "[2001:db8::1]:4000"})
+	if !s.HasPublicSTUN() {
+		t.Fatal("missing public IPv6 STUN fallback")
+	}
+}
+
 func (m *lifecyclePortMapper) Run(ctx context.Context, _ uint16, states chan<- portmap.State) error {
 	states <- portmap.State{Mapping: &m.mapping}
 	select {

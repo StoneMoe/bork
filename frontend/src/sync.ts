@@ -28,6 +28,7 @@ const emptyState = new app.AppSnapshot({
   },
   diagnostics: {
     stunEnabled: false,
+    hasPublicSTUN: false,
     trackerEnabled: false,
     logPath: "",
     listenAddress: "",

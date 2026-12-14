@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -52,7 +53,7 @@ func (c *Client) addDiscoveryHint(hint discovery.Hint) {
 func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 	address, added, changed := c.rememberDiscoveryHint(hint, now)
 	if added {
-		c.logger.Info("discovered peer candidate", "source", hint.Source, "address", address)
+		c.logger.Debug("discovered peer candidate", "source", hint.Source, "address", address)
 		c.sendHelloProbe(address)
 		if hint.Source == discovery.SourceTracker {
 			c.sendTrackerPortSweep(address, now)
@@ -66,10 +67,10 @@ func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 func (c *Client) sendTrackerPortSweep(observed netip.AddrPort, now time.Time) {
 	// 所有 Tracker 候选共用一个额度，普通握手仍可立即进入控制队列。
 	hint := c.discoveredAddresses[observed]
-	if now.Before(c.nextTrackerSweep) || hint.sweepRounds >= maxTrackerSweepRounds {
+	if hint.source != discovery.SourceTracker || now.Before(c.nextTrackerSweep) || hint.sweepRounds >= maxTrackerSweepRounds {
 		return
 	}
-	candidates := trackerPortSweepCandidates(observed, trackerPortSweepRadius)
+	candidates := c.unknownTrackerNeighbors(observed)
 	if len(candidates) == 0 {
 		return
 	}
@@ -83,6 +84,23 @@ func (c *Client) sendTrackerPortSweep(observed netip.AddrPort, now time.Time) {
 		}
 		c.trackerSweepPackets++
 	}
+}
+
+func (c *Client) unknownTrackerNeighbors(observed netip.AddrPort) []netip.AddrPort {
+	candidates := trackerPortSweepCandidates(observed, trackerPortSweepRadius)
+	if len(candidates) == 0 {
+		return nil
+	}
+	// Several members can share a public IP. Skip only exact local, known or
+	// connected endpoints. Known candidates have their own handshake backoff.
+	local := c.networkSnapshot.Endpoint
+	if c.roomNetwork != nil {
+		local = c.roomNetwork.Snapshot().Endpoint
+	}
+	return slices.DeleteFunc(candidates, func(candidate netip.AddrPort) bool {
+		_, known := c.discoveredAddresses[candidate]
+		return known || endpointHasAddress(local, candidate) || c.addressHasSessionPath(candidate)
+	})
 }
 
 func trackerPortSweepCandidates(observed netip.AddrPort, radius uint16) []netip.AddrPort {

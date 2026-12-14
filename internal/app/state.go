@@ -115,6 +115,7 @@ type AppSnapshot struct {
 
 type Diagnostics struct {
 	STUNEnabled      bool                      `json:"stunEnabled"`
+	HasPublicSTUN    bool                      `json:"hasPublicSTUN"`
 	TrackerEnabled   bool                      `json:"trackerEnabled"`
 	LogPath          string                    `json:"logPath,omitempty"`
 	ListenAddress    string                    `json:"listenAddress"`
@@ -158,6 +159,7 @@ func projectTransfers(transfers []peer.FileTransferSnapshot, remotePeers []peer.
 
 func projectDiagnostics(snapshot networking.RoomSnapshot, connectivity peer.ConnectivitySnapshot) Diagnostics {
 	return Diagnostics{
+		HasPublicSTUN:    snapshot.HasPublicSTUN(),
 		ListenAddress:    snapshot.Endpoint.ListenAddress,
 		Candidates:       snapshot.Endpoint.Candidates,
 		STUN:             snapshot.Endpoint.STUN,

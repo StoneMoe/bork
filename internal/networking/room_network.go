@@ -25,8 +25,6 @@ const (
 	portMappingCleanupTimeout    = 5 * time.Second
 )
 
-var carrierGradeNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
 type RoomSnapshot struct {
 	Endpoint         endpoint.Snapshot
 	Tracker          []tracker.ProviderStatus
@@ -441,20 +439,22 @@ func trackerAnnounceCandidates(snapshot endpoint.Snapshot) []tracker.AnnounceCan
 
 func trackerCandidateAddress(candidate endpoint.Candidate) (netip.AddrPort, bool) {
 	address, err := netip.ParseAddrPort(candidate.Address)
-	if err != nil || address.Port() == 0 {
+	if err != nil || !tracker.UsableEndpoint(address) {
 		return netip.AddrPort{}, false
 	}
-	ip := address.Addr().Unmap()
-	if !usablePublicTrackerAddress(ip) {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ip, address.Port()), true
+	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()), true
 }
 
-func usablePublicTrackerAddress(address netip.Addr) bool {
-	return address.IsGlobalUnicast() &&
-		!address.IsPrivate() &&
-		!carrierGradeNATPrefix.Contains(address)
+// HasPublicSTUN reports whether STUN actually yielded an address eligible for announcement.
+func (s RoomSnapshot) HasPublicSTUN() bool {
+	for _, candidate := range s.Endpoint.Candidates {
+		if candidate.Type == endpoint.CandidateSTUN {
+			if _, ok := trackerCandidateAddress(candidate); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func withPortMappings(snapshot endpoint.Snapshot, mappings ...*portmap.Mapping) endpoint.Snapshot {
