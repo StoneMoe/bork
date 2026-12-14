@@ -76,3 +76,31 @@ func TestWriteRotatesDuringSession(t *testing.T) {
 		t.Fatalf("current log: %q, %v", data, err)
 	}
 }
+
+func TestWritersShareRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bork.log")
+	open := func() io.WriteCloser {
+		file, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { file.Close() })
+		return file
+	}
+	first, second := open(), open()
+	if _, err := first.Write(make([]byte, maxLogSize)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(second, "second\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(first, "first\n"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path + ".1"); err != nil || info.Size() != maxLogSize {
+		t.Fatalf("previous log: %v, %v", info, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "second\nfirst\n" {
+		t.Fatalf("current log has %d bytes, err=%v", len(data), err)
+	}
+}

@@ -12,11 +12,9 @@ import (
 const maxLogSize = 4 << 20
 
 type rotatingFile struct {
-	mu     sync.Mutex
-	path   string
-	file   *os.File
-	size   int64
-	closed bool
+	mu   sync.Mutex
+	path string
+	lock *os.File
 }
 
 func Open(path string) (io.WriteCloser, error) {
@@ -26,77 +24,71 @@ func Open(path string) (io.WriteCloser, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create log directory: %w", err)
 	}
-	log := &rotatingFile{path: path}
-	if err := log.prepare(0); err != nil {
+	// 多个实例共享日志。锁文件不参与轮转，所有实例始终锁定同一个文件。
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	log := &rotatingFile{path: path, lock: lock}
+	// 启动时就检查可写性，并轮转已满的日志。
+	if _, err := log.Write(nil); err != nil {
+		lock.Close()
 		return nil, err
 	}
 	return log, nil
 }
 
-func (f *rotatingFile) open() error {
-	file, err := os.OpenFile(f.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return err
-	}
-	f.file, f.size = file, info.Size()
-	return nil
-}
-
-func (f *rotatingFile) prepare(length int) error {
-	if f.file == nil {
-		if err := f.open(); err != nil {
-			return err
+// 只在持锁期间打开日志。其他实例可能刚刚轮转过文件，Windows 上
+// 留着旧句柄还会阻止其他实例重命名文件。
+func (f *rotatingFile) writeChunk(p []byte) (int, error) {
+	info, err := os.Lstat(f.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return 0, err
+	case !info.Mode().IsRegular():
+		return 0, errors.New("application log must be a regular file")
+	case info.Size() >= maxLogSize || info.Size()+int64(len(p)) > maxLogSize:
+		if err := os.Rename(f.path, f.path+".1"); err != nil {
+			return 0, fmt.Errorf("rotate application log: %w", err)
 		}
 	}
-	if f.size < maxLogSize && f.size+int64(length) <= maxLogSize {
-		return nil
-	}
-	// Windows 要求先关闭文件，再重命名。失败后下次写入会重新打开日志。
-	err := f.file.Close()
-	f.file = nil
+	file, err := os.OpenFile(f.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if err := os.Rename(f.path, f.path+".1"); err != nil {
-		return fmt.Errorf("rotate application log: %w", err)
-	}
-	return f.open()
+	n, err := file.Write(p)
+	return n, errors.Join(err, file.Close())
 }
 
 func (f *rotatingFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.closed {
+	if f.lock == nil {
 		return 0, os.ErrClosed
 	}
+	if err := lockFile(f.lock); err != nil {
+		return 0, err
+	}
+	defer unlockFile(f.lock)
 	written := 0
-	for len(p) > 0 {
-		length := min(len(p), maxLogSize)
-		if err := f.prepare(length); err != nil {
-			return written, err
-		}
-		n, err := f.file.Write(p[:length])
-		f.size += int64(n)
+	for {
+		n, err := f.writeChunk(p[:min(len(p), maxLogSize)])
 		written += n
-		if err != nil {
+		if err != nil || n == len(p) {
 			return written, err
 		}
 		p = p[n:]
 	}
-	return written, nil
 }
 
 func (f *rotatingFile) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.closed = true
-	if f.file == nil {
-		return nil
+	if f.lock == nil {
+		return os.ErrClosed
 	}
-	return f.file.Close()
+	err := f.lock.Close()
+	f.lock = nil
+	return err
 }

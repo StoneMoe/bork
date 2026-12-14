@@ -221,3 +221,46 @@ func TestTrackerPortSweepRepeatsWithDiscoveryBackoff(t *testing.T) {
 		t.Fatalf("refreshed hint triggered %d rounds", client.trackerSweepAttempts)
 	}
 }
+
+func TestTrackerHintBecomesLocalAfterSTUN(t *testing.T) {
+	now := time.Now()
+	local := netip.MustParseAddrPort("198.51.100.1:4000")
+	other := netip.MustParseAddrPort("198.51.100.1:4001")
+	client := &Client{logger: slog.New(slog.DiscardHandler)}
+	for _, address := range []netip.AddrPort{local, other} {
+		client.addDiscoveryHintAt(discovery.Hint{
+			Address: address, Source: discovery.SourceTracker, ExpiresAt: now.Add(time.Minute),
+		}, now)
+	}
+
+	client.applyNetworkSnapshot(networking.RoomSnapshot{Endpoint: endpoint.Snapshot{
+		Candidates: []endpoint.Candidate{{Type: endpoint.CandidateSTUN, Address: "[::ffff:198.51.100.1]:4000"}},
+	}})
+	state, _ := client.StateSnapshot()
+	hints := state.Connectivity.DiscoveryHints
+	if len(hints) != 1 || hints[0].Address != other.String() {
+		t.Fatalf("expected only the other peer behind the same NAT, got %+v", hints)
+	}
+}
+
+func TestTrackerHintForPendingSessionSkipsPrediction(t *testing.T) {
+	now := time.Now()
+	address := netip.MustParseAddrPort("198.51.100.1:4000")
+	client := &Client{
+		logger: slog.New(slog.DiscardHandler),
+		remotePeers: map[identity.PeerID]*RemotePeer{
+			{1}: {pendingSession: &Session{path: Path{address: address}}},
+		},
+	}
+	client.addDiscoveryHintAt(discovery.Hint{
+		Address: address, Source: discovery.SourceTracker, ExpiresAt: now.Add(time.Minute),
+	}, now)
+	if client.trackerSweepAttempts != 0 {
+		t.Fatal("a path already handshaking consumed the shared prediction budget")
+	}
+	client.remotePeers = nil
+	client.sendDiscoveryProbes(now.Add(discoveryProbeInterval))
+	if client.trackerSweepAttempts != 1 {
+		t.Fatal("did not retry after the pending session was removed")
+	}
+}

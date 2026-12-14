@@ -353,6 +353,13 @@ func (c *Client) PeerID() identity.PeerID { return c.localPeerID }
 func (c *Client) applyNetworkSnapshot(snapshot networking.RoomSnapshot) {
 	if !slices.Equal(c.networkSnapshot.Endpoint.Candidates, snapshot.Endpoint.Candidates) {
 		c.markTopologyDirty()
+		// STUN 和网关映射可能晚于发现提示到达。只移除确认属于本机的端点。
+		for _, candidate := range snapshot.Endpoint.Candidates {
+			delete(c.discoveredAddresses, localEndpointAddress(candidate.Address))
+		}
+	}
+	if snapshot.Endpoint.ListenAddress != c.networkSnapshot.Endpoint.ListenAddress {
+		delete(c.discoveredAddresses, localEndpointAddress(snapshot.Endpoint.ListenAddress))
 	}
 	c.snapshotMu.Lock()
 	c.networkSnapshot = snapshot

@@ -52,7 +52,7 @@ func (c *Client) addDiscoveryHint(hint discovery.Hint) {
 
 func (c *Client) addDiscoveryHintAt(hint discovery.Hint, now time.Time) {
 	address, added, changed := c.rememberDiscoveryHint(hint, now)
-	if added {
+	if added && !c.addressHasSessionPath(address) {
 		c.logger.Debug("discovered peer candidate", "source", hint.Source, "address", address)
 		c.sendHelloProbe(address)
 		if hint.Source == discovery.SourceTracker {
@@ -96,6 +96,9 @@ func (c *Client) unknownTrackerNeighbors(observed netip.AddrPort) []netip.AddrPo
 	local := c.networkSnapshot.Endpoint
 	if c.roomNetwork != nil {
 		local = c.roomNetwork.Snapshot().Endpoint
+	}
+	if endpointHasAddress(local, observed) {
+		return nil
 	}
 	return slices.DeleteFunc(candidates, func(candidate netip.AddrPort) bool {
 		_, known := c.discoveredAddresses[candidate]
@@ -198,22 +201,17 @@ func (c *Client) isSelfAddress(address netip.AddrPort) bool {
 	return false
 }
 
+func localEndpointAddress(raw string) netip.AddrPort {
+	local, _ := netip.ParseAddrPort(raw)
+	normalized, _ := normalizeDiscoveryAddress(local)
+	return normalized
+}
+
 func endpointHasAddress(snapshot endpoint.Snapshot, address netip.AddrPort) bool {
-	if local, err := netip.ParseAddrPort(snapshot.ListenAddress); err == nil {
-		if normalized, valid := normalizeDiscoveryAddress(local); valid && normalized == address {
-			return true
-		}
-	}
-	for _, candidate := range snapshot.Candidates {
-		local, err := netip.ParseAddrPort(candidate.Address)
-		if err != nil {
-			continue
-		}
-		if normalized, valid := normalizeDiscoveryAddress(local); valid && normalized == address {
-			return true
-		}
-	}
-	return false
+	return localEndpointAddress(snapshot.ListenAddress) == address ||
+		slices.ContainsFunc(snapshot.Candidates, func(candidate endpoint.Candidate) bool {
+			return localEndpointAddress(candidate.Address) == address
+		})
 }
 
 func (c *Client) discoveryEvictionCandidate(now time.Time, incoming discovery.Source) (netip.AddrPort, bool) {

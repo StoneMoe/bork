@@ -16,5 +16,5 @@ Bork is a lightweight, low-latency, decentralized voice chat app for gaming.
 
 - When members cannot find each other, the room status now identifies whether Bork is checking STUN, contacting the tracker, waiting for another member, or punching a discovered UDP address. Both members must use the exact same invitation and should use the same Bork version.
 - Settings → Diagnostics lets you copy a report or open the log folder. The report includes local and remote IP addresses, so share it only with people you trust. It omits the invitation, room secret, tracker paths and query strings, and local log path.
-- On Windows the log is `%LocalAppData%\bork\logs\bork.log`. It rotates at 4 MiB and retains one previous copy.
+- On Windows the log is `%LocalAppData%\bork\logs\bork.log`. Instances running under the same user share this log. It rotates at 4 MiB and retains one previous copy. The empty `bork.log.lock` file coordinates writes and rotation.
 - Windows builds embed the Microsoft WebView2 Evergreen Bootstrapper. If WebView2 installation still fails, use Microsoft's Evergreen Standalone Installer from the [official WebView2 download page](https://developer.microsoft.com/microsoft-edge/webview2/#download-section).
