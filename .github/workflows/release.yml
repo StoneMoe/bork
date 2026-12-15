@@ -60,7 +60,8 @@ jobs:
           name: native-android
           path: incoming
       - name: 准备 Android 签名工具
-        run: sdkmanager --install 'build-tools;35.0.0'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;35.0.0'
       - name: 使用长期应用证书签名
         env:
           BORK_ANDROID_KEYSTORE: ${{ secrets.BORK_ANDROID_KEYSTORE }}
