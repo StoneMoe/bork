@@ -1,0 +1,161 @@
+//! 只向本地 egui 上下文发送事件，不使用系统键盘、剪贴板或音频设备。
+use super::*;
+use bork_engine::NetworkConfig;
+use eframe::App as _;
+use egui::{Event, ImeEvent, Key, Modifiers, PointerButton, RawInput, Rect, pos2};
+
+struct Window {
+    ctx: Context,
+    app: App,
+    time: f64,
+}
+
+impl Window {
+    fn new() -> Self {
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let engine = crate::Engine::new(NetworkConfig::loopback()).unwrap();
+        let app = App::new(
+            &cc,
+            Host {
+                engine,
+                logs: None,
+                warning: None,
+            },
+        );
+        let mut window = Self { ctx, app, time: 0. };
+        window.idle();
+        window
+    }
+
+    fn step(&mut self, events: Vec<Event>) {
+        self.time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 620.))),
+            events,
+            time: Some(self.time),
+            focused: true,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = self.ctx.run_ui(input, |ui| {
+            self.app.logic(&self.ctx, &mut frame);
+            if self.app.state.room.is_some() {
+                let state = Arc::make_mut(&mut self.app.state);
+                state.audio.running = true;
+                state.audio.capture = true;
+            }
+            self.app.ui(ui, &mut frame);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn idle(&mut self) {
+        for _ in 0..4 {
+            self.step(vec![]);
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.step(vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+    }
+
+    fn hover(&mut self, x: f32, y: f32) {
+        self.step(vec![Event::PointerMoved(pos2(x, y))]);
+        self.idle();
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.hover(x, y);
+        for pressed in [true, false] {
+            self.step(vec![Event::PointerButton {
+                pos: pos2(x, y),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        self.idle();
+    }
+}
+
+#[test]
+fn compose_name_then_enter_and_leave() {
+    let mut w = Window::new();
+    w.click(300., 313.);
+    assert!(w.app.lobby.page == crate::lobby::Page::Create);
+    w.step(vec![Event::Ime(ImeEvent::Preedit {
+        text: "fangjian".into(),
+        active_range_chars: None,
+    })]);
+    w.step(vec![Event::Ime(ImeEvent::Commit("房间".into()))]);
+    w.key(Key::Enter);
+    w.idle();
+    let room = w.app.state.room.as_ref().expect("提交中文房间名");
+    assert_eq!(room.name, "房间");
+    w.click(46., 47.);
+    assert!(w.app.state.room.is_none());
+    w.click(285., 435.);
+    assert_eq!(
+        w.app.state.room.as_ref().expect("点击最近房间").name,
+        "房间"
+    );
+}
+
+#[test]
+fn escape_during_key_capture_keeps_settings_open() {
+    let mut w = Window::new();
+    w.click(if cfg!(windows) { 729. } else { 846. }, 47.);
+    assert!(w.app.settings.is_some());
+    w.click(623., 286.);
+    assert!(w.app.state.preferences.ptt);
+    w.click(620., 342.);
+    w.key(Key::Escape);
+    assert!(w.app.settings.is_some());
+    w.key(Key::Escape);
+    assert!(w.app.settings.is_none());
+}
+
+#[test]
+fn volume_popup_survives_pointer_crossing() {
+    let mut w = Window::new();
+    w.app.execute(Command::Create("Audio".into()));
+    w.idle();
+    w.hover(794., 553.);
+    w.hover(790., 530.);
+    w.click(730., 504.);
+    assert_ne!(w.app.state.settings.capture_gain, 100);
+    assert_eq!(w.app.state.settings.playback_gain, 100);
+    w.click(795., 553.);
+    assert!(w.app.state.local.muted);
+}
+
+#[test]
+fn minimize_coalesces_updates_until_restore() {
+    let mut w = Window::new();
+    w.app.execute(Command::Create("后台通话".into()));
+    w.idle();
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .minimized = Some(true);
+    let mut frame = eframe::Frame::_new_kittest();
+    for name in ["甲", "乙"] {
+        w.app.execute(Command::SetNickname(name.into()));
+        let _ = w.ctx.run_logic(&input, |ctx| w.app.logic(ctx, &mut frame));
+    }
+    assert_eq!(w.app.state.local.nickname(), "");
+    w.idle();
+    assert_eq!(w.app.state.local.nickname(), "乙");
+    assert!(w.app.state.room.is_some());
+}

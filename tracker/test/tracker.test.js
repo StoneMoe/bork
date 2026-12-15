@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import test from "node:test";
 
-import worker, { buildSuccessBody, MAX_SWARM_PEERS, Swarm } from "../src/index.js";
+import { buildSuccessBody, MAX_SWARM_PEERS } from "../src/index.js";
+import worker, { Swarm } from "../src/worker.js";
 
 test("announces require a Bork user agent", async () => {
   const response = await worker.fetch(new Request("https://tracker.test/announce"), {});
@@ -76,6 +77,53 @@ test("the compact response includes declared IPv4 and IPv6 peers", async () => {
   );
 });
 
+test("parallel mappings on one public IP renew and stop independently", async () => {
+  const storage = new MemoryStorage();
+  const swarm = new Swarm({ storage });
+  const owner = "01".repeat(20);
+  const observer = "02".repeat(20);
+  const ip = "c0000201";
+  await Promise.all([6881, 6882].map((port) => announce(swarm, owner, ip, port)));
+  const renewal = await announce(swarm, owner, ip, 6881);
+  assert.equal(storage.peers.length, 2);
+  assert.match(await renewal.text(), /5:peers0:/);
+
+  const first = await announce(swarm, observer, ip, 6883);
+  const body = Buffer.from(await first.arrayBuffer());
+  assert.ok(body.includes(Buffer.from("c00002011ae1", "hex")));
+  assert.ok(body.includes(Buffer.from("c00002011ae2", "hex")));
+
+  await announce(swarm, owner, ip, 6881, true);
+  const second = await announce(swarm, observer, ip, 6883);
+  const expected = buildSuccessBody(Buffer.from(ip, "hex"), [{ address: ip, port: 6882 }]);
+  assert.deepEqual(new Uint8Array(await second.arrayBuffer()), expected);
+});
+
+test("numwant can return the entire swarm and legacy pages advance across renewals", async () => {
+  const storage = new MemoryStorage();
+  const swarm = new Swarm({ storage });
+  const owner = "01".repeat(20);
+  const ip = "c0000201";
+  const candidates = Array.from({ length: 60 }, (_, index) => ({ address: ip, port: 6881 + index }));
+  storage.peers = candidates.map((candidate) => ({ ...candidate, peerID: owner, seenAt: Date.now() }));
+  const env = { SWARMS: { idFromName: (name) => name, get: () => swarm } };
+  const query = `info_hash=${"a".repeat(20)}&peer_id=${"b".repeat(20)}&port=7000&uploaded=0&downloaded=0&left=0`;
+  async function request(numwant, expected) {
+    const req = new Request(`https://tracker.test/announce?${query}${numwant}`, {
+      headers: { "CF-Connecting-IP": "192.0.2.2", "User-Agent": "Bork-test" },
+    });
+    const response = await worker.fetch(req, env);
+    const body = buildSuccessBody(Uint8Array.of(192, 0, 2, 2), expected);
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), body);
+  }
+
+  await request("&numwant=500", candidates);
+  await request("", candidates.slice(0, 50));
+  await announce(swarm, owner, ip, 6881);
+  await request("&numwant=-1", [...candidates.slice(50), ...candidates.slice(0, 40)]);
+  await request("&numwant=0", []);
+});
+
 test("success dictionaries use canonical bencode key order", () => {
   const body = buildSuccessBody(Uint8Array.of(192, 0, 2, 1), []);
   const text = new TextDecoder().decode(body);
@@ -113,12 +161,14 @@ test("a swarm has a fixed registration and read limit", async () => {
     storage.peers.push({
       peerID: index.toString(16).padStart(40, "0"),
       address: "0a010203",
-      port: 6881,
+      port: 6881 + index,
       seenAt: now,
     });
   }
 
-  await announce(new Swarm({ storage }), "ff".repeat(20), "0a010204", 6882);
+  const expected = buildSuccessBody(Uint8Array.of(10, 1, 2, 4), storage.peers);
+  const reply = await announce(new Swarm({ storage }), "ff".repeat(20), "0a010204", 6882, false, MAX_SWARM_PEERS);
+  assert.deepEqual(new Uint8Array(await reply.arrayBuffer()), expected);
 
   assert.equal(storage.peers.length, MAX_SWARM_PEERS);
   assert.equal(storage.peers.some((peer) => peer.peerID === "0".repeat(40)), false);
@@ -126,7 +176,7 @@ test("a swarm has a fixed registration and read limit", async () => {
   assert.equal(storage.getCalls, 1);
 });
 
-async function announce(swarm, peerID, address, port, stopped = false) {
+async function announce(swarm, peerID, address, port, stopped = false, numWant = 32) {
   return swarm.fetch(
     new Request("https://swarm/announce", {
       method: "POST",
@@ -135,7 +185,7 @@ async function announce(swarm, peerID, address, port, stopped = false) {
         address,
         externalIP: address,
         port,
-        numWant: 32,
+        numWant,
         stopped,
       }),
     }),
@@ -148,18 +198,19 @@ function percentEncode(value) {
 
 class MemoryStorage {
   constructor() {
+    this.kv = this;
     this.peers = undefined;
     this.alarmAt = null;
     this.deleteAllCalls = 0;
     this.getCalls = 0;
   }
 
-  async get() {
+  get() {
     this.getCalls += 1;
     return this.peers;
   }
 
-  async put(key, value) {
+  put(key, value) {
     assert.equal(key, "peers");
     this.peers = value;
   }

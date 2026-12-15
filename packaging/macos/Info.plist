@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleName</key><string>Bork</string>
+    <key>CFBundleExecutable</key><string>bork</string>
+    <key>CFBundleIdentifier</key><string>moe.iii.bork</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.0.0</string>
+    <key>CFBundleIconFile</key><string>Bork.icns</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Bork 使用麦克风与房间成员进行语音通话。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Bork 在本地网络中发现并连接房间成员。</string>
+    <key>NSBonjourServices</key><array><string>_bork._udp</string></array>
+</dict>
+</plist>

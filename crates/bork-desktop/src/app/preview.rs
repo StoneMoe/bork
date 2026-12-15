@@ -1,0 +1,193 @@
+//! 仅供本机验证。使用独立的内存配置和回环房间，截图只读取 Bork 的渲染目标。
+use super::{App, Settings};
+use crate::lobby::Page;
+use bork_engine::{Command, Engine, Language, NetworkConfig, Preferences, Theme};
+use eframe::egui::{Context, ViewportCommand};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(crate) struct Preview {
+    peers: Vec<Engine>,
+    #[cfg(windows)]
+    window: Option<std::sync::mpsc::Sender<()>>,
+    at: Option<Instant>,
+    pending: Option<Instant>,
+}
+
+impl App {
+    pub(super) fn preview_transfers(&mut self) {
+        use bork_engine::{FileStatus, Transfer, TransferId};
+        if !self.room.preview_files {
+            return;
+        }
+        let Some(room) = std::sync::Arc::make_mut(&mut self.state).room.as_mut() else {
+            return;
+        };
+        for (i, peer) in room.members.iter().take(3).enumerate() {
+            let (name, status, transferred) = match i {
+                0 => ("团建计划书.pdf", FileStatus::Completed, 2036787),
+                1 => ("Preview.png", FileStatus::Transferring, 1321023),
+                _ => (
+                    "周五游戏厅 - 玩家配置信息备份与迁移.zip",
+                    FileStatus::Offered,
+                    0,
+                ),
+            };
+            room.transfers.push(Transfer {
+                id: TransferId([i as u8; 16]),
+                peer: peer.id,
+                outgoing: i == 1,
+                name: name.into(),
+                status,
+                size: 2036787,
+                transferred,
+                digest: [2; 32],
+            });
+        }
+    }
+
+    pub(super) fn preview(mut self) -> Self {
+        let Ok(scene) = std::env::var("BORK_PREVIEW") else {
+            return self;
+        };
+        let engine = &self.host.engine;
+        if scene.contains("update") {
+            self.updates.preview(&scene);
+        }
+        let lang = if scene.contains("en-") {
+            Language::English
+        } else {
+            Language::Chinese
+        };
+        let theme = if scene.contains("light") {
+            Theme::Light
+        } else {
+            Theme::Dark
+        };
+        engine
+            .execute(Command::SetPreferences(Preferences {
+                language: lang,
+                theme,
+                ..Default::default()
+            }))
+            .unwrap();
+        engine.execute(Command::SetNickname("Lake".into())).unwrap();
+        for name in ["Bork 语音", "周五游戏厅", "Voice room"] {
+            if !scene.contains("history") {
+                break;
+            }
+            engine.execute(Command::Create(name.into())).unwrap();
+            engine.execute(Command::Leave).unwrap();
+        }
+        if scene.contains("room") || scene.contains("alone") {
+            engine
+                .execute(Command::Create("周五游戏厅".into()))
+                .unwrap();
+        }
+        if scene.contains("room") {
+            for (i, name) in ["阿橙", "Maya", "Noah", "北岛"].iter().enumerate() {
+                let peer = Engine::new(NetworkConfig::loopback()).unwrap();
+                peer.execute(Command::SetNickname(name.to_string()))
+                    .unwrap();
+                peer.execute(Command::SetCaptureMuted(i == 0)).unwrap();
+                peer.execute(Command::SetPlaybackMuted(i == 3)).unwrap();
+                peer.execute(Command::Join(engine.share_invite().unwrap()))
+                    .unwrap();
+                self.preview.peers.push(peer);
+            }
+        }
+        #[cfg(windows)]
+        if scene.contains("room-video") {
+            let (source, guard) = crate::video::fixture::test_source();
+            self.preview.window = Some(guard);
+            self.preview.peers[0]
+                .execute(Command::StartScreen {
+                    source,
+                    system_audio: false,
+                })
+                .unwrap();
+        }
+        self.room.preview_files = scene.contains("room-files");
+        #[cfg(windows)]
+        if scene.contains("room-sources") {
+            use bork_engine::SourceKind;
+            let (mut source, guard) = crate::video::fixture::test_source();
+            self.preview.window = Some(guard);
+            source.name = "DISPLAY1".into();
+            source.kind = SourceKind::Monitor;
+            source.primary = true;
+            let mut window = source.clone();
+            window.primary = false;
+            window.kind = SourceKind::Window;
+            window.name = "Bork · 周五游戏厅 — 窗口预览".into();
+            window.width = 1024;
+            window.height = 680;
+            self.room.sources = Some(vec![source, window]);
+        }
+        if scene.contains("create") {
+            self.lobby.open(Page::Create);
+        }
+        if scene.contains("join") {
+            self.lobby.open(Page::Join);
+        }
+        if scene.contains("settings") {
+            let mut settings = Settings::new(&engine.snapshot());
+            settings.preview(&scene);
+            self.settings = Some(settings);
+        }
+        if std::env::var_os("BORK_PREVIEW_PATH").is_some() {
+            self.preview.at = Some(
+                Instant::now()
+                    + Duration::from_millis(if scene.contains("room-video") {
+                        8000
+                    } else {
+                        1100
+                    }),
+            );
+        }
+        self
+    }
+}
+
+impl Preview {
+    // 硬件编码器和驱动的首次初始化耗时不固定。优先截取实际绘制的首帧，超时才保留等待界面。
+    pub(crate) fn video_ready(&mut self) {
+        if self.at.is_some() {
+            self.at = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn capture(&mut self, ctx: &Context) {
+        if let Some(requested) = self.pending {
+            // wgpu 在绘制时轮询异步回读。静止页面需继续驱动，直到回调执行。
+            if requested.elapsed() < Duration::from_secs(8) {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
+        let Some(deadline) = self.at else { return };
+        if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+            ctx.request_repaint_after(delay);
+            return;
+        }
+        self.at = None;
+        self.pending = Some(Instant::now());
+        ctx.request_repaint();
+        let exit = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            let bytes: Vec<_> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+            image::save_buffer(
+                std::env::var_os("BORK_PREVIEW_PATH").unwrap(),
+                &bytes,
+                image.width() as u32,
+                image.height() as u32,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+            exit.send_viewport_cmd(ViewportCommand::Close);
+            exit.request_repaint();
+        });
+    }
+}

@@ -1,14 +1,12 @@
-# Wails-generated workspace: bindings, packaging assets, dev and release binaries.
 /build/
-/internal/webassets/dist/
-
-/frontend/node_modules/
-/frontend/package.json.md5
+/.wrangler/
+/target/
+/mobile/build/
+/mobile/.gradle/
+/mobile/.kotlin/
+/mobile/local.properties
+/mobile/.idea/
 /tmp/
-*.test
-*.out
 *.log
-*-res.syso
-*.exe~
 .DS_Store
 Thumbs.db

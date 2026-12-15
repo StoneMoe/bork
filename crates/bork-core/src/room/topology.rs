@@ -1,0 +1,191 @@
+use super::{Path, Peer, PeerId, public_endpoint, valid_address};
+use bytes::{Buf, BufMut, Bytes};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+pub(super) const REFRESH: Duration = Duration::from_secs(10);
+pub(super) const TTL: Duration = Duration::from_secs(30);
+
+pub(super) fn usable(address: SocketAddr, path: Path) -> bool {
+    if public_endpoint(address) {
+        return true;
+    }
+    // 桥的局域网与最终接收者的局域网可能不同。
+    let Path::Direct(from) = path else {
+        return false;
+    };
+    if !valid_address(address) {
+        return false;
+    }
+    match (address.ip(), from.ip()) {
+        (IpAddr::V4(ip), IpAddr::V4(other)) => ip.is_private() && other.is_private(),
+        (IpAddr::V6(ip), IpAddr::V6(other)) => ip.is_unique_local() && other.is_unique_local(),
+        _ => false,
+    }
+}
+
+fn put_address(dest: &mut Vec<u8>, address: SocketAddr) {
+    dest.push(if address.is_ipv4() { 4 } else { 6 });
+    dest.put_u16(address.port());
+    match address.ip() {
+        IpAddr::V4(ip) => dest.extend_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => dest.extend_from_slice(&ip.octets()),
+    }
+}
+
+fn read_addresses(mut input: &[u8], list: &mut Vec<SocketAddr>) -> Option<usize> {
+    let before = input.len();
+    let count = input.try_get_u16().ok()?;
+    for _ in 0..count {
+        let family = input.try_get_u8().ok()?;
+        let port = input.try_get_u16().ok()?;
+        let ip: IpAddr = match family {
+            4 => std::net::Ipv4Addr::from(input.try_get_u32().ok()?).into(),
+            6 => std::net::Ipv6Addr::from(input.try_get_u128().ok()?).to_canonical(),
+            _ => return None,
+        };
+        if port == 0 {
+            return None;
+        }
+        list.push(SocketAddr::new(ip, port));
+    }
+    Some(before - input.len())
+}
+
+pub(super) fn encode(
+    local: &BTreeSet<SocketAddr>,
+    direct: &BTreeMap<PeerId, SocketAddr>,
+    recipient: PeerId,
+    path: Path,
+) -> Bytes {
+    let mut encoded = vec![0; 2];
+    let mut count = 0u16;
+    for &addr in local
+        .iter()
+        .filter(|&&addr| usable(addr, path))
+        .take(u16::MAX as usize)
+    {
+        put_address(&mut encoded, addr);
+        count += 1;
+    }
+    encoded[..2].copy_from_slice(&count.to_be_bytes());
+    for (&id, &addr) in direct {
+        if id == recipient {
+            continue;
+        }
+        encoded.extend_from_slice(id.as_bytes());
+        let show = usable(addr, path);
+        encoded.put_u16(show.into());
+        if show {
+            put_address(&mut encoded, addr);
+        }
+    }
+    encoded.into()
+}
+
+pub(super) struct Topology {
+    pub candidates: Vec<SocketAddr>,
+    pub own_count: usize, // 首段是发送者自己的端点，后续是它观察到的邻居。
+    pub neighbors: BTreeSet<PeerId>,
+}
+
+pub(super) fn decode(mut input: &[u8]) -> Option<Topology> {
+    let mut candidates = vec![];
+    let mut neighbors = BTreeSet::new();
+    input.advance(read_addresses(input, &mut candidates)?);
+    let own_count = candidates.len();
+    while !input.is_empty() {
+        let (id, tail) = input.split_first_chunk::<16>()?;
+        neighbors.insert(PeerId::from_bytes(*id)?);
+        input = &tail[read_addresses(tail, &mut candidates)?..];
+    }
+    Some(Topology {
+        candidates,
+        own_count,
+        neighbors,
+    })
+}
+
+pub(super) fn encode_assignment(ids: &[PeerId]) -> Bytes {
+    let mut bytes = Vec::with_capacity(4 + 16 * ids.len());
+    bytes.put_u32(ids.len() as u32);
+    for id in ids {
+        bytes.extend_from_slice(id.as_bytes());
+    }
+    bytes.into()
+}
+
+pub(super) fn decode_assignment(mut input: &[u8], local: PeerId) -> Option<Vec<PeerId>> {
+    let count = input.try_get_u32().ok()? as usize;
+    if count.checked_mul(16)? != input.len() {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for raw in input.as_chunks::<16>().0 {
+        let id = PeerId::from_bytes(*raw)?;
+        if id != local {
+            ids.insert(id);
+        }
+    }
+    Some(ids.into_iter().collect())
+}
+
+/// 每次选择能多覆盖最多成员的直连节点。BTreeMap 使覆盖量相同时 PeerID 小者优先。
+pub(super) fn fanout(
+    local: PeerId,
+    peers: &BTreeMap<PeerId, Peer>,
+    now: Instant,
+) -> BTreeMap<PeerId, Vec<PeerId>> {
+    let mut uncovered = BTreeSet::new();
+    let mut plan: BTreeMap<PeerId, Vec<PeerId>> = BTreeMap::new();
+    let mut direct = Vec::new();
+    for (&id, peer) in peers {
+        match peer.path() {
+            Some(Path::Direct(_)) => {
+                uncovered.insert(id);
+                direct.push((id, peer));
+            }
+            Some(Path::Bridge { via, .. }) => {
+                // 活动桥接路径已验证，另一条尚未确认的拓扑声明不能代替它。
+                plan.entry(via).or_default().push(id);
+            }
+            None => {}
+        }
+    }
+    // 覆盖人数相同时从自己的下一个 PeerID 开始选。全互连房间的转发负载因此分布在所有成员上。
+    let start = direct.partition_point(|(id, _)| *id < local);
+    direct.rotate_left(start);
+    while !uncovered.is_empty() {
+        let mut best = None;
+        let mut best_count = 0;
+        for &(id, peer) in &direct {
+            let count = uncovered
+                .iter()
+                .filter(|&&target| target == id || peer.claims(target, now))
+                .count();
+            if count > best_count {
+                best = Some((id, peer));
+                best_count = count;
+            }
+        }
+        let Some((via, peer)) = best else {
+            break;
+        };
+        uncovered.remove(&via);
+        let assigned = plan.entry(via).or_default();
+        uncovered.retain(|&id| {
+            if !peer.claims(id, now) {
+                return true;
+            }
+            assigned.push(id);
+            false
+        });
+    }
+    // 转发者已经从源收到一份，不能再被其他转发者覆盖。
+    let selected = plan.keys().copied().collect::<BTreeSet<_>>();
+    for targets in plan.values_mut() {
+        targets.retain(|id| !selected.contains(id));
+    }
+    plan
+}

@@ -1,24 +1,23 @@
 # HTTP BitTorrent Tracker
 
-The tracker serves BEP 3 HTTP announces at `/announce` and always returns the
-compact peer format allowed by BEP 23. IPv6 peers use the BEP 7 `peers6` field,
-and the observed source address uses the BEP 24 `external ip` field. Each
-`info_hash` is kept in its own Durable Object, and registrations expire after
-15 minutes. A Durable Object alarm removes expired peers even when no later
-announce arrives. Each swarm stores at most 500 peers and each request reads at
-most one bounded swarm record. A new registration replaces the least recently
-seen peer when the swarm is full. Clients are asked to announce every 5 minutes.
+Tracker 在 `/announce` 接受 BEP 3 的 HTTP 请求。请求的 `User-Agent` 必须以 `Bork` 开头，并带有
+`info_hash`、`peer_id`、`port`、`uploaded`、`downloaded` 和 `left` 参数。
+支持 `started`、`completed` 和 `stopped` 事件。
 
-The request must include the standard `info_hash`, `peer_id`, `port`,
-`uploaded`, `downloaded`, and `left` fields. `started`, `completed`, and
-`stopped` events are accepted. When an announce includes `ip`, that valid IPv4
-or IPv6 address is registered instead of the request source address. The source
-address is still returned as `external ip`.
+每个候选地址单独公告。Tracker 优先使用 `ip` 指定的 IPv4 或 IPv6 地址，省略时使用请求源地址。
+同一 `peer_id` 可以在同一 IP 上公告多个端口。续约与 `stopped` 只影响指定的 IP 与端口。
 
-`/announce` accepts only requests whose `User-Agent` starts with `Bork`.
+响应使用 BEP 23 紧凑格式，IPv6 候选放在 BEP 7 的 `peers6` 中，BEP 24 的 `external ip` 返回请求源地址。
+Tracker 排除请求方 `peer_id` 的全部记录，按 IP 和端口去重。`numwant=500` 可一次获取全部剩余候选。
+省略 `numwant` 或指定 `-1` 时默认返回最多 50 个候选。若一页放不下，同一注册下次续约时从下一页继续。
 
-Deploy from this directory with:
+每个 `info_hash` 使用独立的 [SQLite Durable Object](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#synchronous-kv-api)。
+每次请求读取一次房间记录。每个房间最多存储 500 条注册，满时淘汰最久未续约的记录。
+建议每 5 分钟续约。15 分钟未续约的记录会过期，即使没有后续请求，Durable Object 的定时器也会清理这些记录。
+
+在本目录执行测试和部署命令。
 
 ```console
+npm test
 wrangler deploy
 ```

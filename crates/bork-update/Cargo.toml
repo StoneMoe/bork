@@ -1,0 +1,15 @@
+[package]
+name = "bork-update"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+data-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"

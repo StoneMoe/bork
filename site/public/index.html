@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#090e2c">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+  <title>Bork — Voice chat for gaming</title>
+  <link rel="icon" href="./appicon.ico">
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./messages.js"></script>
+  <script defer src="./release.js"></script>
+  <script defer src="./site.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.4" ry="10"/><path d="M2 12h20"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path d="M1 3.6 10 2.4v8.8H1zm10.5-1.4L23 .6v10.6H11.5zM1 12.7h9v8.8l-9-1.3zm10.5 0H23v10.7l-11.5-1.6z"/></symbol>
+    <symbol id="mac" viewBox="0 0 24 24"><path d="M17.8.8c.1 1.2-.6 2.7-1.4 3.6-1 1-2.4 1.8-3.8 1.7-.2-1.4.6-2.8 1.4-3.7.9-.9 2.4-1.6 3.8-1.6ZM21.3 8.2c-1.8 1-2.8 2.6-2.7 4.6 0 2.5 1.5 4.1 3.3 4.9-.5 1.4-1.2 2.7-2.2 4-1.1 1.4-2 2-3.3 1.9-1.4-.1-2.1-.9-4-.9-1.5 0-2.3.8-3.8.9-1.2 0-2.1-.6-3.3-2.2-1.8-2.4-3.2-6-3-9 .2-3.6 2.7-6.2 6-6.2 1.6 0 3.1 1 4.1 1 1.1 0 2.8-1.2 4.7-1.1 1.8.1 3.2.8 4.2 2.1Z"/></symbol>
+    <symbol id="linux" viewBox="0 0 24 24"><path d="M11.9 1c-4.3 0-4.8 4.1-4.8 6.8 0 2.2-3.6 5.2-3.4 9.2-1.5.3-1.1 1.9-2 3-.6.7 0 1.7 1.3 1.8l4.5 1.1c1.1.2 1.8-.4 2.2-1.3h4.7c.4 1.1 1.2 1.6 2.4 1.4 1.8-.4 2.5-1.5 4.7-2 1.1-.2 1.4-1 .7-1.8-.8-.9-1.1-2.4-2-2.6.1-4.3-3.2-6.5-3.3-8.9C16.7 4.7 16.5 1 11.9 1Z"/><path fill="#151934" d="M9.8 10.1 12 11.4l2.1-1.3c2.6 2.4 4.3 8.4.4 9.6-1.5.5-3.5.6-5-.1-4.2-1.7-1.5-7.2.3-9.5ZM9.9 5.3c1.6 0 1.7 3 .1 3s-1.7-3-.1-3Zm4.1-.1c1.7 0 1.7 3 .1 3s-1.8-3-.1-3Zm-4.4 3.7L12 7.6l2.5 1.3-2.5 1.4Z"/></symbol>
+    <symbol id="android" viewBox="0 0 24 24"><path fill-rule="evenodd" d="m4.1 4.8 1.1-.6 2.2 3.7a12.6 12.6 0 0 1 9.2 0l2.2-3.7 1.1.6-2.2 3.7a11.2 11.2 0 0 1 6 9.4H.3a11.2 11.2 0 0 1 6-9.4zM6.5 12a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2Zm11 0a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2Z"/></symbol>
+  </svg>
+
+  <main>
+    <div class="hero">
+      <header class="wrap">
+        <div class="brand"><img src="./appicon.ico" width="38" height="38" alt="">Bork</div>
+        <nav>
+          <a href="https://github.com/StoneMoe/bork">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+          <label class="locale">
+            <svg aria-hidden="true"><use href="#globe"/></svg>
+            <span id="currentLang">English</span>
+            <svg aria-hidden="true"><use href="#right"/></svg>
+            <select id="language" aria-label="Language">
+              <option value="en" lang="en">English</option>
+              <option value="zh-CN" lang="zh-CN">简体中文</option>
+              <option value="zh-TW" lang="zh-TW">繁體中文</option>
+              <option value="ja" lang="ja">日本語</option>
+              <option value="ko" lang="ko">한국어</option>
+            </select>
+          </label>
+        </nav>
+      </header>
+      <section class="intro wrap">
+        <h1><span data-text="line1">Voice chat for</span> <em data-text="line2">game night.</em></h1>
+        <p data-text="intro">Create a room and share the invite. Low latency, no sign-up, just you and your friends.</p>
+        <div class="actions">
+          <a class="primary" id="primary" href="#platforms">
+            <svg aria-hidden="true"><use href="#arrow"/></svg><span>Explore platforms</span>
+          </a>
+          <button id="guide" type="button" aria-haspopup="dialog" hidden>
+            <span data-text="install"></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8v.2"/></svg>
+          </button>
+        </div>
+        <div class="meta" id="status"></div>
+        <noscript><a href="https://github.com/StoneMoe/bork/releases/latest">GitHub Releases ↗</a></noscript>
+      </section>
+    </div>
+
+    <section class="platforms wrap" id="platforms" aria-labelledby="listTitle" tabindex="-1" hidden>
+      <div class="section-head">
+        <h2 id="listTitle" data-text="platforms"></h2>
+        <a id="notes" hidden><span data-text="notes"></span><svg aria-hidden="true"><use href="#external"/></svg></a>
+      </div>
+      <div id="choices"></div>
+    </section>
+  </main>
+
+  <template id="choice">
+    <button type="button" class="choice" aria-haspopup="dialog">
+      <svg class="os" aria-hidden="true"><use/></svg>
+      <span class="name"><strong></strong><small></small></span>
+      <svg class="more" aria-hidden="true"><use href="#right"/></svg>
+    </button>
+  </template>
+  <dialog aria-labelledby="platformName">
+    <form method="dialog">
+      <button id="close" aria-label="Close"><svg aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </form>
+    <svg class="os" aria-hidden="true"><use/></svg>
+    <h2 id="platformName"></h2>
+    <div class="meta" id="details"></div>
+    <p id="instructions"></p>
+    <code hidden>chmod +x bork-linux-x86_64<br>./bork-linux-x86_64</code>
+    <a class="primary" id="download" hidden><svg aria-hidden="true"><use href="#down"/></svg><span></span></a>
+    <a id="fallback" hidden><span data-text="fallback"></span><svg aria-hidden="true"><use href="#external"/></svg></a>
+  </dialog>
+</body>
+</html>

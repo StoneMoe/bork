@@ -1,0 +1,479 @@
+mod endpoint;
+mod local;
+#[cfg_attr(target_vendor = "apple", path = "bonjour.rs")]
+mod mdns;
+mod stun;
+pub(crate) mod tracker;
+
+use crate::{NetworkConfig, PeerId};
+use bork_core::{
+    protocol::RoomKeys,
+    room::{Delivery, Hint, Input, Source, public_endpoint as public},
+};
+use reqwest::Url;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+
+use endpoint::Endpoint;
+
+type Events = mpsc::Sender<Event>;
+
+enum Event {
+    Hint(Hint),
+    Binding(SocketAddr, stun::Attempt),
+    Interfaces(Vec<SocketAddr>),
+    Mapped(Option<SocketAddr>),
+    Gateway(portmapper::ProbeOutput),
+    Tracker(String, SocketAddr, Option<Vec<SocketAddr>>),
+    Unavailable(&'static str),
+}
+
+pub(crate) enum Incoming {
+    Packet(SocketAddr, usize),
+    Discovery(Input<'static>),
+    Status,
+    Sent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Discovering,
+    Stun,
+    ContactingTracker,
+    Tracker,
+    TrackerFailed,
+    Punching,
+    Connected,
+}
+
+pub(crate) struct Network {
+    pub endpoint: Endpoint,
+    local: Vec<SocketAddr>,
+    stun: stun::Bindings,
+    stun_servers: Vec<String>,
+    mapping: Option<SocketAddr>,
+    gateway: Option<portmapper::ProbeOutput>,
+    trackers: Vec<Arc<tracker::Tracker>>,
+    status: BTreeMap<(String, SocketAddr), Option<usize>>,
+    failures: Vec<&'static str>,
+    tag: [u8; 16],
+    local_id: String,
+    local_tasks: JoinSet<()>,
+    announcements: watch::Sender<BTreeSet<SocketAddr>>,
+    rx: mpsc::Receiver<Event>,
+    tx: Events,
+    tasks: JoinSet<()>,
+    registrations: JoinSet<()>,
+    refresh: tokio::time::Interval,
+    check_stun: bool,
+    gateway_network: Option<watch::Sender<Vec<SocketAddr>>>,
+}
+
+fn local_addresses(bound: SocketAddr) -> io::Result<Vec<SocketAddr>> {
+    if !bound.ip().is_unspecified() {
+        return Ok(vec![bound]);
+    }
+    let mut ips: Vec<_> = if_addrs::get_if_addrs()?
+        .iter()
+        .map(|interface| interface.ip().to_canonical())
+        .filter(|ip| ip.is_ipv4() || bound.is_ipv6())
+        .map(|ip| SocketAddr::new(ip, bound.port()))
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    Ok(ips)
+}
+
+async fn watch_interfaces(bound: SocketAddr, tx: Events) {
+    if !bound.ip().is_unspecified() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if let Ok(Ok(addrs)) = tokio::task::spawn_blocking(move || local_addresses(bound)).await
+            && tx.send(Event::Interfaces(addrs)).await.is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn public_candidates(addrs: Vec<SocketAddr>) -> BTreeSet<SocketAddr> {
+    addrs.into_iter().filter(|addr| public(*addr)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn announce_keeps_all_distinct_public_ports_and_ipv6_interfaces() {
+    let ports = (3000..3005).map(|port| SocketAddr::from(([203, 0, 113, 5], port)));
+    let interfaces = (1..=3).map(|n| SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, n], 3000)));
+    let expected: BTreeSet<_> = ports.chain(interfaces).collect();
+    let mut candidates: Vec<_> = expected.iter().copied().collect();
+    candidates.extend([
+        ([203, 0, 113, 5], 3000).into(),
+        ([100, 64, 0, 1], 3000).into(),
+        ([10, 0, 0, 1], 3000).into(),
+        "[fd00::1]:3000".parse::<SocketAddr>().unwrap(),
+    ]);
+    assert_eq!(public_candidates(candidates), expected);
+}
+
+impl Network {
+    pub fn start(config: &NetworkConfig, keys: &RoomKeys, id: PeerId) -> io::Result<Self> {
+        let endpoint = Endpoint::bind(config.udp_listen)?;
+        let addr = endpoint.addr;
+        let (tx, rx) = mpsc::channel(256);
+        let local_only = addr.ip().is_loopback();
+        let mut network = Self {
+            endpoint,
+            local: local_addresses(addr).unwrap_or_default(),
+            stun: Default::default(),
+            stun_servers: config.stun_servers.clone(),
+            mapping: None,
+            gateway: None,
+            trackers: vec![],
+            status: BTreeMap::new(),
+            failures: vec![],
+            tag: keys.room_tag,
+            local_id: format!("{:016x}", getrandom::u64().map_err(io::Error::other)?),
+            local_tasks: JoinSet::new(),
+            announcements: watch::channel(BTreeSet::new()).0,
+            tx,
+            rx,
+            tasks: JoinSet::new(),
+            registrations: JoinSet::new(),
+            refresh: tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(20),
+            ),
+            check_stun: !local_only && !config.stun_servers.is_empty(),
+            gateway_network: None,
+        };
+        network.discover_interfaces();
+        if !local_only {
+            network.discover_public(config, keys.tracker_hash, id);
+            network.update_trackers();
+        }
+        Ok(network)
+    }
+
+    fn discover_interfaces(&mut self) {
+        self.local_tasks = JoinSet::new();
+        let tag = self.tag;
+        let id = self.local_id.clone();
+        let addr = self.endpoint.addr;
+        if !addr.ip().is_loopback() {
+            for server in &self.stun_servers {
+                self.local_tasks
+                    .spawn(stun::discover(server.clone(), addr, self.tx.clone()));
+            }
+        }
+        let ips: Vec<_> = self
+            .local
+            .iter()
+            .map(SocketAddr::ip)
+            .filter(|ip| !ip.is_loopback())
+            .collect();
+        let tx = self.tx.clone();
+        if !ips.is_empty() {
+            let (id, ips, tx) = (id.clone(), ips.clone(), tx.clone());
+            self.local_tasks.spawn(async move {
+                loop {
+                    let _ = mdns::discover(tag, &id, addr.port(), &ips, &tx).await;
+                    let _ = tx.send(Event::Unavailable("mDNS")).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+        }
+        #[cfg(any(test, target_os = "ios"))]
+        if !addr.ip().is_loopback() {
+            return;
+        }
+        self.local_tasks.spawn(async move {
+            loop {
+                let _ = local::same_host(tag, &id, addr, &ips, &tx).await;
+                let _ = tx.send(Event::Unavailable("local")).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    fn discover_public(&mut self, config: &NetworkConfig, hash: [u8; 20], id: PeerId) {
+        let addr = self.endpoint.addr;
+        self.tasks.spawn(watch_interfaces(addr, self.tx.clone()));
+        self.trackers = config
+            .tracker_urls
+            .iter()
+            .filter_map(|raw| tracker::Tracker::new(Url::parse(raw).ok()?, hash, id))
+            .collect();
+        if config.port_mapping {
+            let (tx, rx) = watch::channel(self.lan_ipv4());
+            self.gateway_network = Some(tx);
+            self.registrations
+                .spawn(manage_gateway(addr.port(), self.tx.clone(), rx));
+        }
+    }
+
+    fn lan_ipv4(&self) -> Vec<SocketAddr> {
+        self.local
+            .iter()
+            .copied()
+            .filter(|a| a.is_ipv4() && !a.ip().is_loopback())
+            .collect()
+    }
+
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        self.mapping
+            .into_iter()
+            .chain(self.stun.mapped.values().map(|(addr, _)| *addr))
+            .chain(self.local.iter().copied())
+            .collect()
+    }
+
+    fn candidates(&self) -> BTreeSet<SocketAddr> {
+        let mut result = public_candidates(self.addresses());
+        // 先等 STUN。过早拿 HTTP 出口和本地 UDP 端口拼接会注册一条猜测的映射。
+        if result.is_empty() && !self.check_stun {
+            result.insert(SocketAddr::from(([0, 0, 0, 0], self.endpoint.addr.port())));
+        }
+        result
+    }
+
+    fn update_trackers(&mut self) {
+        while self.registrations.try_join_next().is_some() {}
+        if self.trackers.is_empty() {
+            return;
+        }
+        let candidates = self.candidates();
+        if *self.announcements.borrow() == candidates {
+            return;
+        }
+        let old = self.announcements.send_replace(candidates.clone());
+        self.status.retain(|(_, addr), _| candidates.contains(addr));
+        for &candidate in candidates.difference(&old) {
+            for tracker in &self.trackers {
+                self.registrations.spawn(tracker.clone().run(
+                    candidate,
+                    self.announcements.subscribe(),
+                    self.tx.clone(),
+                ));
+            }
+        }
+    }
+
+    pub fn shutdown(&mut self, closing: &mut JoinSet<()>) {
+        self.local_tasks.abort_all();
+        self.tasks.abort_all();
+        self.rx.close();
+        self.announcements.send_replace(BTreeSet::new());
+        let mut jobs = std::mem::take(&mut self.registrations);
+        if jobs.is_empty() {
+            return;
+        }
+        // 离房时先停止使用旧端点，后台撤销映射和公告。退出进程前统一等待。
+        while closing.try_join_next().is_some() {}
+        closing.spawn(async move { while jobs.join_next().await.is_some() {} });
+    }
+
+    pub fn stage(&self, connected: bool, has_hints: bool) -> Stage {
+        if connected {
+            return Stage::Connected;
+        }
+        if has_hints {
+            return Stage::Punching;
+        }
+        if self.check_stun && self.stun.mapped.is_empty() && self.status.is_empty() {
+            return Stage::Stun;
+        }
+        match self.status.is_empty() {
+            true if self.trackers.is_empty() => Stage::Discovering,
+            true => Stage::ContactingTracker,
+            false if self.status.values().any(Option::is_some) => Stage::Tracker,
+            false => Stage::TrackerFailed,
+        }
+    }
+
+    pub fn describe(&self, report: &mut crate::Diagnostics) {
+        report.listen = Some(self.endpoint.addr);
+        report.local = self.addresses();
+        report.local.sort_unstable();
+        report.local.dedup();
+        report.mapping_enabled = self.gateway_network.is_some();
+        report.mapping = self.mapping;
+        report.gateway_protocols = self.gateway.as_ref().map(|g| {
+            [("PCP", g.pcp), ("NAT-PMP", g.nat_pmp), ("UPnP", g.upnp)]
+                .into_iter()
+                .filter_map(|(name, yes)| yes.then_some(name))
+                .collect()
+        });
+        report.stun = self
+            .stun
+            .mapped
+            .iter()
+            .map(|(&server, &(addr, _))| (server, addr))
+            .collect();
+        report.trackers = self.status.clone();
+        report.failures = self.failures.clone();
+        report.dropped = self.endpoint.dropped;
+        report.prediction_packets = self.endpoint.predictions;
+    }
+
+    pub async fn wait(&mut self, buf: &mut [u8]) -> io::Result<Incoming> {
+        let endpoint = &mut self.endpoint;
+        tokio::select! {
+            msg = endpoint.socket.recv_from(buf) => self.received(msg, buf),
+            ready = endpoint.socket.writable(), if endpoint.pending() => {
+                ready?;
+                endpoint.flush();
+                Ok(Incoming::Sent)
+            }
+            Some(event) = self.rx.recv() => Ok(self.handle(event)),
+            _ = self.refresh.tick() => {
+                if self.stun.expire() { return Ok(self.addresses_changed()); }
+                if self.check_stun {
+                    self.check_stun=false;
+                    self.update_trackers();
+                    return Ok(Incoming::Status);
+                }
+                Ok(Incoming::Sent)
+            }
+        }
+    }
+
+    fn received(
+        &mut self,
+        msg: io::Result<(usize, SocketAddr)>,
+        buf: &[u8],
+    ) -> io::Result<Incoming> {
+        let (n, addr) = match msg {
+            Ok(item) => item,
+            Err(err)
+                if err.kind() == io::ErrorKind::ConnectionReset
+                    || err.raw_os_error() == Some(10040) =>
+            {
+                return Ok(Incoming::Sent);
+            }
+            Err(err) => return Err(err),
+        };
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if buf[..n].starts_with(b"BRK3") {
+            return Ok(Incoming::Packet(addr, n));
+        }
+        if self.stun.accept(addr, &buf[..n]) {
+            return Ok(self.addresses_changed());
+        }
+        Ok(Incoming::Sent)
+    }
+
+    fn handle(&mut self, event: Event) -> Incoming {
+        match event {
+            Event::Hint(hint) => return Incoming::Discovery(Input::Hint(hint)),
+            Event::Binding(addr, attempt) => {
+                if let Some(packet) = self.stun.request(addr, attempt) {
+                    self.endpoint.enqueue(addr, packet, Delivery::Control);
+                }
+                return Incoming::Sent;
+            }
+            Event::Interfaces(addrs) => {
+                if self.local == addrs {
+                    return Incoming::Sent;
+                }
+                self.local = addrs;
+                self.discover_interfaces();
+                if let Some(network) = &self.gateway_network {
+                    let ipv4 = self.lan_ipv4();
+                    if *network.borrow() != ipv4 {
+                        self.gateway = None;
+                        self.mapping = None;
+                        network.send_replace(ipv4);
+                    }
+                }
+                return self.addresses_changed();
+            }
+            Event::Mapped(addr) => {
+                self.mapping = addr;
+                return self.addresses_changed();
+            }
+            Event::Tracker(provider, addr, peers) => {
+                if !self.announcements.borrow().contains(&addr) {
+                    return Incoming::Sent;
+                }
+                self.status
+                    .insert((provider, addr), peers.as_ref().map(Vec::len));
+                if let Some(peers) = peers.filter(|peers| !peers.is_empty()) {
+                    return Incoming::Discovery(Input::Tracker(peers));
+                }
+            }
+            Event::Gateway(probe) => self.gateway = Some(probe),
+            Event::Unavailable(service) => {
+                if !self.failures.contains(&service) {
+                    self.failures.push(service);
+                }
+            }
+        }
+        Incoming::Status
+    }
+
+    fn addresses_changed(&mut self) -> Incoming {
+        self.update_trackers();
+        Incoming::Discovery(Input::Addresses(self.addresses()))
+    }
+}
+
+async fn manage_gateway(port: u16, tx: Events, mut interfaces: watch::Receiver<Vec<SocketAddr>>) {
+    // IPv6 临时地址变化不影响 IPv4 网关。切换 IPv4 网络时先释放原租约。
+    loop {
+        let available = !interfaces.borrow_and_update().is_empty();
+        if available {
+            map_port(port, &tx, interfaces.clone()).await;
+        }
+        tokio::select! {
+            _ = tx.closed() => break,
+            changed = interfaces.changed() => if changed.is_err() { break; },
+        }
+    }
+}
+
+async fn map_port(port: u16, tx: &Events, mut interfaces: watch::Receiver<Vec<SocketAddr>>) {
+    // iOS 的 UPnP 发现需要额外的多播授权。保留可用的单播网关协议。
+    let client = portmapper::Client::new(portmapper::Config {
+        enable_upnp: !cfg!(target_os = "ios"),
+        ..Default::default()
+    });
+    let mut mapped = client.watch_external_address();
+    client.update_local_port(port.try_into().expect("UDP 已绑定非零端口"));
+    let mut probe = client.probe();
+    let mut probing = true;
+    let mut retry = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            _ = tx.closed() => break,
+            _ = interfaces.changed() => break,
+            result=&mut probe, if probing => {
+                probing=false;
+                let event=match result {
+                    Ok(Ok(report))=>Event::Gateway(report),
+                    _=>Event::Unavailable("gateway"),
+                };
+                let _=tx.send(event).await;
+            }
+            _ = retry.tick() => client.procure_mapping(),
+            changed = mapped.changed() => {
+                if changed.is_err() { break; }
+                let address = mapped.borrow_and_update().map(SocketAddr::V4);
+                if tx.send(Event::Mapped(address)).await.is_err() { break; }
+            }
+        }
+    }
+    let active = mapped.borrow().is_some();
+    client.deactivate();
+    if active {
+        let _ = tokio::time::timeout(Duration::from_secs(1), mapped.changed()).await;
+    }
+}

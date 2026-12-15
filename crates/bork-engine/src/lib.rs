@@ -1,0 +1,83 @@
+//! 管理应用状态和系统服务，供桌面、移动端和无窗口宿主使用。
+
+mod api;
+mod audio;
+mod config;
+mod diagnostics;
+mod files;
+pub use bork_core::room::Source as DiscoverySource;
+pub use diagnostics::Diagnostics;
+mod logging;
+pub use logging::init_logging;
+mod network;
+mod profile;
+mod ptt;
+pub use ptt::PttError;
+mod screen;
+pub use screen::{
+    EncodedVideo, ScreenSource, ShareStatus, SourceKind, VideoReader, screen_sources,
+};
+#[cfg(test)]
+mod tests;
+mod worker;
+pub use api::*;
+pub use audio::{AudioSettings, AudioStatus, DeviceList, enumerate as audio_devices};
+pub use bork_core::room::{
+    FileError, FileStatus, Profile, Screen, Transfer, TransferId, VideoChunk, VideoFormat,
+    VideoMeta,
+};
+pub use bork_core::room::{Member, MemberState, Path as ConnectionPath};
+pub use config::{NetworkConfig, config_dir};
+pub use network::Stage;
+pub use profile::{Language, Locale, Preferences, RecentRoom, Theme, system_language};
+
+use bork_core::Invite;
+pub use bork_core::{InviteError, protocol::PeerId};
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoomError {
+    #[error(transparent)]
+    Invite(#[from] InviteError),
+    #[error("系统无法生成房间凭证或临时身份")]
+    Random(#[from] getrandom::Error),
+}
+
+/// 一次入房的本地状态。只在主动分享时向界面提供完整邀请。
+pub struct LocalRoom {
+    invite: Invite,
+    peer_id: PeerId,
+}
+
+impl LocalRoom {
+    pub fn create(name: &str) -> Result<Self, RoomError> {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed)?;
+        Self::enter(Invite::new(name, seed)?)
+    }
+
+    pub fn from_invite(input: &str) -> Result<Self, RoomError> {
+        Self::enter(input.parse()?)
+    }
+
+    fn enter(invite: Invite) -> Result<Self, RoomError> {
+        let mut bytes = [0; 16];
+        loop {
+            getrandom::fill(&mut bytes)?;
+            if let Some(peer_id) = PeerId::from_bytes(bytes) {
+                return Ok(Self { invite, peer_id });
+            }
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.invite.name()
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    pub fn share_invite(&self) -> String {
+        self.invite.to_link()
+    }
+}

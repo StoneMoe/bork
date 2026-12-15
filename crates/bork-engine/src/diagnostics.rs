@@ -1,0 +1,90 @@
+use crate::{NetworkConfig, Stage};
+use bork_core::room::Candidate;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    net::SocketAddr,
+};
+
+/// 仅在用户打开诊断时收集。Tracker 只提供站点名称，报告不持有邀请、设备路径或用户昵称。
+#[derive(Default, Clone)]
+pub struct Diagnostics {
+    pub listen: Option<SocketAddr>,
+    pub stage: Stage,
+    pub local: Vec<SocketAddr>,
+    pub remote: BTreeMap<SocketAddr, Candidate>,
+    pub mapping_enabled: bool,
+    pub mapping: Option<SocketAddr>,
+    pub gateway_protocols: Option<Vec<&'static str>>,
+    pub stun_enabled: bool,
+    pub stun: BTreeMap<SocketAddr, SocketAddr>, // STUN 服务器和返回的公网地址。
+    pub tracker_enabled: bool,
+    pub trackers: BTreeMap<(String, SocketAddr), Option<usize>>, // 每个候选地址对应的返回数量，None 表示失败。
+    pub failures: Vec<&'static str>,
+    pub dropped: u64,
+    pub prediction_rounds: u64,
+    pub prediction_packets: u64,
+    pub audio_underruns: u64,
+    pub connections: Vec<String>,
+}
+
+impl Diagnostics {
+    pub(crate) fn new(config: &NetworkConfig) -> Self {
+        Self {
+            stun_enabled: !config.stun_servers.is_empty(),
+            tracker_enabled: !config.tracker_urls.is_empty(),
+            mapping_enabled: config.port_mapping,
+            ..Default::default()
+        }
+    }
+
+    pub fn report(&self) -> String {
+        let Some(listen) = self.listen else {
+            return "Offline".into();
+        };
+        let mut text = format!(
+            "UDP {listen}\nLocal {:?}\nSTUN enabled={} {:?}\nMapping enabled={} address={:?} gateway={:?}\nTracker enabled={} {:?}\nDiscovery errors {:?}\nDropped {}\nPredicted packets {}\nAudio underruns {}\nStage {:?}\nPort predictions {}",
+            self.local,
+            self.stun_enabled,
+            self.stun,
+            self.mapping_enabled,
+            self.mapping,
+            self.gateway_protocols,
+            self.tracker_enabled,
+            self.trackers,
+            self.failures,
+            self.dropped,
+            self.prediction_packets,
+            self.audio_underruns,
+            self.stage,
+            self.prediction_rounds
+        );
+        // 多目标观测只能说明映射是否不同，无法据此判断 NAT 过滤策略。
+        let v4: BTreeSet<_> = self.stun.values().filter(|addr| addr.is_ipv4()).collect();
+        let exits: BTreeSet<_> = v4.iter().map(|addr| addr.ip()).collect();
+        let registered: BTreeSet<_> = self
+            .trackers
+            .iter()
+            .filter_map(|((_, addr), result)| result.map(|_| *addr))
+            .collect();
+        let _ = write!(
+            text,
+            "\nSTUN IPv4 mappings={} exit_ips={}\nTracker registered_endpoints={}\nDiscovery remote_hints={}",
+            v4.len(),
+            exits.len(),
+            registered.len(),
+            self.remote.len()
+        );
+        for (address, hint) in &self.remote {
+            let _ = write!(
+                text,
+                "\nHint {:?} {address} rounds={}",
+                hint.source, hint.rounds
+            );
+        }
+        for peer in &self.connections {
+            let _ = write!(text, "\nPeer {peer}");
+        }
+        text
+    }
+}

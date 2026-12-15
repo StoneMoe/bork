@@ -1,20 +1,28 @@
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
 <p align="center">
   <img src="assets/brand/appicon.png" alt="Bork" width="240">
 </p>
 
-Bork is a lightweight, low-latency, decentralized voice chat app for gaming.
+Bork is a lightweight, low-latency peer-to-peer voice chat app for gaming. Rooms use invite links, require no accounts, and work offline on a LAN.
 
-## Features
+## Architecture
 
-- Low-latency group voice chat with no account, server, or internet connection required
-- Screen sharing and file transfers
-- Customizable global push-to-talk shortcuts, with desktop confirmation on Linux
-- Echo cancellation, neural network noise suppression, and volume leveling across participants
-- Support for Windows, macOS, and Linux
+- [bork-core](crates/bork-core/) handles invites, room state, and the [session protocol](openspec/specs/session-protocol/spec.md). The host supplies the clock and I/O.
+- [bork-engine](crates/bork-engine/) manages networking, devices, and files. [bork-media](crates/bork-media/) handles Opus, audio processing, and mixing.
+- The [desktop client](crates/bork-desktop/) uses egui and wgpu on Windows, macOS, and Linux. [Android and iOS](mobile/) share a Compose Multiplatform UI and call the same Rust engine through [UniFFI](crates/bork-ffi/).
+- The optional [tracker](tracker/) helps peers discover each other. It never relays media.
 
-## Troubleshooting
+## Development
 
-- When members cannot find each other, the room status now identifies whether Bork is checking STUN, contacting the tracker, waiting for another member, or punching a discovered UDP address. Both members must use the exact same invitation and should use the same Bork version.
-- Settings → Diagnostics lets you copy a report even when file logging is off. The report includes local and remote IP addresses, so share it only with people you trust. It omits the invitation, room secret, tracker paths and query strings, and local log path.
-- Bork logs to stderr by default. Run `bork --log-file` to also write logs for that session. You can then open the log folder from Diagnostics. On Windows the log is `%LocalAppData%\bork\logs\bork.log`. Instances running under the same user share this log. It rotates at 4 MiB and retains one previous copy. The empty `bork.log.lock` file coordinates writes and rotation.
-- Windows builds embed the Microsoft WebView2 Evergreen Bootstrapper. If WebView2 installation still fails, use Microsoft's Evergreen Standalone Installer from the [official WebView2 download page](https://developer.microsoft.com/microsoft-edge/webview2/#download-section).
+Desktop builds use stable Rust (edition 2024), CMake, a C/C++ toolchain, and the platform SDK. [CI](.github/workflows/build-release.yml) uses Rust 1.98.1.
+
+```sh
+cargo run --locked -p bork-desktop
+cargo test --locked --workspace
+cargo build --locked --release -p bork-desktop
+```
+
+[Mobile builds](AGENTS.md#移动端) use `make android` and `make ios`.
+
+[Developer guide](AGENTS.md#开发) · [Specifications](openspec/specs/) · [Release workflow](scripts/release/README.md)

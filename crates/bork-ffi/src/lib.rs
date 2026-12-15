@@ -1,0 +1,214 @@
+//! 移动宿主持有一个 Client。重建页面时只替换订阅，系统音频和画面独立于页面存活。
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+mod android_updates;
+mod model;
+
+use bork_engine::{
+    Command, Engine, Error, Event, PeerId, RoomError, Subscription, TransferId, VideoReader,
+};
+use data_encoding::HEXLOWER;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum ClientError {
+    #[error("无法打开本地配置")]
+    Open,
+    #[error("房间已关闭或目标已离开")]
+    Unavailable,
+    #[error("无法读取或写入文件")]
+    File,
+}
+
+#[derive(uniffi::Object)]
+pub struct Client {
+    engine: Engine,
+}
+
+#[uniffi::export]
+impl Client {
+    #[uniffi::constructor]
+    pub fn new(directory: String, system_language: String) -> Result<Arc<Self>, ClientError> {
+        let engine = Engine::open(Path::new(&directory)).map_err(|_| ClientError::Open)?;
+        engine
+            .execute(Command::SystemLanguage(system_language))
+            .map_err(|_| ClientError::Open)?;
+        let client = Arc::new(Self { engine });
+        // 系统授权和音频会话由宿主控制。尚未接到宿主确认前不启动录音设备。
+        client.audio_session(false, false)?;
+        Ok(client)
+    }
+
+    pub fn snapshot(&self) -> String {
+        model::snapshot(&self.engine.snapshot())
+    }
+
+    pub fn subscribe(&self) -> Arc<Updates> {
+        Arc::new(Updates {
+            subscription: Mutex::new(self.engine.subscribe(|| {})),
+        })
+    }
+
+    /// Swift 和 JVM 各转发一次，共享页面统一处理业务错误和本地化。
+    pub fn execute(&self, request: String) -> Option<String> {
+        let Ok(intent) = serde_json::from_str::<model::Intent>(&request) else {
+            return Some("invalidRequest".into());
+        };
+        let command = match intent.command(&self.engine.snapshot()) {
+            Some(command) => command,
+            None => return Some("unavailable".into()),
+        };
+        self.engine
+            .execute(command)
+            .err()
+            .map(|error| reason(error).to_owned())
+    }
+
+    pub fn audio_session(&self, active: bool, capture_allowed: bool) -> Result<(), ClientError> {
+        self.engine
+            .execute(Command::AudioSession {
+                active,
+                capture_allowed,
+            })
+            .map_err(|_| ClientError::Unavailable)
+    }
+
+    pub fn share_invite(&self) -> Option<String> {
+        self.engine.share_invite().ok()
+    }
+
+    pub fn diagnostics(&self) -> Result<String, ClientError> {
+        self.engine
+            .diagnostics()
+            .map_err(|_| ClientError::Unavailable)
+    }
+
+    /// 仅供平台的文件选择器调用。路径指向用户选中的本地文件或宿主创建的临时副本。
+    pub fn offer_file(&self, peer: String, path: String) -> Result<String, ClientError> {
+        let target = peer
+            .parse::<PeerId>()
+            .map_err(|_| ClientError::Unavailable)?;
+        self.engine
+            .offer_file(target, path.into())
+            .map(|id| HEXLOWER.encode(&id.0))
+            .map_err(|_| ClientError::File)
+    }
+
+    pub fn accept_file(&self, transfer: String, path: String) -> Result<(), ClientError> {
+        let id = transfer_id(&transfer).ok_or(ClientError::Unavailable)?;
+        self.engine
+            .execute(Command::AcceptFile {
+                id,
+                path: path.into(),
+            })
+            .map_err(|_| ClientError::File)
+    }
+
+    pub fn watch_video(&self, peer: String) -> Result<Arc<VideoStream>, ClientError> {
+        let id = peer
+            .parse::<PeerId>()
+            .map_err(|_| ClientError::Unavailable)?;
+        let reader = self
+            .engine
+            .watch_video(id)
+            .map_err(|_| ClientError::Unavailable)?;
+        Ok(Arc::new(VideoStream {
+            reader: Mutex::new(reader),
+        }))
+    }
+}
+
+fn transfer_id(raw: &str) -> Option<TransferId> {
+    Some(TransferId(
+        HEXLOWER.decode(raw.as_bytes()).ok()?.try_into().ok()?,
+    ))
+}
+
+fn reason(error: Error) -> &'static str {
+    match error {
+        Error::Room(RoomError::Invite(bork_engine::InviteError::InvalidName)) => "invalidName",
+        Error::Room(RoomError::Invite(_)) => "invalidInvite",
+        Error::InvalidNickname => "invalidNickname",
+        Error::File(_) => "file",
+        Error::Io(_) => "network",
+        _ => "unavailable",
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct Updates {
+    subscription: Mutex<Subscription>,
+}
+
+#[derive(uniffi::Record)]
+pub struct Change {
+    pub snapshot: String,
+    pub warning: Option<String>,
+}
+
+#[uniffi::export]
+impl Updates {
+    /// 必须在宿主的工作线程调用。合并积压的变更，超时后宿主可以取消订阅。
+    pub fn wait(&self, timeout_ms: u32) -> Option<Change> {
+        let subscription = self.subscription.lock().unwrap();
+        let mut event = subscription.wait(Duration::from_millis(timeout_ms.into()))?;
+        let mut warning = None;
+        loop {
+            if let Event::PreferencesNotSaved = event {
+                warning = Some("preferencesNotSaved".into());
+            }
+            let Some(next) = subscription.try_recv() else {
+                break;
+            };
+            event = next;
+        }
+        Some(Change {
+            snapshot: model::snapshot(&subscription.snapshot()),
+            warning,
+        })
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct VideoStream {
+    reader: Mutex<VideoReader>,
+}
+
+#[derive(uniffi::Record)]
+pub struct Frame {
+    pub unit: u32,
+    pub key: bool,
+    pub width: u16,
+    pub height: u16,
+    pub timestamp_us: u64,
+    pub data: Vec<u8>, // H.264 Annex B，直接交给平台解码器。
+}
+
+#[uniffi::export]
+impl VideoStream {
+    pub fn next_frame(&self, timeout_ms: u32) -> Result<Option<Frame>, ClientError> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let timeout = Duration::from_millis(timeout_ms.into());
+        let frame = match self.reader.lock().unwrap().recv_timeout(timeout) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err(ClientError::Unavailable),
+        };
+        let meta = frame.chunk.meta;
+        Ok(Some(Frame {
+            unit: frame.unit,
+            key: meta.key,
+            width: meta.width,
+            height: meta.height,
+            timestamp_us: meta.timestamp,
+            data: frame.chunk.data.into(),
+        }))
+    }
+}

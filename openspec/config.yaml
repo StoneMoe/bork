@@ -2,7 +2,7 @@ schema: spec-driven
 
 context: |
   用简体中文写正文，保留 OpenSpec 的英文结构标题、SHALL、WHEN 和 THEN。
-  先读 AGENTS.md 和 docs/WORKSTYLE.md。现行行为以 openspec/specs/ 为准，进行中的变更放在 openspec/changes/。
+  先读 AGENTS.md 中的工作原则和开发指南。现行行为以 openspec/specs/ 为准，进行中的变更放在 openspec/changes/。
   Bork 面向已知联系人，低延迟群组语音优先。保持无账户、无固定中心依赖、邀请兼容和默认不写文件日志。
 rules:
   specs:

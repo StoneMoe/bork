@@ -1,6 +1,6 @@
 const ANNOUNCE_INTERVAL_SECONDS = 300;
 const PEER_LIFETIME_MILLISECONDS = 900_000;
-const MAX_RETURNED_PEERS = 50;
+const DEFAULT_RETURNED_PEERS = 50;
 export const MAX_SWARM_PEERS = 500;
 const MAX_QUERY_LENGTH = 4096;
 const PEERS_STORAGE_KEY = "peers";
@@ -49,49 +49,45 @@ export class Swarm {
   async fetch(request) {
     const announce = await request.json();
     const now = Date.now();
-    let peers = await this.activePeers(now);
-
-    peers = peers.filter((peer) => peer.peerID !== announce.peerID || peer.address !== announce.address);
+    // 同一个 UDP 端点访问不同目标时，NAT 可能在同一个公网 IP 上分配多个端口。
+    const peers = this.activePeers(now);
+    const index = peers.findIndex(
+      (peer) => peer.peerID === announce.peerID && peer.address === announce.address && peer.port === announce.port,
+    );
+    const previous = index < 0 ? undefined : peers.splice(index, 1)[0];
+    // 先选出当前全部可用地址，避免新成员在满员时错过最早的一条映射。
+    const { selected, next } = selectPeers(peers, announce.peerID, announce.numWant, previous?.next ?? 0);
     if (!announce.stopped) {
-      if (peers.length >= MAX_SWARM_PEERS) {
-        // Announcements move peers to the end, so the first peer is least recently seen.
-        peers.shift();
-      }
-
+      if (peers.length >= MAX_SWARM_PEERS) peers.shift();
       peers.push({
         peerID: announce.peerID,
         address: announce.address,
         port: announce.port,
         seenAt: now,
+        next,
       });
     }
     await this.savePeers(peers);
-
-    // Rotate the stable storage order so large swarms do not always return the
-    // same first page of peers.
-    const selected = selectPeers(peers, announce.peerID, announce.address, announce.numWant);
     return new Response(buildSuccessBody(bytesFromHex(announce.externalIP), selected), { headers: trackerHeaders });
   }
 
-  async alarm() {
-    await this.savePeers(await this.activePeers(Date.now()));
+  alarm() {
+    return this.savePeers(this.activePeers(Date.now()));
   }
 
-  async activePeers(now) {
-    const peers = (await this.storage.get(PEERS_STORAGE_KEY)) ?? [];
+  // 使用 SQLite Durable Object 的同步 KV，让并发公告在一次事件处理中完成读、改、写。
+  activePeers(now) {
+    const peers = this.storage.kv.get(PEERS_STORAGE_KEY) ?? [];
     return peers.filter((peer) => now - peer.seenAt < PEER_LIFETIME_MILLISECONDS);
   }
 
-  async savePeers(peers) {
+  savePeers(peers) {
     if (peers.length === 0) {
-      // Removing all storage closes the lifecycle for an empty swarm instead
-      // of leaving Durable Object metadata behind.
-      await this.storage.deleteAll();
-      return;
+      return this.storage.deleteAll();
     }
-    await this.storage.put(PEERS_STORAGE_KEY, peers);
+    this.storage.kv.put(PEERS_STORAGE_KEY, peers);
     const expiresAt = Math.min(...peers.map((peer) => peer.seenAt + PEER_LIFETIME_MILLISECONDS));
-    await this.storage.setAlarm(expiresAt);
+    return this.storage.setAlarm(expiresAt);
   }
 }
 
@@ -106,8 +102,8 @@ function parseAnnounceRequest(request) {
   const port = integerParameter(params, "port", 1, 65_535);
   const numWant =
     params.get("numwant") === "-1"
-      ? MAX_RETURNED_PEERS
-      : Math.min(integerParameter(params, "numwant", 0, 2_147_483_647, MAX_RETURNED_PEERS), MAX_RETURNED_PEERS);
+      ? DEFAULT_RETURNED_PEERS
+      : Math.min(integerParameter(params, "numwant", 0, 2_147_483_647, DEFAULT_RETURNED_PEERS), MAX_SWARM_PEERS);
   requiredByteCount(params, "uploaded");
   requiredByteCount(params, "downloaded");
   requiredByteCount(params, "left");
@@ -294,13 +290,23 @@ function ipv6WordsToBytes(words) {
   return bytes;
 }
 
-function selectPeers(active, currentPeerID, currentAddress, limit) {
-  const available = active.filter((peer) => peer.peerID !== currentPeerID);
-  if (available.length <= limit) {
-    return available;
+function selectPeers(active, currentPeerID, limit, offset) {
+  if (limit === 0) {
+    return { selected: [], next: offset };
   }
-  const offset = Number.parseInt(currentAddress.slice(-8), 16) % available.length;
-  return Array.from({ length: limit }, (_, index) => available[(offset + index) % available.length]);
+  const endpoints = new Map();
+  for (const peer of active) {
+    if (peer.peerID !== currentPeerID) {
+      endpoints.set(`${peer.address}:${peer.port}`, peer);
+    }
+  }
+  if (endpoints.size <= limit) {
+    return { selected: [...endpoints.values()], next: 0 };
+  }
+  // 旧客户端每次只取一页。按端点排序，续约改变的存储顺序不会让同一批地址一直占据首页。
+  const keys = [...endpoints.keys()].sort();
+  const selected = Array.from({ length: limit }, (_, index) => endpoints.get(keys[(offset + index) % keys.length]));
+  return { selected, next: (offset + limit) % keys.length };
 }
 
 export function buildSuccessBody(externalIP, peers) {

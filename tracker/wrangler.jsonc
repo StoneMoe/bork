@@ -1,6 +1,6 @@
 {
   "name": "bork-pex",
-  "main": "src/index.js",
+  "main": "src/worker.js",
   "compatibility_date": "2026-08-14",
   "workers_dev": false,
   "routes": [

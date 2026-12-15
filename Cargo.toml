@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/bork-core", "crates/bork-update", "crates/bork-media", "crates/bork-engine", "crates/bork-desktop", "crates/bork-ffi"]
+default-members = ["crates/bork-core","crates/bork-update","crates/bork-media","crates/bork-engine","crates/bork-desktop"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+
+[profile.dev.package.bork-media]
+opt-level = 2
+
+[profile.dev.package.nnnoiseless]
+opt-level = 2
+
+[profile.dev.package.rustfft]
+opt-level = 2

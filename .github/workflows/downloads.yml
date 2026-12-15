@@ -1,0 +1,70 @@
+name: 部署下载页
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'assets/brand/appicon.ico'
+      - 'scripts/release/release.mjs'
+      - '.github/workflows/downloads.yml'
+
+concurrency:
+  group: bork-downloads
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    if: >-
+      github.repository_id == '1322982813' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # 排队或重跑时都读取当前站点与最新正式版。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            site
+            assets/brand
+            scripts/release
+      - name: 校验发布签名并生成下载页
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BORK_UPDATE_KEY: ${{ vars.BORK_UPDATE_KEY }}
+          BORK_VERSION: ${{ inputs.version }}
+        run: node site/build.mjs --latest
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: build/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          # 单独重跑部署不能复用旧站点，需从构建步骤开始。
+          artifact_name: github-pages-${{ github.run_attempt }}

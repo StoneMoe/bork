@@ -1,0 +1,347 @@
+use super::members::slash;
+use crate::{
+    app::App,
+    icons::{Icon, accessible},
+    settings::key_label,
+    style::{bold, colors, pixel_stroke},
+};
+use bork_engine::{Command, FileStatus, RoomSnapshot, screen_sources};
+use eframe::egui::{
+    self, Align, Align2, FontId, Layout, Rect, Sense, StrokeKind, Ui, UiBuilder, vec2,
+};
+
+pub(super) struct Gain {
+    capture: bool,
+    draft: u16,
+}
+
+impl App {
+    pub(super) fn controls(&mut self, ui: &mut Ui, room: &RoomSnapshot) {
+        let lang = self.lang();
+        let width = 136.5;
+        ui.spacing_mut().item_spacing.x = 7.;
+        let sharing = room.share.screen.is_some() || room.share.starting;
+        if cfg!(windows) {
+            let (icon, title, note) = if sharing {
+                (
+                    Icon::Share,
+                    lang.t("停止分享", "Stop sharing"),
+                    if room.share.starting {
+                        lang.t("正在启动…", "Starting…")
+                    } else {
+                        lang.t("正在分享画面", "Sharing now")
+                    },
+                )
+            } else {
+                (
+                    Icon::Share,
+                    lang.t("屏幕分享", "Share screen"),
+                    lang.t("选择窗口或屏幕", "Pick a source"),
+                )
+            };
+            if feature(ui, icon, title, note, sharing, width).clicked() {
+                if sharing {
+                    self.execute(Command::StopScreen);
+                } else {
+                    self.room.sources = Some(screen_sources());
+                }
+            }
+        }
+        let offered = room
+            .transfers
+            .iter()
+            .any(|t| !t.outgoing && t.status == FileStatus::Offered);
+        let count = room.transfers.len();
+        let note = if offered {
+            lang.t("有文件待接收", "Incoming file").to_owned()
+        } else if count > 0 {
+            format!("{count} {}", lang.t("条记录", "transfers"))
+        } else {
+            lang.t("选择成员发送", "Pick a member").to_owned()
+        };
+        let file = feature(
+            ui,
+            Icon::File,
+            lang.t("文件分享", "Files"),
+            &note,
+            offered,
+            width,
+        );
+        self.files(&file, room);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            self.voice(ui, false);
+            self.voice(ui, true);
+        });
+    }
+
+    fn voice(&mut self, ui: &mut Ui, capture: bool) {
+        let state = self.state.clone();
+        let lang = self.lang();
+        let settings = &state.settings;
+        let ptt = capture && state.preferences.ptt;
+        let (label, icon, muted, gain) = if capture {
+            (
+                lang.t("麦克风", "Microphone"),
+                Icon::Mic,
+                state.local.muted,
+                settings.capture_gain,
+            )
+        } else {
+            let muted = state.local.playback_muted;
+            (
+                lang.t("扬声器", "Speaker"),
+                if muted { Icon::Silent } else { Icon::Speaker },
+                muted,
+                settings.playback_gain,
+            )
+        };
+        let hint = if ptt {
+            format!(
+                "{}  {} · {}",
+                lang.t("按住", "Hold"),
+                key_label(&state.preferences.ptt_key),
+                lang.t("点击切换到开放麦克风", "Click for open mic")
+            )
+        } else if muted {
+            format!("{} · {}", label, lang.t("取消静音", "Unmute"))
+        } else {
+            format!("{} · {}", label, lang.t("静音", "Mute"))
+        };
+        let enabled = state.audio.running && (!capture || state.audio.capture);
+        let retry = !enabled && state.audio.error.is_some();
+        let hint = if retry {
+            lang.t("重试连接音频设备", "Retry audio devices")
+        } else {
+            &hint
+        };
+        let r = ui
+            .add_enabled_ui(enabled || retry, |ui| {
+                audio_button(
+                    ui,
+                    icon,
+                    hint,
+                    muted,
+                    capture && state.audio.clipped,
+                    capture.then_some(state.audio.capture_level),
+                    ptt,
+                )
+            })
+            .inner;
+        if !enabled {
+            if r.clicked() {
+                self.execute(Command::AudioSession {
+                    active: true,
+                    capture_allowed: settings.allow_capture,
+                });
+            }
+            return;
+        }
+        if r.clicked() {
+            self.toggle(capture, muted);
+        }
+        let active = r.hovered() || r.has_focus();
+        if active && self.room.gain.as_ref().is_none_or(|g| g.capture != capture) {
+            self.room.gain = Some(Gain {
+                capture,
+                draft: gain,
+            });
+        }
+        let Some(editor) = self.room.gain.as_mut().filter(|g| g.capture == capture) else {
+            return;
+        };
+        let popup = Rect::from_min_size(r.rect.right_top() - vec2(178., 46.), vec2(178., 38.));
+        let slider = gain_slider(ui, popup, label, &mut editor.draft);
+        let mut corridor = popup;
+        corridor.max.y = r.rect.top();
+        let inside = ui.rect_contains_pointer(corridor);
+        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+            let mut audio = settings.clone();
+            if capture {
+                audio.capture_gain = editor.draft;
+            } else {
+                audio.playback_gain = editor.draft;
+            }
+            self.execute(Command::SetAudio(audio));
+        }
+        if !active && !inside && !slider.dragged() && !slider.has_focus() {
+            self.room.gain = None;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn toggle(&mut self, capture: bool, muted: bool) {
+        let command = if !capture {
+            Command::SetPlaybackMuted(!muted)
+        } else if self.state.preferences.ptt {
+            let mut prefs = self.state.preferences.clone();
+            prefs.ptt = false;
+            Command::SetPreferences(prefs)
+        } else {
+            Command::SetCaptureMuted(!muted)
+        };
+        self.execute(command);
+    }
+}
+
+fn feature(
+    ui: &mut Ui,
+    icon: Icon,
+    title: &str,
+    note: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    let p = colors(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 42.), Sense::click());
+    accessible(ui, &r, &format!("{title}  {note}"));
+    let hover = r.hovered() || r.has_focus();
+    let (ink, stroke, fill) = match (active, icon, hover) {
+        (true, Icon::Share, _) => (
+            p.green,
+            p.green.gamma_multiply(0.34),
+            p.green.gamma_multiply(0.045),
+        ),
+        (true, _, _) => (
+            p.warning,
+            p.warning.gamma_multiply(0.50),
+            p.contrast.gamma_multiply(0.025),
+        ),
+        (_, _, true) => (
+            p.strong,
+            p.accent.gamma_multiply(0.52),
+            p.accent.gamma_multiply(0.045),
+        ),
+        _ => (
+            p.text,
+            p.contrast.gamma_multiply(0.11),
+            p.contrast.gamma_multiply(0.025),
+        ),
+    };
+    ui.painter()
+        .rect(rect, 8, fill, p.hairline(stroke), StrokeKind::Inside);
+    if active && matches!(icon, Icon::File) {
+        ui.painter()
+            .circle_filled(rect.right_top() + vec2(-9., 9.), 3., p.warning);
+    }
+    icon.paint(ui.painter(), rect.left_center() + vec2(19.5, 0.), 19., ink);
+    let text = rect.left_center() + vec2(37., 0.);
+    let painter = ui.painter().with_clip_rect(rect.shrink(5.));
+    painter.text(
+        text - vec2(0., 6.),
+        Align2::LEFT_CENTER,
+        title,
+        bold(11.),
+        ink,
+    );
+    let note = crate::style::truncated(
+        ui,
+        note,
+        FontId::proportional(11.),
+        p.faint,
+        rect.width() - 44.,
+    );
+    painter.galley(text + vec2(0., 7. - note.size().y / 2.), note, p.faint);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn audio_button(
+    ui: &mut Ui,
+    icon: Icon,
+    hint: &str,
+    muted: bool,
+    clipped: bool,
+    capture: Option<u8>,
+    ptt: bool,
+) -> egui::Response {
+    let p = colors(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
+    accessible(ui, &r, hint);
+    let over = r.hovered() || r.has_focus();
+    let (ink, border) = if clipped {
+        (p.danger, p.danger)
+    } else if muted {
+        (
+            p.danger,
+            p.danger.gamma_multiply(if over { 0.52 } else { 0.34 }),
+        )
+    } else if over {
+        (p.strong, p.accent.gamma_multiply(0.58))
+    } else {
+        (p.text, p.contrast.gamma_multiply(0.13))
+    };
+    let fill = if over {
+        p.accent.gamma_multiply(0.06)
+    } else {
+        p.contrast.gamma_multiply(0.025)
+    };
+    ui.painter()
+        .rect(rect, 10, fill, p.hairline(border), StrokeKind::Inside);
+    icon.paint(ui.painter(), rect.center(), 22., ink);
+    if muted {
+        slash(ui, rect.center(), 22.);
+    }
+    if let Some(level) = capture {
+        let meter = Rect::from_min_size(rect.left_bottom() + vec2(6., -5.), vec2(28., 2.));
+        ui.painter()
+            .rect_filled(meter, 1, p.contrast.gamma_multiply(0.1));
+        if level > 0 && !muted {
+            let t = 1. + (level as f32 / 100.).log10() / 3.;
+            ui.painter().rect_filled(
+                meter.split_left_right_at_fraction(t).0,
+                1,
+                if clipped { p.danger } else { p.accent },
+            );
+        }
+    }
+    if ptt {
+        let badge = Rect::from_center_size(rect.right_top() + vec2(-5., 1.), vec2(20., 12.));
+        ui.painter().rect_filled(badge, 4, p.hover);
+        ui.painter().text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            "PTT",
+            FontId::monospace(7.),
+            ink,
+        );
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
+fn gain_slider(ui: &mut Ui, rect: Rect, label: &str, value: &mut u16) -> egui::Response {
+    let p = colors(ui);
+    ui.painter().rect(
+        rect,
+        8,
+        p.panel,
+        p.hairline(p.accent.gamma_multiply(0.22)),
+        StrokeKind::Inside,
+    );
+    let mut line = ui.new_child(
+        UiBuilder::new()
+            .id_salt(label)
+            .max_rect(rect.shrink(11.))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    line.spacing_mut().slider_width = 110.;
+    line.spacing_mut().interact_size.y = 16.;
+    let visuals = line.visuals_mut();
+    visuals.widgets.inactive.bg_fill = p.accent;
+    visuals.widgets.active.bg_fill = p.emphasized;
+    visuals.widgets.hovered.bg_fill = p.emphasized;
+    visuals.widgets.inactive.bg_stroke = pixel_stroke(ui.painter(), 2., p.hover);
+    let r = line.add(
+        egui::Slider::new(value, 0..=200)
+            .show_value(false)
+            .step_by(5.),
+    );
+    r.widget_info(|| egui::WidgetInfo::slider(true, *value as f64, label));
+    ui.painter().text(
+        rect.right_center() - vec2(11., 0.),
+        Align2::RIGHT_CENTER,
+        format!("{value}%"),
+        FontId::monospace(10.),
+        p.muted,
+    );
+    r
+}

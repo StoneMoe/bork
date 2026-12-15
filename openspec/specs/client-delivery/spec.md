@@ -6,29 +6,6 @@
 
 ## Requirements
 
-### Requirement: 桌面客户端运行环境
-
-桌面客户端 SHALL 支持 Windows、macOS 和 Linux。当前界面使用系统 WebView，Windows 直接下载版内嵌 WebView2 引导程序。
-
-#### Scenario: Windows 电脑没有 WebView2
-
-- **WHEN** 用户首次打开直接下载版
-- **THEN** 可以由内嵌引导程序安装运行环境，无需在应用旁另附安装文件
-
-### Requirement: Windows 发布物
-
-Windows 直接下载版 SHALL 只交付 `bork.exe`，无需安装器、相邻 DLL 或额外文件。构建必须静态链接 MinGW 的 GCC、C++ 与线程运行库。Microsoft Store 版按商店要求提供 MSIX。
-
-#### Scenario: 验证直接下载版
-
-- **WHEN** 读取生成的 EXE 导入表失败，或发现 `libgcc_s_seh-1.dll`、`libgcc_s_dw2-1.dll`、`libgcc_s_sjlj-1.dll`、`libstdc++-6.dll` 或 `libwinpthread-1.dll`
-- **THEN** 拒绝发布该产物
-
-#### Scenario: 发布商店版本
-
-- **WHEN** 生成 Microsoft Store 提交物
-- **THEN** 产物为符合商店要求的 MSIX 包
-
 ### Requirement: 自动跟随系统界面语言
 
 客户端 SHALL 默认使用“自动”，在首次渲染前获取当前用户的界面首选语言，不使用日期或数字区域设置替代。所有 zh 变体映射到简体中文，其他语言使用英文。
@@ -56,3 +33,31 @@ Windows 直接下载版 SHALL 只交付 `bork.exe`，无需安装器、相邻 DL
 
 - **WHEN** 用户切回自动
 - **THEN** 清除手动偏好，立即重新读取系统界面语言并恢复跟随
+
+### Requirement: Windows 单文件交付
+
+Windows 版 SHALL 只交付 x64 单文件 `bork.exe`，无需安装器、相邻 DLL 或额外文件。构建产物只允许使用受支持系统自带的运行依赖，静态链接所需的外部运行库。
+
+#### Scenario: 验证直接下载版
+
+- **WHEN** 生成的 EXE 架构不是 x64，读取导入表失败，或发现 `libgcc_s_seh-1.dll`、`libgcc_s_dw2-1.dll`、`libgcc_s_sjlj-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll` 或其他需额外分发的依赖
+- **THEN** 拒绝发布该产物，即使开发机恰好安装了这些运行库
+
+#### Scenario: 发布 Windows 客户端
+
+- **WHEN** 完成 Windows 发布构建
+- **THEN** Windows 构建产物只包含通过检查的 `bork.exe`
+
+### Requirement: 桌面原生界面与独立构建
+
+Windows、macOS 和 Linux 桌面客户端 SHALL 共用原生界面。启动、入房、通话、设置、屏幕预览和观看共享均不依赖浏览器或 WebView。桌面客户端可独立构建，无需网页前端工具链。
+
+#### Scenario: 首次运行 Windows 版
+
+- **WHEN** 用户在受支持的 Windows 电脑上首次打开 `bork.exe`
+- **THEN** 客户端直接显示大厅，无需另行下载或安装界面运行时
+
+#### Scenario: 独立构建桌面客户端
+
+- **WHEN** 开发者已安装目标平台所需的 Rust、原生构建工具、系统 SDK 和媒体依赖
+- **THEN** 可以单独构建桌面客户端，无需安装 Go、Wails 或 Node.js，也无需构建移动端、Tracker 或生成网页资源

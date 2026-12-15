@@ -1,84 +1,65 @@
-.DEFAULT_GOAL := build
-
-WAILS ?= wails
-WAILS_DIR := cmd/bork
-WAILS_CMD := cd $(WAILS_DIR) && $(WAILS)
-ifndef VERSION
-COMMIT_HASH = $(shell git rev-parse --short=7 HEAD 2>/dev/null)
-VERSION = $(shell date +%Y%m%d)-$(COMMIT_HASH)
-CHECK_BUILD_VERSION = @test -n "$(COMMIT_HASH)" || (echo "Unable to determine the build version; run from a Git checkout or set VERSION" >&2; exit 1)
+# 桌面构建不需要移动 SDK。各平台在原生环境中构建。
+.PHONY: dev build test check package-mac mobile-bindings android-libs android android-release ios
+ifdef VERSION
+export BORK_VERSION := $(VERSION)
 endif
-PLATFORMS ?=
-TAGS ?=
-BUILD_FLAGS ?=
-DEV_FLAGS ?=
-ifndef MSIX_VERSION
-MSIX_COMMIT_COUNT = $(shell git rev-list --count HEAD 2>/dev/null)
-# Store package versions must be numeric; the app and artifact keep VERSION.
-MSIX_VERSION = $(shell date +%Y.%-m%d).$(MSIX_COMMIT_COUNT).0
-CHECK_MSIX_VERSION = @test -n "$(MSIX_COMMIT_COUNT)" || (echo "Unable to determine the MSIX version; run from a Git checkout or set MSIX_VERSION" >&2; exit 1)
-endif
-MAKEAPPX ?= C:/Program Files (x86)/Windows Kits/10/App Certification Kit/makeappx.exe
-MSIX_NAME = bork-windows-amd64-$(VERSION).msix
-MSIX_STAGE = build/msix/$(VERSION)
-MSIX_OUTPUT = build/bin/$(MSIX_NAME)
-
-comma := ,
-ifneq ($(findstring $(comma),$(TAGS)),)
-$(error TAGS must be space-separated, not comma-separated)
-endif
-
-ifneq ($(findstring -tags,$(BUILD_FLAGS)),)
-$(error BUILD_FLAGS must not contain -tags; use TAGS instead)
-endif
-ifneq ($(findstring -tags,$(DEV_FLAGS)),)
-$(error DEV_FLAGS must not contain -tags; use TAGS instead)
-endif
-ifneq ($(findstring -platform,$(BUILD_FLAGS)),)
-$(error BUILD_FLAGS must not contain -platform; use PLATFORMS instead)
-endif
-
-TAG_FLAGS := $(if $(strip $(TAGS)),-tags "$(strip $(TAGS))")
-
-ifneq ($(strip $(PLATFORMS)),)
-PLATFORM_FLAGS := -platform "$(PLATFORMS)"
-endif
+POWERSHELL ?= pwsh
+TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
 
 ifeq ($(OS),Windows_NT)
-WEBVIEW2_FLAGS := -webview2 embed
+FFI_LIBRARY := bork_ffi.dll
+NDK := $(POWERSHELL) -NoProfile -File scripts/android-ndk.ps1
+else
+FFI_LIBRARY := $(if $(filter Darwin,$(shell uname -s)),libbork_ffi.dylib,libbork_ffi.so)
+NDK := cargo ndk
 endif
 
-.PHONY: build dev bindings frontend-deps typecheck-frontend prepare-packaging package-msix
+dev:
+	cargo run --locked -p bork-desktop -- $(ARGS)
 
-bindings:
-	$(WAILS_CMD) generate module
+build:
+	cargo build --locked --release -p bork-desktop
+ifeq ($(OS),Windows_NT)
+	$(POWERSHELL) -NoProfile -File scripts/package-windows.ps1
+else
+	mkdir -p build/bin
+	cp "$(TARGET_DIR)/release/bork" build/bin/bork
+endif
 
-frontend-deps:
-	node -e "const f=require('fs');process.exit(['vite','typescript'].every(p=>f.existsSync('frontend/node_modules/'+p+'/package.json'))?0:1)" || npm --prefix frontend ci
+test:
+	cargo test --locked --workspace
 
-typecheck-frontend: bindings frontend-deps
-	npm --prefix frontend run typecheck
+check:
+	cargo fmt --all --check
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 
-prepare-packaging:
-	mkdir -p build/darwin build/windows
-	cp assets/brand/appicon.png build/appicon.png
-	cp assets/brand/appicon.ico build/windows/icon.ico
-	cp frontend/packaging/darwin/Info.plist build/darwin/Info.plist
-	cp frontend/packaging/darwin/Info.dev.plist build/darwin/Info.dev.plist
+package-mac: build
+	sh scripts/package-macos.sh
 
-build: prepare-packaging
-	$(CHECK_BUILD_VERSION)
-	$(WAILS_CMD) build -clean -trimpath -ldflags "-s -w -X bork/internal/app.BuildVersion=$(VERSION)" $(PLATFORM_FLAGS) $(WEBVIEW2_FLAGS) $(TAG_FLAGS) $(BUILD_FLAGS)
+mobile-bindings:
+	cargo build --locked -p bork-ffi --features bindgen
+	cargo run --locked -p bork-ffi --features bindgen --bin bork-bindgen -- generate --metadata-no-deps --no-format --language kotlin --language swift --out-dir build/bindings "$(TARGET_DIR)/debug/$(FFI_LIBRARY)"
 
-package-msix: PLATFORM_FLAGS = -platform "windows/amd64"
-package-msix: build
-	$(CHECK_MSIX_VERSION)
-	@test -f "$(MAKEAPPX)" || (echo "MakeAppx.exe was not found; set MAKEAPPX to its Windows SDK path" >&2; exit 1)
-	mkdir -p "$(MSIX_STAGE)/Assets"
-	cp build/bin/bork.exe "$(MSIX_STAGE)/bork.exe"
-	cp frontend/packaging/windows/*.png "$(MSIX_STAGE)/Assets/"
-	MSIX_VERSION="$(MSIX_VERSION)" powershell.exe -NoProfile -Command '$$manifest = [xml](Get-Content -Raw "frontend/packaging/windows/AppxManifest.xml"); $$manifest.Package.Identity.Version = $$env:MSIX_VERSION; $$manifest.Save([IO.Path]::GetFullPath("$(MSIX_STAGE)/AppxManifest.xml"))'
-	powershell.exe -NoProfile -Command '& "$(MAKEAPPX)" pack /d "$(MSIX_STAGE)" /p "$(MSIX_OUTPUT)" /o; exit $$LASTEXITCODE'
+export ANDROID_ABIS ?= arm64-v8a x86_64
+android android-release ios: export BORK_VERSION ?= $(shell git describe --tags --always)
+android android-release ios: export BUNDLE_VERSION ?= $(shell git rev-list --count HEAD)
 
-dev: prepare-packaging
-	$(WAILS_CMD) dev $(TAG_FLAGS) $(DEV_FLAGS)
+android-libs: mobile-bindings
+	$(NDK) $(foreach abi,$(ANDROID_ABIS),-t $(abi)) --platform 26 -o build/jniLibs build --release --locked -p bork-ffi --lib
+
+# 直装版与调试版共用原生库构建步骤。签名密钥只交给独立的发布任务。
+android-release: export BORK_ANDROID_DIRECT := 1
+android-release: android-libs
+	gradle -p mobile assembleRelease
+
+android: android-libs
+	gradle -p mobile assembleDebug
+ifeq ($(OS),Windows_NT)
+	$(POWERSHELL) -NoProfile -Command "New-Item -ItemType Directory -Path build/bin -Force | Out-Null; Copy-Item -LiteralPath mobile/build/outputs/apk/debug/Bork-debug.apk -Destination build/bin/ -ErrorAction Stop"
+else
+	mkdir -p build/bin
+	cp mobile/build/outputs/apk/debug/Bork-debug.apk build/bin/
+endif
+
+ios: mobile-bindings
+	sh scripts/build-ios.sh

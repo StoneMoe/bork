@@ -1,0 +1,558 @@
+use crate::audio::{self, Audio};
+use crate::files::Files;
+use crate::network::{Incoming, Network};
+use crate::screen::{Screens, Signal};
+use crate::{
+    Command, Error, LocalRoom, MemberState, NetworkConfig, Request, RoomSnapshot, Shared, Snapshot,
+};
+use bork_core::room::{FileCommand, FileError};
+use bork_core::{
+    protocol::{MAX_DATAGRAM, RoomKeys},
+    room::{Action, Input, Room},
+};
+use std::io;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::time::{sleep_until, timeout};
+
+struct Active {
+    local: LocalRoom,
+    audio: Audio,
+    files: Files,
+    screens: Screens,
+    core: Room,
+    net: Network,
+    actions: Vec<Action>,
+}
+
+impl Active {
+    fn open(
+        local: LocalRoom,
+        config: &NetworkConfig,
+        mode: audio::Mode,
+        state: &Snapshot,
+    ) -> Result<Self, Error> {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).map_err(crate::RoomError::Random)?;
+        let core = Room::new(&local.invite, local.peer_id(), seed, Instant::now());
+        let net = Network::start(config, &RoomKeys::derive(&local.invite), local.peer_id())?;
+        let mut active = Self {
+            local,
+            audio: Audio::open(mode, &state.settings, &state.local)?,
+            files: Files::new(),
+            screens: Screens::default(),
+            core,
+            net,
+            actions: vec![],
+        };
+        active.apply(Input::Addresses(active.net.addresses()));
+        active.apply(Input::Member(state.local.clone()));
+        Ok(active)
+    }
+
+    fn snapshot(&self) -> RoomSnapshot {
+        let members: Vec<_> = self.core.members().collect();
+        let connected = members.iter().any(|p| p.rtt.is_some());
+        RoomSnapshot {
+            name: self.local.name().to_owned(),
+            id: self.local.peer_id(),
+            listen: self.net.endpoint.addr,
+            members,
+            transfers: self.core.transfers().cloned().collect(),
+            share: self.screens.status.clone(),
+            stage: self.net.stage(connected, !self.core.hints().is_empty()),
+        }
+    }
+
+    fn describe(&self, report: &mut crate::Diagnostics) {
+        self.net.describe(report);
+        report.audio_underruns = self.audio.underruns();
+        report.remote = self.core.hints().clone();
+        report.prediction_rounds = self.core.prediction_rounds();
+        let mut connected = false;
+        for member in self.core.members() {
+            connected |= member.rtt.is_some();
+            report.connections.push(format!(
+                "{} {:?} RTT {:?}",
+                member.id, member.path, member.rtt
+            ));
+        }
+        report.stage = self.net.stage(connected, !report.remote.is_empty());
+    }
+
+    fn apply(&mut self, input: Input<'_>) -> bool {
+        self.core.handle(Instant::now(), input, &mut self.actions);
+        self.dispatch()
+    }
+
+    fn file_command(&mut self, command: Command) -> Result<(), Error> {
+        let (request, attachment) = match command {
+            Command::OfferFile { id, peer, path } => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(Error::File(FileError::InvalidName))?
+                    .to_owned();
+                (FileCommand::Offer { id, peer, name }, Some((id, path)))
+            }
+            Command::AcceptFile { id, path } => (FileCommand::Accept(id), Some((id, path))),
+            Command::RejectFile(id) => (FileCommand::Reject(id), None),
+            Command::CancelFile(id) => (FileCommand::Cancel(id), None),
+            _ => unreachable!(),
+        };
+        self.core
+            .file_command(Instant::now(), request, &mut self.actions)
+            .map_err(Error::File)?;
+        if let Some((id, path)) = attachment {
+            self.files.attach(id, path);
+        }
+        self.dispatch();
+        Ok(())
+    }
+
+    fn dispatch(&mut self) -> bool {
+        let mut changed = false;
+        for action in self.actions.drain(..) {
+            match action {
+                Action::Send {
+                    to,
+                    packet,
+                    delivery,
+                } => self.net.endpoint.enqueue(to, packet, delivery),
+                Action::Changed => changed = true,
+                Action::RequestKeyFrame => self.screens.request_key(),
+                Action::Forget(id) => {
+                    self.audio.forget(id);
+                    changed = true;
+                }
+                Action::Audio(packet) => self.audio.receive(packet),
+                Action::FileIo(id, job) => self.files.run(id, job),
+                Action::Video {
+                    source,
+                    screen,
+                    unit,
+                    chunk,
+                } => self.screens.deliver(source, screen, unit, chunk),
+            }
+        }
+        self.net.endpoint.flush();
+        if changed
+            && let Some((peer, stream)) = self.screens.selected()
+            && self.core.screen_of(peer).map(|s| s.stream) != Some(stream)
+        {
+            self.screens.detach();
+            self.audio.select_screen(None);
+        }
+        changed
+    }
+
+    fn watch(&mut self, peer: crate::PeerId) -> Result<crate::VideoReader, Error> {
+        let screen = self.core.screen_of(peer).ok_or(Error::ScreenUnavailable)?;
+        let local = peer == self.local.peer_id();
+        self.audio
+            .select_screen((!local).then_some((peer, screen.stream)));
+        Ok(self.screens.watch(peer, screen, local))
+    }
+
+    fn screen_event(&mut self, event: Signal) -> bool {
+        if matches!(event, Signal::Detached) {
+            self.audio.select_screen(None);
+        }
+        let Some(input) = self.screens.receive(self.local.peer_id(), event) else {
+            return true;
+        };
+        let reconfigure = matches!(input, Input::Screen(_));
+        if reconfigure && let Some(old) = self.core.screen() {
+            self.net.endpoint.clear_screen(old.stream);
+        }
+        let changed = self.apply(input);
+        if reconfigure {
+            self.screens.ready(self.core.screen());
+        }
+        // 启动采集失败时，核心中的画面可能一直为空，界面仍需结束等待并显示错误。
+        changed || reconfigure
+    }
+
+    async fn process(&mut self) -> io::Result<bool> {
+        let mut buf = [0; MAX_DATAGRAM + 1];
+        let deadline = self.core.next_deadline();
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline.into()) => Ok(self.apply(Input::Tick)),
+            result = self.files.next() => Ok(self.apply(result)),
+            audio = self.audio.next() => match audio {
+                audio::Change::Frame(input) => Ok(self.apply(input)),
+                audio::Change::Status => Ok(true),
+            },
+            event = self.screens.next() => Ok(self.screen_event(event)),
+            result = self.net.wait(&mut buf) => match result? {
+                Incoming::Packet(from, n) => Ok(self.apply(Input::Packet { from, data: &buf[..n] })),
+                Incoming::Discovery(input) => {
+                    let before = self.core.hints().is_empty();
+                    let changed = self.apply(input);
+                    Ok(changed || before != self.core.hints().is_empty())
+                }
+                Incoming::Status => Ok(true),
+                Incoming::Sent => Ok(false),
+            }
+        }
+    }
+
+    async fn close(mut self, closing: &mut tokio::task::JoinSet<()>) {
+        self.net.shutdown(closing);
+        self.screens.stop(None);
+        self.files.stop();
+        let audio = self.audio.stop();
+        self.net.endpoint.clear();
+        self.apply(Input::Leave);
+        let endpoint = &mut self.net.endpoint;
+        let _ = timeout(Duration::from_secs(1), async {
+            while endpoint.pending() && endpoint.socket.writable().await.is_ok() {
+                endpoint.flush();
+            }
+        })
+        .await;
+        if let Some(handle) = audio {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
+    }
+}
+
+struct Worker {
+    config: NetworkConfig,
+    store: crate::profile::Writer,
+    mode: audio::Mode,
+    shared: Shared,
+    active: Option<Active>,
+    snapshot: Snapshot,
+    system_language: String, // 移动宿主可提供应用首选语言，可能与底层系统属性不同。
+    ptt: crate::ptt::Listener,
+    closing: tokio::task::JoinSet<()>,
+}
+
+impl Worker {
+    fn publish(&mut self) {
+        self.snapshot.room = self.active.as_ref().map(|active| {
+            let room = active.snapshot();
+            if let Some(old) = &self.snapshot.room
+                && old.members.len() != room.members.len()
+            {
+                active
+                    .audio
+                    .notify(if room.members.len() > old.members.len() {
+                        audio::Cue::Joined
+                    } else {
+                        audio::Cue::Left
+                    });
+            }
+            room
+        });
+        self.snapshot.audio = self
+            .active
+            .as_ref()
+            .map(|a| a.audio.status())
+            .unwrap_or_default();
+        let audio = &self.snapshot.audio;
+        if !self.snapshot.local.muted && !audio.capture && (audio.running || audio.error.is_some())
+        {
+            // 麦克风启动失败时同步成员状态，防止重新插入设备后在用户不知情时开麦。
+            let _ = self.update_member(Command::SetCaptureMuted(true));
+        }
+        self.shared.publish(self.snapshot.clone());
+    }
+
+    fn join(&mut self, room: LocalRoom) -> Result<(), Error> {
+        if self.active.is_some() {
+            return Err(Error::AlreadyJoined);
+        }
+        if self.snapshot.preferences.ptt {
+            self.snapshot.local.muted = true;
+        }
+        let active = Active::open(room, &self.config, self.mode, &self.snapshot)?;
+        self.store.remember(&active.local, &mut self.snapshot);
+        self.active = Some(active);
+        self.bind_ptt();
+        tracing::info!("进入房间");
+        self.snapshot.network_error = None;
+        Ok(())
+    }
+
+    async fn leave(&mut self) {
+        if let Some(active) = self.active.take() {
+            self.ptt = crate::ptt::Listener::default();
+            self.snapshot.ptt_error = None;
+            if self.snapshot.preferences.ptt {
+                self.snapshot.local.muted = true;
+            }
+            active.close(&mut self.closing).await;
+            tracing::info!("离开房间");
+        }
+    }
+
+    fn bind_ptt(&mut self) {
+        self.snapshot.ptt_error = None;
+        self.ptt = crate::ptt::Listener::start(
+            &self.snapshot.preferences,
+            self.active.is_some() && self.mode == audio::Mode::Native,
+        );
+    }
+
+    fn key_changed(&mut self, pressed: crate::ptt::Pressed) {
+        let muted = match pressed {
+            Ok(down) => !down,
+            Err(message) => {
+                self.snapshot.ptt_error = Some(message);
+                true
+            }
+        };
+        if self.snapshot.local.muted != muted {
+            let _ = self.update_member(Command::SetCaptureMuted(muted));
+        }
+        self.publish();
+    }
+
+    async fn execute(&mut self, command: Command) -> Result<(), Error> {
+        match command {
+            Command::Create(name) => self.join(LocalRoom::create(&name)?),
+            Command::Join(raw) => self.join(LocalRoom::from_invite(&raw)?),
+            Command::StartScreen {
+                source,
+                system_audio,
+            } => self
+                .active
+                .as_mut()
+                .ok_or(Error::NotJoined)?
+                .screens
+                .start(source, system_audio),
+            Command::StopScreen => {
+                self.active
+                    .as_mut()
+                    .ok_or(Error::NotJoined)?
+                    .screen_event(Signal::Ended(None));
+                Ok(())
+            }
+            Command::Rejoin(id) => self.join(self.store.rejoin(id)?),
+            Command::ForgetRoom(id) => {
+                self.store.remove(id, &mut self.snapshot);
+                Ok(())
+            }
+            Command::SetPreferences(next) => self.set_preferences(next),
+            Command::SystemLanguage(name) => {
+                self.snapshot.locale = self.snapshot.preferences.language.resolve(&name);
+                self.system_language = name;
+                Ok(())
+            }
+            file @ (Command::OfferFile { .. }
+            | Command::AcceptFile { .. }
+            | Command::CancelFile(_)
+            | Command::RejectFile(_)) => self
+                .active
+                .as_mut()
+                .ok_or(Error::NotJoined)?
+                .file_command(file),
+            Command::AudioSession {
+                active,
+                capture_allowed,
+            } => self.audio_session(active, capture_allowed),
+            Command::SetAudio(settings) => {
+                self.set_audio(settings);
+                Ok(())
+            }
+            Command::Leave => {
+                self.leave().await;
+                Ok(())
+            }
+            toggle @ (Command::SetCaptureMuted(_) | Command::SetPlaybackMuted(_)) => {
+                self.manual_mute(toggle)
+            }
+            other => self.update_member(other),
+        }
+    }
+
+    fn set_preferences(&mut self, next: crate::Preferences) -> Result<(), Error> {
+        let previous = &self.snapshot.preferences;
+        let rebind = previous.ptt != next.ptt || (next.ptt && previous.ptt_key != next.ptt_key);
+        if rebind {
+            self.update_member(Command::SetCaptureMuted(next.ptt))?;
+        }
+        if self.snapshot.preferences.language != next.language {
+            self.snapshot.locale = next.language.resolve(&self.system_language);
+        }
+        self.snapshot.preferences = next;
+        if rebind {
+            self.bind_ptt();
+        }
+        self.store.save(&self.snapshot);
+        Ok(())
+    }
+
+    fn audio_session(&mut self, active: bool, capture_allowed: bool) -> Result<(), Error> {
+        self.snapshot.settings.allow_capture = capture_allowed;
+        self.snapshot.settings.suspended = !active;
+        // 中断时先使待发语音失效。恢复设备后由用户显式开启麦克风。
+        if !active || !capture_allowed {
+            self.update_member(Command::SetCaptureMuted(true))?;
+        }
+        if let Some(room) = &self.active {
+            room.audio.configure(self.snapshot.settings.clone(), true);
+        }
+        Ok(())
+    }
+
+    fn set_audio(&mut self, mut settings: crate::AudioSettings) {
+        settings.allow_capture = self.snapshot.settings.allow_capture;
+        settings.suspended = self.snapshot.settings.suspended;
+        settings.capture_gain = settings.capture_gain.min(200);
+        settings.playback_gain = settings.playback_gain.min(200);
+        if let Some(active) = &self.active {
+            active.audio.configure(settings.clone(), false);
+        }
+        self.snapshot.settings = settings;
+        self.store.save(&self.snapshot);
+    }
+
+    // PTT、设备中断和权限变化也会更新成员的静音状态，只有手动操作需要播放提示音。
+    fn manual_mute(&mut self, command: Command) -> Result<(), Error> {
+        let mic = matches!(command, Command::SetCaptureMuted(_));
+        let muted = |local: &MemberState| {
+            if mic {
+                local.muted
+            } else {
+                local.playback_muted
+            }
+        };
+        let previous = muted(&self.snapshot.local);
+        self.update_member(command)?;
+        let current = muted(&self.snapshot.local);
+        if let Some(active) = &self.active
+            && current != previous
+        {
+            active.audio.notify(if current {
+                audio::Cue::Muted
+            } else {
+                audio::Cue::Unmuted
+            });
+        }
+        Ok(())
+    }
+
+    fn update_member(&mut self, command: Command) -> Result<(), Error> {
+        let persist = matches!(command, Command::SetNickname(_));
+        let local = &mut self.snapshot.local;
+        match command {
+            Command::SetNickname(name) => {
+                *local = MemberState::new(&name, local.muted, local.playback_muted)
+                    .ok_or(Error::InvalidNickname)?;
+            }
+            Command::SetCaptureMuted(muted) => {
+                local.muted = muted
+                    || self.snapshot.settings.suspended
+                    || !self.snapshot.settings.allow_capture
+            }
+            Command::SetPlaybackMuted(muted) => local.playback_muted = muted,
+            _ => unreachable!(),
+        }
+        if let Some(active) = &mut self.active {
+            active.audio.set_muted(local);
+            if local.muted {
+                active.net.endpoint.mute();
+            }
+            active.apply(Input::Member(local.clone()));
+        }
+        if persist {
+            self.store.save(&self.snapshot);
+        }
+        Ok(())
+    }
+
+    async fn request(&mut self, req: Request) -> bool {
+        match req {
+            Request::Run(cmd, reply) => {
+                let result = self.execute(cmd).await;
+                if result.is_ok() {
+                    self.publish();
+                }
+                let _ = reply.send(result);
+            }
+            Request::Invite(reply) => {
+                let invite = self
+                    .active
+                    .as_ref()
+                    .map(|a| a.local.share_invite())
+                    .ok_or(Error::NotJoined);
+                let _ = reply.send(invite);
+            }
+            Request::Diagnostics(reply) => {
+                let mut report = crate::Diagnostics::new(&self.config);
+                if let Some(active) = &self.active {
+                    active.describe(&mut report);
+                }
+                let _ = reply.send(report);
+            }
+            Request::Watch(id, reply) => {
+                let result = self
+                    .active
+                    .as_mut()
+                    .ok_or(Error::NotJoined)
+                    .and_then(|a| a.watch(id));
+                let _ = reply.send(result);
+            }
+            Request::Stop => return false,
+        }
+        true
+    }
+}
+
+pub(crate) async fn run(
+    config: NetworkConfig,
+    mode: audio::Mode,
+    shared: Shared,
+    mut commands: mpsc::Receiver<Request>,
+    store: crate::profile::Store,
+    snapshot: Snapshot,
+) {
+    let mut worker = Worker {
+        config,
+        store: store.writer(shared.clone()),
+        mode,
+        shared,
+        active: None,
+        snapshot,
+        system_language: crate::system_language(),
+        ptt: Default::default(),
+        closing: Default::default(),
+    };
+    loop {
+        let request = match &mut worker.active {
+            None => commands.recv().await,
+            Some(active) => tokio::select! {
+                key = worker.ptt.next() => {
+                    worker.key_changed(key);
+                    continue;
+                }
+                request = commands.recv() => request,
+                result = active.process() => {
+                    match result {
+                        Ok(true) => worker.publish(),
+                        Ok(false) => {}
+                        Err(error) => {
+                            worker.snapshot.network_error = Some(error.to_string());
+                            worker.leave().await;
+                            worker.publish();
+                        }
+                    }
+                    continue;
+                }
+            },
+        };
+        let Some(request) = request else {
+            break;
+        };
+        if !worker.request(request).await {
+            break;
+        }
+    }
+    worker.leave().await;
+    worker.store.close().await;
+    let _ = timeout(Duration::from_secs(1), worker.closing.join_all()).await;
+}

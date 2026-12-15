@@ -1,0 +1,7 @@
+[bindings.kotlin]
+package_name = "moe.iii.bork.bindings"
+cdylib_name = "bork_ffi"
+
+[bindings.swift]
+module_name = "BorkEngine"
+ffi_module_name = "BorkEngineFFI"

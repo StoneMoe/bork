@@ -1,0 +1,197 @@
+* { box-sizing: border-box }
+[hidden], .symbols { display: none !important }
+
+:root {
+  color-scheme: dark;
+  --base: #080b1e;
+  --muted: #b5bcd9;
+  --apricot: #ffbd91;
+  background: var(--base);
+  color: #fafaff;
+  font: 16px/1.5 system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+body, h1, h2, p { margin: 0 }
+button, select { font: inherit; color: inherit; cursor: pointer }
+button { padding: 0; border: 0; background: transparent }
+a { color: inherit; text-decoration: none }
+svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+:focus-visible, .locale:focus-within { outline: 3px solid #ffe4c5; outline-offset: 5px; border-radius: 6px }
+.wrap { width: min(82%, 1180px); margin: 0 auto }
+
+.hero {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-height: clamp(580px, 44vw, 820px);
+  background: linear-gradient(0deg, var(--base), transparent 15%),
+    url("./valley.webp") 75% center / cover no-repeat #0a0e36;
+}
+
+header, nav, nav a, .brand, .locale, .actions, .section-head, #notes, #fallback {
+  display: flex;
+  align-items: center;
+}
+header, .section-head { justify-content: space-between }
+header { padding: 28px 0 }
+.brand { font: 800 28px/1 system-ui, sans-serif; letter-spacing: -1.25px; gap: 8px }
+.brand img { filter: invert(1); mix-blend-mode: screen }
+nav { font-size: 14px; font-weight: 550; gap: 24px; text-shadow: 0 1px 5px #090d2d }
+nav a { gap: 4px }
+nav a svg, #notes svg, #fallback svg { width: 16px; height: 16px }
+.locale { position: relative; gap: 8px; min-height: 36px }
+.locale svg:first-child { width: 18px; height: 18px }
+.locale svg:last-of-type { transform: rotate(90deg); width: 14px; height: 14px }
+.locale select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0 }
+.locale option { color: white; background: #181d38 }
+
+.intro { align-self: center; padding: 44px 0 64px }
+h1 { font-size: clamp(58px, 5.55vw, 94px); line-height: 1.02; letter-spacing: -.04em; font-weight: 780 }
+h1 em { display: block; color: var(--apricot); font-style: normal }
+h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(52px, 5vw, 80px); line-height: 1.18; letter-spacing: -.045em }
+.intro p {
+  font-size: clamp(16px, 1.26vw, 20px);
+  line-height: 1.65;
+  color: #d7def6;
+  max-width: min(25em, 46%);
+  text-wrap: pretty;
+  margin: 22px 0 30px;
+  text-shadow: 0 1px 6px #090d2d;
+}
+.intro p:lang(zh) { white-space: pre-line }
+.intro p:lang(ko) { word-break: keep-all }
+.actions { gap: 22px; flex-wrap: wrap }
+.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11px;
+  background: var(--apricot);
+  color: #151329;
+  min-height: 54px;
+  padding: 13px 25px;
+  border-radius: 14px;
+  font-weight: 700;
+  font-size: 17px;
+  letter-spacing: -.015em;
+  transition: background .18s;
+}
+.primary svg { stroke-width: 2.25 }
+#guide { min-height: 42px; font-weight: 550; font-size: 15px; text-shadow: 0 1px 5px #090d2d }
+#guide svg { display: none }
+.meta { font-size: 14px; line-height: 1.5; color: #c5cbea; margin-top: 14px; font-variant-numeric: tabular-nums }
+#status { min-height: 21px; text-shadow: 0 1px 5px #090d2d }
+
+.platforms { padding: clamp(26px, 2.7vw, 44px) 0 56px }
+.platforms:target h2 { color: var(--apricot) }
+.section-head { gap: 15px; margin-bottom: 19px }
+h2 { font-weight: 680; letter-spacing: -.035em; font-size: 24px }
+#notes, #fallback { color: var(--muted); font-size: 14px; gap: 5px }
+#choices { display: grid; gap: 16px; grid-template-columns: repeat(4, minmax(0, 1fr)) }
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border: 1px solid #272c48;
+  background: #12162f;
+  text-align: left;
+  padding: 22px;
+  border-radius: 15px;
+  transition: background .18s, border-color .18s;
+}
+.os { width: 31px; height: 31px; fill: currentColor; stroke: none; flex: none }
+.name { display: grid; gap: 2px }
+.name strong { font-size: 17px; font-weight: 650; letter-spacing: -.015em }
+.name small { font-size: 13px; color: var(--muted) }
+.more { width: 17px; height: 17px; margin-left: auto; color: var(--muted) }
+@media (hover: hover) {
+  nav a:hover, .locale:hover, #notes:hover, #guide:hover, #fallback:hover { color: var(--apricot) }
+  .primary:hover { background: #ffd2ad }
+  .choice:hover { background: #1a1e3b; border-color: #676a91 }
+}
+
+dialog {
+  color: inherit;
+  background: #141933;
+  padding: 32px;
+  border: 1px solid #323958;
+  border-radius: 22px;
+  width: min(410px, calc(100% - 32px));
+  box-shadow: 0 26px 96px #03041499;
+}
+dialog::backdrop { background: #03041ab8; backdrop-filter: blur(6px) }
+#close { display: grid; place-items: center; position: absolute; top: 12px; right: 12px; width: 42px; height: 42px }
+dialog h2 { margin-top: 12px }
+dialog .meta { margin-top: 4px }
+dialog p { margin: 20px 0 0; color: #dbe0f8 }
+dialog code { display: block; padding: 12px; font-size: 13px; margin-top: 12px; background: #090d24; border-radius: 8px; overflow-wrap: anywhere }
+dialog .primary { margin-top: 24px; width: 100%; font-size: 15px }
+#fallback { justify-content: center; margin-top: 20px }
+
+@media (max-width: 1120px) {
+  .wrap { width: 88% }
+  #choices { gap: 12px }
+  .choice { gap: 12px; padding: 18px 14px }
+  .choice .os { width: 26px; height: 26px }
+  .hero { background-position: center, 80% center }
+}
+@media (max-width: 900px) {
+  #choices { grid-template-columns: 1fr 1fr }
+  .hero {
+    background: linear-gradient(0deg, var(--base), transparent 15%),
+      linear-gradient(90deg, #090e33bf 0%, transparent 73%), url("./valley.webp") 83% center / cover;
+    min-height: 540px;
+  }
+  .intro p { max-width: 43% }
+  .actions { gap: 14px }
+  h1 { font-size: 6.2vw }
+  .primary { font-size: 16px; padding: 12px 20px }
+}
+@media (max-width: 740px) {
+  .hero {
+    position: relative;
+    isolation: isolate;
+    min-height: auto;
+    background: #0a0e36;
+    padding-bottom: min(65vw, 338px);
+  }
+  .hero::before {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    height: min(84vw, 420px);
+    z-index: -1;
+    background: linear-gradient(#0a0e36, transparent 30%, transparent 82%, var(--base)),
+      url("./valley.webp") 88% center / cover no-repeat;
+  }
+  header { padding: 16px 0 }
+  .brand { font-size: 24px; gap: 4px }
+  .brand img { width: 32px; height: 32px }
+  nav { gap: 16px; font-size: 13px }
+  .locale { gap: 5px }
+  .intro { text-align: center; padding: 26px 0 12px }
+  h1 { font-size: clamp(42px, 11.3vw, 62px) }
+  h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(34px, 10.1vw, 56px) }
+  .intro p, .intro p:lang(zh) { font-size: 15px; margin: 16px auto 23px; max-width: 24em; text-wrap: balance }
+  .actions { justify-content: center; gap: 5px }
+  .primary { min-height: 49px }
+  #guide { width: 42px; height: 44px }
+  #guide span { display: none }
+  #guide svg { display: inline-block; vertical-align: middle; width: 24px; height: 24px }
+  .meta { font-size: 13px; margin-top: 9px }
+  .platforms { padding: 18px 0 32px }
+  h2 { font-size: 21px }
+  .section-head { margin-bottom: 14px }
+  #notes { font-size: 13px }
+}
+@media (max-width: 520px) {
+  #choices { gap: 10px }
+  .choice { position: relative; padding: 15px; align-items: start; flex-direction: column; gap: 9px }
+  .choice .more { position: absolute; right: 10px; top: 18px }
+  .name strong { font-size: 16px }
+  .name small { font-size: 12px }
+  dialog { padding: 26px 22px }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth }
+}
