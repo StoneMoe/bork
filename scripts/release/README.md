@@ -5,8 +5,10 @@
 在 GitHub 打开 **Actions → 发布 Bork → Run workflow**，保留默认分支 `main`，直接运行。无需填写版本号或选择递增级别。也可以使用 GitHub CLI。
 
 ```sh
-gh workflow run release.yml --repo StoneMoe/bork --ref main
+gh workflow run release.yml --repo StoneMoe/bork --ref main -f github_hosted_apple=false
 ```
+
+macOS 和 iOS 默认在仓库专用的 Mac mini 上依次构建。发版前可在 [Actions 运行器](https://github.com/StoneMoe/bork/settings/actions/runners)查看 `bork-mac-mini` 是否在线。机器不可用时，勾选「改用 GitHub 托管 Mac 构建 macOS 和 iOS」，或将命令中的 `github_hosted_apple` 改为 `true`。已排队的任务不会自动换机，需要取消当前运行后重新发起。
 
 工作流按 UTC+8 的日期编号。2026 年 12 月 15 日首版是 `2026.1215.1`，同日再次发布为 `2026.1215.2`，次日从 `2026.1216.1` 开始。月日作为一个整数，1 月 5 日写作 `105`。版本在规划作业中确定，构建和审批跨过午夜也会沿用该版本。
 
@@ -42,6 +44,12 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 如果 `main` 没有生效的 [Restrict updates 规则](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-updates)，脚本会要求新建的两个签名环境由所有者审批。要免去每次签名审批，先限制只有受信任的管理员能写入和合并到 `main`，核对规则的绕过权限，再移除这两个环境的审批要求。仅限制部署分支无法阻止有权写入 `main` 的人修改工作流。
 
+## Apple 构建机
+
+专用 Mac 使用仓库级 [自托管运行器](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)，只注册 `bork-apple` 标签。工作区、工具、缓存和日志在 `~/bork-riir` 下。`~/Library/LaunchAgents/moe.iii.bork.actions.plist` 链接到工作区内的服务配置，登录后启动。构建环境提供 Xcode、Rust、CMake、JDK 21 和 Gradle 8.13。Windows、Linux、Android 以及签名、发布和站点部署均在 GitHub 托管运行器上执行。
+
+公开仓库的[自托管运行器有执行外部代码的风险](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。保持 `main` 的写入限制和外部贡献者 fork PR 的工作流审批。运行器的作业启动脚本只接受所有者在 `main` 发起的发布。标签只负责调度，机器仍需专用。不要在这台机器上运行外部 PR 或保存发布密钥。机器失去信任时先下线运行器，重新在可信机器上构建后再批准签名。
+
 ## 独立下载页
 
 [下载页工作流](../../.github/workflows/downloads.yml)发布到 GitHub Pages。仓库使用 GitHub Actions 构建模式，`github-pages` 环境只允许 `main` 分支部署。默认站点是 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/)。首次合入站点代码后会自动部署，尚无正式版时只展示平台信息和安装说明。
@@ -54,7 +62,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 ## 安装与交付
 
-直装版的应用内更新独立于下载页。客户端从 [GitHub Releases 的 latest 入口](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)读取签名清单，下载具体版本时固定标签。公开仓库使用[标准托管运行器](https://docs.github.com/en/billing/concepts/product-billing/github-actions)。客户端中间构建产物默认保留七天。
+直装版的应用内更新独立于下载页。客户端从 [GitHub Releases 的 latest 入口](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)读取签名清单，下载具体版本时固定标签。客户端中间构建产物默认保留七天。
 
 | 渠道 | 交付与安装 |
 | --- | --- |

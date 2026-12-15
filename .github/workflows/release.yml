@@ -3,6 +3,11 @@ run-name: "发布 Bork · ${{ github.ref_name }} · #${{ github.run_number }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      github_hosted_apple:
+        description: 改用 GitHub 托管 Mac 构建 macOS 和 iOS
+        type: boolean
+        default: false
 
 concurrency:
   group: bork-stable-release
@@ -46,6 +51,7 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
       build_number: ${{ needs.plan.outputs.build }}
       update_key: ${{ vars.BORK_UPDATE_KEY }}
+      github_hosted_apple: ${{ inputs.github_hosted_apple }}
 
   android:
     if: *owner

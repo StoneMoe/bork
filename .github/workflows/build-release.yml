@@ -12,6 +12,9 @@ on:
       update_key:
         type: string
         required: true
+      github_hosted_apple:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
@@ -28,11 +31,11 @@ jobs:
           - platform: linux
             runner: ubuntu-22.04
           - platform: mac
-            runner: macos-15
+            runner: &apple ${{ inputs.github_hosted_apple && 'macos-15' || 'bork-apple' }}
           - platform: android
             runner: ubuntu-24.04
           - platform: ios
-            runner: macos-15
+            runner: *apple
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -91,7 +94,7 @@ jobs:
           ditto -c -k --keepParent build/bin/Bork.app build/artifact/Bork-macos-arm64.zip
 
       - name: 准备 Gradle 8.13
-        if: matrix.platform == 'android' || matrix.platform == 'ios'
+        if: matrix.platform == 'android' || (matrix.platform == 'ios' && runner.environment == 'github-hosted')
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
@@ -117,12 +120,13 @@ jobs:
 
       - name: 构建 iOS 真机应用
         if: matrix.platform == 'ios'
-        env:
-          # macos-15 默认的 Xcode 16.4 不提供 AVAudioSession 的 allowBluetoothHFP。
-          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         shell: bash
         run: |
-          export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            # macos-15 默认的 Xcode 16.4 不提供 AVAudioSession 的 allowBluetoothHFP。
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+            export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+          fi
           rustup target add aarch64-apple-ios
           make ios IOS_SDK=iphoneos
           ditto -c -k --keepParent build/bin/iphoneos/Bork.app build/artifact/Bork-iphoneos-arm64.zip
