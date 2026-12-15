@@ -1,10 +1,39 @@
 # Bork 开发指南
 
-- 本文档是 Bork 的开发入口；产品要求、工程决策和工作原则分别见 [`docs/PRD.md`](docs/PRD.md)、[`docs/DECISION.md`](docs/DECISION.md) 和 [`docs/WORKSTYLE.md`](docs/WORKSTYLE.md)。
+- 先读[工作原则](docs/WORKSTYLE.md)。当前行为与约束以 [OpenSpec 现行规格](openspec/specs/) 为准，进行中的[变更](openspec/changes/)描述目标及实施决策。
 - 当文档与实现冲突时提醒用户。
 - 当事实或用户要求有更新时，同步更新相关文档。
 
-## 开发
+## 按规格开发
+
+| 要改动的能力 | 现行规格 |
+| --- | --- |
+| 创建、加入、身份与本机历史 | [房间与邀请](openspec/specs/rooms/spec.md) |
+| 本地发现、NAT、Tracker 和单桥 | [连接](openspec/specs/connectivity/spec.md) |
+| 信任、握手、加密、扇出与可靠消息 | [会话协议](openspec/specs/session-protocol/spec.md) |
+| 通话、静音、PTT 和负载 | [群组语音](openspec/specs/group-voice/spec.md) |
+| 提议、确认和校验 | [文件传输](openspec/specs/file-transfer/spec.md) |
+| 采集、播放与恢复 | [屏幕共享](openspec/specs/screen-sharing/spec.md) |
+| 发布形式、平台和语言 | [客户端交付](openspec/specs/client-delivery/spec.md) |
+| 按次日志和报告隐私 | [诊断](openspec/specs/diagnostics/spec.md) |
+
+1. 改行为前，先读受影响的规格及相关变更。新变更用 `openspec new change <name>`，在提案中列出新增和修改的能力。
+2. 在变更目录编写增量规格、设计和任务。修改已有需求时写明完整的新要求，保留仍适用的场景。实现细节和备选方案放在设计里。
+3. 逐项实施和验证。只有实际完成的任务才勾选。运行 `openspec validate --all --strict`，并按影响范围验证产品行为。全部完成后再归档，复核合并后的现行规格。
+
+### RIIR 开发入口
+
+从[重写提案](openspec/changes/rewrite-client-in-rust/proposal.md)了解范围，按[设计](openspec/changes/rewrite-client-in-rust/design.md)和[任务](openspec/changes/rewrite-client-in-rust/tasks.md)推进。增量规格包括[客户端接入](openspec/changes/rewrite-client-in-rust/specs/client-integration/spec.md)和[交付变化](openspec/changes/rewrite-client-in-rust/specs/client-delivery/spec.md)。归档时同步更新此入口。
+
+在仓库根目录使用 OpenSpec CLI。未全局安装时，在有 Node.js 22.20+ 的开发机上，可将命令中的 `openspec` 替换为 `npx --yes @fission-ai/openspec@2.4.1`。此工具只用于维护规格。
+
+```sh
+openspec list --specs
+openspec status --change rewrite-client-in-rust
+openspec validate --all --strict
+```
+
+## 现有 Go 客户端开发
 
 ### 环境要求
 

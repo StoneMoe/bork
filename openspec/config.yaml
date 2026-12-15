@@ -1,0 +1,13 @@
+schema: spec-driven
+
+context: |
+  用简体中文写正文，保留 OpenSpec 的英文结构标题、SHALL、WHEN 和 THEN。
+  先读 AGENTS.md 和 docs/WORKSTYLE.md。现行行为以 openspec/specs/ 为准，进行中的变更放在 openspec/changes/。
+  Bork 面向已知联系人，低延迟群组语音优先。保持无账户、无固定中心依赖、邀请兼容和默认不写文件日志。
+rules:
+  specs:
+    - 用可观察的行为和边界条件描述需求。修改已有需求时保留所有仍适用的场景。
+  design:
+    - 说明受影响的状态归属、兼容性和取舍。仅在有明确收益时引入新依赖。
+  tasks:
+    - 按可独立验证的用户行为拆分，尚未完成的任务保持未勾选。
