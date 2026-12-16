@@ -50,7 +50,6 @@ function keys(directory) {
     fingerprint: createHash('sha256').update(cert).digest('hex') }
 }
 
-// main 未受保护时，其他写入者可以改动工作流。签名环境需由仓库所有者放行。
 function environment(name, existing, reviewer) {
   const path = '/environments/' + name
   let created
@@ -65,7 +64,7 @@ function environment(name, existing, reviewer) {
   if (reviewer) {
     const approval = env.protection_rules.find(r => r.type === 'required_reviewers')
     requireThat(approval?.reviewers.length === 1 && approval.reviewers[0].reviewer.id === reviewer,
-      name + ' 需由仓库所有者审批，或先保护 main 分支')
+      name + ' 的审批人必须且只能是 StoneMoe')
   }
   requireThat(env.deployment_branch_policy?.custom_branch_policies, name + ' 必须启用指定分支策略')
   const rules = api(path + '/deployment-branch-policies')
@@ -91,16 +90,15 @@ function checkIdentity(variables, name, value, environment, secrets) {
 function setup(bundle) {
   const info = api('')
   const user = JSON.parse(gh(['api', 'user']))
-  requireThat(info.id === 1322982813 && info.owner.id === user.id && info.default_branch === 'main',
+  requireThat(info.id === 1322982813 && info.owner.id === 5786577 &&
+    info.owner.id === user.id && info.default_branch === 'main',
     '请以 StoneMoe 登录，并确认仓库默认分支为 main')
   const pins = { BORK_UPDATE_KEY: bundle.pin, BORK_ANDROID_CERT: bundle.fingerprint }
   const variables = list('/actions/variables', 'variables')
   const existing = list('/environments', 'environments')
-  // 仅禁止删分支也会标记为 protected。这里需要的是限制谁能更新 main。
-  const restricted = api('/rules/branches/main').some(rule => rule.type === 'update')
-  const reviewer = restricted ? null : user.id
-  environment('bork-release', existing, reviewer)
-  environment('bork-android', existing, reviewer)
+  // 分支规则控制谁能改代码，签名审批单独控制谁能放行本次产物。
+  environment('bork-release', existing, user.id)
+  environment('bork-android', existing, user.id)
   environment('bork-publish', existing)
   checkIdentity(variables, 'BORK_UPDATE_KEY', bundle.pin, 'bork-release', ['BORK_UPDATE_PRIVATE_KEY'])
   checkIdentity(variables, 'BORK_ANDROID_CERT', bundle.fingerprint, 'bork-android',

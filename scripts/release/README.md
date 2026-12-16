@@ -16,7 +16,15 @@ macOS 和 iOS 默认在仓库专用的 Mac mini 上依次构建。发版前可�
 
 只允许仓库所有者从默认分支触发和重跑。构建期间若 `main` 已前进，流程会在发布前停止，请从最新提交重新运行。平时不需要本地构建、运行签名工具、手动推标签或上传文件。
 
-签名环境启用审批时，在同一次运行中先后批准 `bork-android` 和 `bork-release`。批准前核对触发人、提交和工作流，拒绝来源不明的请求。发布作业自动执行。
+在同一次运行中先后批准 `bork-android` 和 `bork-release`。批准前核对触发人、提交和构建结果，拒绝来源不明的请求。发布作业自动执行。
+
+## 谁能运行
+
+[仓库 Actions 策略](https://github.com/StoneMoe/bork/settings/actions/rules/34114)覆盖所有分支和工作流。仅允许 StoneMoe 手动运行（`workflow_dispatch`）和工作流内部调用（`workflow_call`）。发布和下载页只接受 `main`，平台构建只能由发布流程调用。每个作业都检查最初发起人和本次触发人。网页、CLI 和 API 都能以同一账号发起运行，请勿共享账号或令牌。
+
+保留 [main 写入限制](https://github.com/StoneMoe/bork/settings/rules/22384233)，只允许所有者绕过。外部贡献使用 fork 和 PR。合并前审查工作流、构建脚本和依赖，因为下次发布会执行合入的代码。[重跑](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)沿用原提交。安全规则更新后，请从最新的 `main` 发起新运行。
+
+[个人仓库协作者](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/repository-access-and-collaboration/permission-levels-for-a-personal-account-repository)有写权限，可以在 Actions 之外直接创建 Release，影响首次下载的 `latest` 链接。要保持唯一发布人，请勿添加写入者。
 
 ## 首次启用
 
@@ -42,19 +50,23 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 | `bork-release` | 只在清单签名步骤提供 `BORK_UPDATE_PRIVATE_KEY`。 |
 | `bork-publish` | 发布作业仅使用一次运行有效的 GitHub 令牌，拥有仓库内容写权限，不接触签名私钥。 |
 
-如果 `main` 没有生效的 [Restrict updates 规则](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-updates)，脚本会要求新建的两个签名环境由所有者审批。要免去每次签名审批，先限制只有受信任的管理员能写入和合并到 `main`，核对规则的绕过权限，再移除这两个环境的审批要求。仅限制部署分支无法阻止有权写入 `main` 的人修改工作流。
+配置脚本要求两个签名环境都只由所有者审批。仓库级 Actions 策略和分支规则在 GitHub 仓库设置中独立维护。
 
 ## Apple 构建机
 
 专用 Mac 使用仓库级 [自托管运行器](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)，只注册 `bork-apple` 标签。工作区、工具、缓存和日志在 `~/bork-riir` 下。`~/Library/LaunchAgents/moe.iii.bork.actions.plist` 链接到工作区内的服务配置，登录后启动。构建环境提供 Xcode、Rust、CMake、JDK 21 和 Gradle 8.13。Windows、Linux、Android 以及签名、发布和站点部署均在 GitHub 托管运行器上执行。
 
-公开仓库的[自托管运行器有执行外部代码的风险](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。保持 `main` 的写入限制和外部贡献者 fork PR 的工作流审批。运行器的作业启动脚本只接受所有者在 `main` 发起的发布。标签只负责调度，机器仍需专用。不要在这台机器上运行外部 PR 或保存发布密钥。机器失去信任时先下线运行器，重新在可信机器上构建后再批准签名。
+任务以服务账号直接在 macOS 上运行，独立工作目录和缓存不提供虚拟机隔离。标签只负责调度。`~/bork-riir/actions/allow-release.sh` 在作业步骤开始前核对仓库、发布入口、分支、首次发起人和本次触发人。
+
+保留外部贡献者 fork PR 的工作流审批。鉴于[自托管运行器的风险](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)，不要在这台机器上运行外部 PR 或保存发布密钥。机器失去信任时先下线运行器，重新在可信机器上构建后再批准签名。
 
 ## 独立下载页
 
 [下载页工作流](../../.github/workflows/downloads.yml)将网页部署到 [bork.iii.moe](https://bork.iii.moe/)。GitHub Pages 已强制使用 HTTPS，默认地址 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/) 会跳转到该域名。`github-pages` 环境只允许 `main` 分支部署。尚无正式版时只展示平台信息和安装说明。
 
-正式发布完成后，发布工作流会调用下载页工作流。站点文件合入 `main` 时也会重新部署。构建作业读取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个直装包和 IPA 的大小和摘要。旧版的清单和附件都没有 IPA 时，站点仍显示 iOS 安装指南，隐藏 IPA 下载按钮。Pages 只托管网页资源。
+正式发布完成后，发布工作流会调用下载页工作流。单独修改站点时，合入 `main` 后由所有者手动运行「部署下载页」，或等待下次发布。推送和 PR 都不会自动部署。
+
+构建作业读取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个直装包和 IPA 的大小和摘要。旧版的清单和附件都没有 IPA 时，站点仍显示 iOS 安装指南，隐藏 IPA 下载按钮。Pages 只托管网页资源。
 
 四个直装平台的主按钮直接下载。iPhone 和 iPad 上的主按钮打开安装指南，用户可以先选择侧载方式，再下载未签名的 IPA。所有文件使用 [GitHub Releases 最新版附件直链](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，例如 [Windows 版 bork.exe](https://github.com/StoneMoe/bork/releases/latest/download/bork.exe)。发布时保持附件名不变。浏览器需能访问 GitHub 及其附件存储域名。新版发布后，直链可能比页面显示的版本和大小先更新。
 

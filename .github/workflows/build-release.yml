@@ -22,6 +22,16 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.platform }}
+    # 复用工作流的 github 上下文来自调用方。单独重跑矩阵作业也要在分配机器前检查。
+    if: >-
+      github.repository_id == '1322982813' &&
+      github.repository_owner_id == '5786577' &&
+      github.actor_id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'StoneMoe/bork/.github/workflows/release.yml@refs/heads/main'
     strategy:
       fail-fast: false
       matrix:

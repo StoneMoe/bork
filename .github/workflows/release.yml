@@ -21,10 +21,13 @@ jobs:
     # 重新运行单个作业时 triggering_actor 可能与首次运行不同。
     if: &owner >-
       github.repository_id == '1322982813' &&
+      github.repository_owner_id == '5786577' &&
       github.actor_id == github.repository_owner_id &&
       github.triggering_actor == github.repository_owner &&
+      github.event_name == 'workflow_dispatch' &&
       github.event.repository.default_branch == 'main' &&
-      github.ref == 'refs/heads/main'
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'StoneMoe/bork/.github/workflows/release.yml@refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -45,6 +48,7 @@ jobs:
         run: node scripts/release/release.mjs plan
 
   build:
+    if: *owner
     needs: plan
     uses: ./.github/workflows/build-release.yml
     with:
