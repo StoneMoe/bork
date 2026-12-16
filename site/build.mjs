@@ -48,7 +48,7 @@ function latestRelease() {
 
 // Pages 归档会展开符号链接，拒绝将链接指向的仓库文件一起公开。
 function rejectLinks(path) {
-  if (lstatSync(path).isSymbolicLink()) throw new Error('下载页不能包含符号链接')
+  if (lstatSync(path).isSymbolicLink()) throw new Error('主页不能包含符号链接')
   return true
 }
 
@@ -60,7 +60,7 @@ function copyPublic(site, release) {
     .map(([name, asset]) => '<a href="' + asset.url + '">' + name + '</a>')
   const ipa = release?.assets[iosPackage]
   writeFileSync(index, readFileSync(index, 'utf8')
-    .replace('<!-- downloads -->', links.join(' '))
+    .replace('<!-- download-links -->', links.join(' '))
     .replace('<!-- ipa -->', ipa ? '<a href="' + ipa.url + '">Download unsigned IPA</a>' : 'No IPA is available yet.'))
   const brand = join(root, 'assets/brand')
   cpSync(join(brand, 'appicon.ico'), join(site, 'appicon.ico'), { filter: rejectLinks })
@@ -69,7 +69,7 @@ function copyPublic(site, release) {
 const [mode] = process.argv.slice(2)
 if (mode && mode !== '--latest') throw new Error('用法：node site/build.mjs [--latest]')
 mkdirSync(build, { recursive: true })
-const temp = mkdtempSync(join(build, 'downloads-'))
+const temp = mkdtempSync(join(build, 'homepage-'))
 try {
   const site = join(temp, 'site')
   const release = mode ? latestRelease() : null
@@ -77,7 +77,7 @@ try {
   writeFileSync(join(site, 'release.js'), 'window.borkRelease = ' + JSON.stringify(release) + ';\n')
   rmSync(output, { recursive: true, force: true })
   renameSync(site, output)
-  console.log('下载页已生成', release?.version ?? '尚未发布')
+  console.log('主页已生成', release?.version ?? '尚未发布')
 } finally {
   rmSync(temp, { recursive: true, force: true })
 }

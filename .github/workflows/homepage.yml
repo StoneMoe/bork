@@ -1,4 +1,4 @@
-name: 部署下载页
+name: 部署主页
 
 on:
   workflow_call:
@@ -9,13 +9,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: bork-downloads
+  group: bork-homepage
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
   build:
+    name: 生成主页
     if: &owner >-
       github.repository_id == '1322982813' &&
       github.repository_owner_id == '5786577' &&
@@ -24,7 +25,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.default_branch == 'main' &&
       github.ref == 'refs/heads/main' &&
-      (github.workflow_ref == 'StoneMoe/bork/.github/workflows/downloads.yml@refs/heads/main' ||
+      (github.workflow_ref == 'StoneMoe/bork/.github/workflows/homepage.yml@refs/heads/main' ||
        github.workflow_ref == 'StoneMoe/bork/.github/workflows/release.yml@refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -32,7 +33,8 @@ jobs:
       contents: read
     steps:
       # 排队或重跑时都读取当前站点与最新正式版。
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 检出 main 上最新的站点源码和发布脚本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -40,18 +42,20 @@ jobs:
             site
             assets/brand
             scripts/release
-      - name: 校验发布签名并生成下载页
+      - name: 校验发布签名并生成主页
         env:
           GH_TOKEN: ${{ github.token }}
           BORK_UPDATE_KEY: ${{ vars.BORK_UPDATE_KEY }}
           BORK_VERSION: ${{ inputs.version }}
         run: node site/build.mjs --latest
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - name: 上传主页静态文件
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           name: github-pages-${{ github.run_attempt }}
           path: build/site
 
   deploy:
+    name: 部署到 GitHub Pages
     if: *owner
     needs: build
     runs-on: ubuntu-24.04
@@ -63,7 +67,8 @@ jobs:
       pages: write
       id-token: write
     steps:
-      - id: deployment
+      - name: 将主页部署到 GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
           # 单独重跑部署不能复用旧站点，需从构建步骤开始。

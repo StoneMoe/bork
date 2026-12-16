@@ -20,7 +20,7 @@ macOS 和 iOS 默认在仓库专用的 Mac mini 上依次构建。发版前可�
 
 ## 谁能运行
 
-[仓库 Actions 策略](https://github.com/StoneMoe/bork/settings/actions/rules/34114)覆盖所有分支和工作流。仅允许 StoneMoe 手动运行（`workflow_dispatch`）和工作流内部调用（`workflow_call`）。发布和下载页只接受 `main`，平台构建只能由发布流程调用。每个作业都检查最初发起人和本次触发人。网页、CLI 和 API 都能以同一账号发起运行，请勿共享账号或令牌。
+[仓库 Actions 策略](https://github.com/StoneMoe/bork/settings/actions/rules/34114)覆盖所有分支和工作流。仅允许 StoneMoe 手动运行（`workflow_dispatch`）和工作流内部调用（`workflow_call`）。发布和主页部署只接受 `main`，平台构建只能由发布流程调用。每个作业都检查最初发起人和本次触发人。网页、CLI 和 API 都能以同一账号发起运行，请勿共享账号或令牌。
 
 保留 [main 写入限制](https://github.com/StoneMoe/bork/settings/rules/22384233)，只允许所有者绕过。外部贡献使用 fork 和 PR。合并前审查工作流、构建脚本和依赖，因为下次发布会执行合入的代码。[重跑](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)沿用原提交。安全规则更新后，请从最新的 `main` 发起新运行。
 
@@ -60,23 +60,23 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 保留外部贡献者 fork PR 的工作流审批。鉴于[自托管运行器的风险](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)，不要在这台机器上运行外部 PR 或保存发布密钥。机器失去信任时先下线运行器，重新在可信机器上构建后再批准签名。
 
-## 独立下载页
+## 项目主页
 
-[下载页工作流](../../.github/workflows/downloads.yml)将网页部署到 [bork.iii.moe](https://bork.iii.moe/)。GitHub Pages 已强制使用 HTTPS，默认地址 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/) 会跳转到该域名。`github-pages` 环境只允许 `main` 分支部署。尚无正式版时只展示平台信息和安装说明。
+[主页部署工作流](../../.github/workflows/homepage.yml)将网页部署到 [bork.iii.moe](https://bork.iii.moe/)。GitHub Pages 已强制使用 HTTPS，默认地址 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/) 会跳转到该域名。`github-pages` 环境只允许 `main` 分支部署。尚无正式版时只展示平台信息和安装说明。
 
-正式发布完成后，发布工作流会调用下载页工作流。单独修改站点时，合入 `main` 后由所有者手动运行「部署下载页」，或等待下次发布。推送和 PR 都不会自动部署。
+正式发布完成后，发布工作流会调用主页部署工作流。单独修改站点时，合入 `main` 后由所有者手动运行「部署主页」，或等待下次发布。推送和 PR 都不会自动部署。
 
 构建作业读取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个直装包和 IPA 的大小和摘要。旧版的清单和附件都没有 IPA 时，站点仍显示 iOS 安装指南，隐藏 IPA 下载按钮。Pages 只托管网页资源。
 
 四个直装平台的主按钮直接下载。iPhone 和 iPad 上的主按钮打开安装指南，用户可以先选择侧载方式，再下载未签名的 IPA。所有文件使用 [GitHub Releases 最新版附件直链](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，例如 [Windows 版 bork.exe](https://github.com/StoneMoe/bork/releases/latest/download/bork.exe)。发布时保持附件名不变。浏览器需能访问 GitHub 及其附件存储域名。新版发布后，直链可能比页面显示的版本和大小先更新。
 
-如果同步失败，已公开的版本仍然有效，原站点继续提供服务。排除故障后，在 Actions 中单独运行「部署下载页」，无需再次发布客户端。可使用 `node site/build.mjs` 离线预览空站。已登录 GitHub CLI 且环境中有 `BORK_UPDATE_KEY` 时，执行 `node site/build.mjs --latest` 可在本机验证线上清单和附件信息并生成 `build/site/`。
+如果同步失败，已公开的版本仍然有效，原站点继续提供服务。排除故障后，在 Actions 中单独运行「部署主页」，无需再次发布客户端。可使用 `node site/build.mjs` 离线预览空站。已登录 GitHub CLI 且环境中有 `BORK_UPDATE_KEY` 时，执行 `node site/build.mjs --latest` 可在本机验证线上清单和附件信息并生成 `build/site/`。
 
 网页资源使用相对路径，绑定域名无需改客户端或网页。使用子域名时，先在 GitHub 验证域名并在仓库的 **Settings → Pages** 设置自定义域名，然后将子域的 CNAME 指向 `stonemoe.github.io`。按[官方说明](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site)确认 DNS 和 HTTPS。上线前在目标网络分别检查页面和实际下载。注意 [GitHub Pages 的流量限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)。
 
 ## 安装与交付
 
-支持应用内更新的桌面和 Android 直装正式版以及 iOS 侧载正式版在启动时从 [GitHub Releases](https://github.com/StoneMoe/bork/releases/latest/download/bork-update.json) 读取签名清单。窗口重新获得焦点或应用回到前台时，距上次检查满 6 小时再检查。上次检查失败时，间隔缩短为 30 分钟。直装版下载时固定版本标签。整个流程独立于下载页。客户端中间构建产物默认保留七天。
+支持应用内更新的桌面和 Android 直装正式版以及 iOS 侧载正式版在启动时从 [GitHub Releases](https://github.com/StoneMoe/bork/releases/latest/download/bork-update.json) 读取签名清单。窗口重新获得焦点或应用回到前台时，距上次检查满 6 小时再检查。上次检查失败时，间隔缩短为 30 分钟。直装版下载时固定版本标签。整个流程独立于主页。客户端中间构建产物默认保留七天。
 
 | 渠道 | 交付与安装 |
 | --- | --- |
@@ -84,7 +84,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 | Linux x86_64 | `bork-linux-x86_64` 是原始可执行文件。首次下载后执行 `chmod +x bork-linux-x86_64`，放到自己拥有且不允许其他用户写入的目录。以普通用户运行。系统包由包管理器更新。 |
 | macOS ARM64 | 解压 `Bork-macos-arm64.zip`，在可写目录运行完整的 `Bork.app`。更新时验证包签名和标识、交换整个应用包。使用临时签名，尚未接入 Developer ID 和公证。 |
 | Android 直装版 | `Bork.apk` 支持 arm64-v8a 和 x86_64。经[系统安装器](https://developer.android.com/google/play/app-updates)校验同包签名。调试签名无法直接升级为正式签名。 |
-| iOS 侧载 | iOS 16 及以上的 ARM64 真机可在「设置 → 偏好」手动检查版本。应用只提示新版。用户从下载页的 iOS 安装指南获取 `Bork-ios-unsigned.ipa`，每次自行签名后安装。 |
+| iOS 侧载 | iOS 16 及以上的 ARM64 真机可在「设置 → 偏好」手动检查版本。应用只提示新版。用户从主页的 iOS 安装指南获取 `Bork-ios-unsigned.ipa`，每次自行签名后安装。 |
 
 桌面端的程序和[用户配置目录](../../AGENTS.md#配置)可以位于不同分区。用户确认安装后，客户端在程序旁临时准备新版和回滚文件。安装成功后清理临时目录。配置、偏好和日志始终保存在用户配置目录。
 

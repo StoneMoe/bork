@@ -62,9 +62,9 @@ Windows、macOS 和 Linux 桌面客户端 SHALL 共用原生界面。启动、�
 - **WHEN** 开发者已安装目标平台所需的 Rust、原生构建工具、系统 SDK 和媒体依赖
 - **THEN** 可以单独构建桌面客户端，无需安装 Go、Wails 或 Node.js，也无需构建移动端、Tracker 或生成网页资源
 
-### Requirement: 独立下载页
+### Requirement: 项目主页
 
-Bork SHALL 在仓库 README 之外提供面向普通用户的下载页。页面列出 Windows、macOS、Linux 和 Android 直装包及 iOS 侧载指南，标明系统或处理器要求。用户无需登录，选择下载后才传输安装包。站点可以部署在项目子路径或独立域名根目录。
+Bork SHALL 在仓库 README 之外提供面向普通用户的主页。页面列出 Windows、macOS、Linux 和 Android 直装包及 iOS 侧载指南，标明系统或处理器要求。用户无需登录，选择下载后才传输安装包。站点可以部署在项目子路径或独立域名根目录。
 
 #### Scenario: 初次访问
 

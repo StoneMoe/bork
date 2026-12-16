@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.platform }}
+    name: ${{ matrix.display_name }}
     # 复用工作流的 github 上下文来自调用方。单独重跑矩阵作业也要在分配机器前检查。
     if: >-
       github.repository_id == '1322982813' &&
@@ -37,14 +37,19 @@ jobs:
       matrix:
         include:
           - platform: windows
+            display_name: Windows x64 EXE
             runner: windows-2025
           - platform: linux
+            display_name: Linux x86_64
             runner: ubuntu-22.04
           - platform: mac
+            display_name: macOS ARM64 应用
             runner: &apple ${{ inputs.github_hosted_apple && 'macos-15' || 'bork-apple' }}
           - platform: android
+            display_name: Android 未签名 APK
             runner: ubuntu-24.04
           - platform: ios
+            display_name: iOS 未签名 IPA
             runner: *apple
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -56,7 +61,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 检出本次发布的源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -67,13 +73,13 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           mkdir -p build/artifact
 
-      - name: 检查格式
+      - name: 检查 Rust 代码格式
         if: matrix.platform == 'linux'
         run: |
           rustup component add rustfmt
           cargo fmt --all --check
 
-      - name: 验证工作区
+      - name: 运行 Rust 工作区测试
         if: matrix.platform == 'linux' || matrix.platform == 'windows'
         run: cargo test --locked --workspace
 
@@ -87,7 +93,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/package-windows.ps1 -OutputDirectory build/artifact
 
-      - name: 构建 Linux x86_64
+      - name: 构建 Linux x86_64 可执行文件
         if: matrix.platform == 'linux'
         env:
           BORK_UPDATE_KEY: ${{ inputs.update_key }}
@@ -95,7 +101,7 @@ jobs:
           make build
           cp build/bin/bork build/artifact/bork-linux-x86_64
 
-      - name: 构建 macOS ARM64
+      - name: 构建 macOS ARM64 应用并打包为 ZIP
         if: matrix.platform == 'mac'
         env:
           BORK_UPDATE_KEY: ${{ inputs.update_key }}
@@ -113,7 +119,7 @@ jobs:
           unzip -q gradle.zip
           echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
 
-      - name: 构建 Android 直装版
+      - name: 构建未签名的 Android APK
         if: matrix.platform == 'android'
         env:
           BORK_UPDATE_KEY: ${{ inputs.update_key }}
@@ -148,7 +154,8 @@ jobs:
           chmod -R u=rwX,go=rX Payload
           zip -q -X -r artifact/Bork-ios-unsigned.ipa Payload
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: 上传 ${{ matrix.display_name }} 构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.platform }}
           path: build/artifact/

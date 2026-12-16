@@ -65,7 +65,7 @@
 
 自动更新与签名发布见[变更](openspec/changes/signed-client-updates/proposal.md)和[发布指南](scripts/release/README.md)。日常开发无需配置发布密钥。受支持的直装正式版可在应用内更新，iOS 侧载正式版只检查版本并提示。
 
-根目录的英文、简繁中文、日文和韩文 README 面向开发者，保持语言导航和内容同步。首次下载和安装说明放在[独立下载页](site/public/)。在仓库根目录执行 `node site/build.mjs`，打开 `build/site/index.html` 即可离线查看首次发布前的页面。
+根目录的英文、简繁中文、日文和韩文 README 面向开发者，保持语言导航和内容同步。首次下载和安装说明放在[项目主页](site/public/)。在仓库根目录执行 `node site/build.mjs`，打开 `build/site/index.html` 即可离线查看首次发布前的页面。
 
 ### RIIR 开发入口
 
@@ -92,7 +92,7 @@ openspec validate --all --strict
 | [bork-desktop](crates/bork-desktop/) | egui、eframe、wgpu 桌面应用及视频解码显示。 |
 | [bork-ffi](crates/bork-ffi/) | 移动宿主的 UniFFI 接口及绑定生成器。 |
 | [mobile](mobile/) | Kotlin Multiplatform 共享模型与平台宿主。Android 使用 Compose 和 Material 3，iOS 使用 SwiftUI 和 UIKit。 |
-| [site](site/) | 独立静态下载页。部署时核对签名清单和附件信息，安装包通过 GitHub Releases 直链下载。 |
+| [site](site/) | Bork 静态主页。部署时核对签名清单和附件信息，安装包通过 GitHub Releases 直链下载。 |
 | [packaging](packaging/) 和 [scripts](scripts/) | 各平台清单、构建脚本和打包检查。图标源文件在 [assets/brand](assets/brand/)。 |
 | [tracker](tracker/) | 独立的 Tracker 服务，客户端构建无需安装它的依赖。 |
 
