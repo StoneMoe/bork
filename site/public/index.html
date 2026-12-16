@@ -10,8 +10,8 @@
   <link rel="icon" href="./appicon.ico">
   <link rel="stylesheet" href="./style.css">
   <script defer src="./messages.js"></script>
-  <script defer src="./release.js"></script>
-  <script defer src="./site.js"></script>
+  <script defer src="./release.js?links"></script>
+  <script defer src="./site.js?links"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -49,7 +49,7 @@
       <section class="intro wrap">
         <h1><span data-text="line1">Voice chat for</span> <em data-text="line2">game night.</em></h1>
         <p data-text="intro">Create a room and share the invite. Low latency, no sign-up, just you and your friends.</p>
-        <div class="actions">
+        <div class="actions" hidden>
           <a class="primary" id="primary" href="#platforms">
             <svg aria-hidden="true"><use href="#arrow"/></svg><span>Explore platforms</span>
           </a>
@@ -59,7 +59,7 @@
           </button>
         </div>
         <div class="meta" id="status"></div>
-        <noscript><a href="https://github.com/StoneMoe/bork/releases/latest">GitHub Releases ↗</a></noscript>
+        <noscript><div class="actions"><!-- downloads --></div></noscript>
       </section>
     </div>
 
@@ -89,7 +89,6 @@
     <p id="instructions"></p>
     <code hidden>chmod +x bork-linux-x86_64<br>./bork-linux-x86_64</code>
     <a class="primary" id="download" hidden><svg aria-hidden="true"><use href="#down"/></svg><span></span></a>
-    <a id="fallback" hidden><span data-text="fallback"></span><svg aria-hidden="true"><use href="#external"/></svg></a>
   </dialog>
 </body>
 </html>

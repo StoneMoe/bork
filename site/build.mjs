@@ -1,14 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import {
-  copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync,
-} from 'node:fs'
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { checkBuild, files, repo } from '../scripts/release/release.mjs'
+import { checkManifest, files, repo } from '../scripts/release/release.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const build = join(root, 'build')
 const output = join(build, 'site')
-const packages = Object.keys(files)
+const releases = 'https://github.com/' + repo + '/releases'
 
 function gh(...args) {
   return execFileSync('gh', ['release', ...args, '--repo', repo], { encoding: 'utf8' })
@@ -28,19 +26,22 @@ function latestTag() {
   return release.tagName
 }
 
-function download(dir, site) {
+function latestRelease() {
   const tag = latestTag()
   if (!tag) return null
   const version = tag.slice(1)
-  const manifest = 'bork-update.json'
-  const patterns = [...packages, manifest].flatMap(name => ['--pattern', name])
-  gh('download', tag, '--dir', dir, ...patterns)
-  checkBuild(dir, version, process.env.BORK_UPDATE_KEY)
-  const { payload } = JSON.parse(readFileSync(join(dir, manifest), 'utf8'))
-  const target = join(site, tag)
-  mkdirSync(target)
-  for (const name of packages) copyFileSync(join(dir, name), join(target, name))
-  return { version, assets: JSON.parse(payload).assets }
+  const envelope = JSON.parse(gh('download', tag, '--pattern', 'bork-update.json', '--output', '-'))
+  const signed = checkManifest(envelope, version, process.env.BORK_UPDATE_KEY)
+  const published = JSON.parse(gh('view', tag, '--json', 'assets')).assets
+  const assets = {}
+  for (const name of Object.keys(files)) {
+    const asset = published.find(item => item.name === name)
+    if (!asset || asset.size !== signed[name]?.size || asset.digest !== 'sha256:' + signed[name].sha256) {
+      throw new Error('GitHub 附件与签名清单不匹配 ' + name)
+    }
+    assets[name] = { size: asset.size, url: releases + '/latest/download/' + name }
+  }
+  return { version, assets }
 }
 
 // Pages 归档会展开符号链接，拒绝将链接指向的仓库文件一起公开。
@@ -49,9 +50,12 @@ function rejectLinks(path) {
   return true
 }
 
-function copyPublic(site) {
+function copyPublic(site, release) {
   cpSync(join(import.meta.dirname, 'public'), site, { recursive: true, filter: rejectLinks })
-  if (!lstatSync(join(site, 'index.html')).isFile()) throw new Error('下载页缺少 index.html')
+  const index = join(site, 'index.html')
+  const links = Object.entries(release?.assets ?? {})
+    .map(([name, asset]) => '<a href="' + asset.url + '">' + name + '</a>')
+  writeFileSync(index, readFileSync(index, 'utf8').replace('<!-- downloads -->', links.join(' ')))
   const brand = join(root, 'assets/brand')
   cpSync(join(brand, 'appicon.ico'), join(site, 'appicon.ico'), { filter: rejectLinks })
 }
@@ -62,8 +66,8 @@ mkdirSync(build, { recursive: true })
 const temp = mkdtempSync(join(build, 'downloads-'))
 try {
   const site = join(temp, 'site')
-  copyPublic(site)
-  const release = mode ? download(temp, site) : null
+  const release = mode ? latestRelease() : null
+  copyPublic(site, release)
   writeFileSync(join(site, 'release.js'), 'window.borkRelease = ' + JSON.stringify(release) + ';\n')
   rmSync(output, { recursive: true, force: true })
   renameSync(site, output)

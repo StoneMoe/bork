@@ -54,11 +54,13 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 [下载页工作流](../../.github/workflows/downloads.yml)发布到 GitHub Pages。仓库使用 GitHub Actions 构建模式，`github-pages` 环境只允许 `main` 分支部署。默认站点是 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/)。首次合入站点代码后会自动部署，尚无正式版时只展示平台信息和安装说明。
 
-正式发布完成后，发布工作流会调用下载页工作流。站点文件合入 `main` 时也会重新部署。构建作业从最新的不可变发行取回四个安装包，用仓库公钥验证清单和包内容，再将网页和安装包一起交给部署作业。浏览器从同一站点下载，安装说明里保留 GitHub 备用链接。
+正式发布完成后，发布工作流会调用下载页工作流。站点文件合入 `main` 时也会重新部署。构建作业只取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个附件的大小和摘要。Pages 只托管网页资源。
 
-如果同步失败，已公开的版本仍然有效，原站点继续提供服务。排除故障后，在 Actions 中单独运行「部署下载页」，无需再次发布客户端。可使用 `node site/build.mjs` 离线预览空站。已登录 GitHub CLI 且环境中有 `BORK_UPDATE_KEY` 时，执行 `node site/build.mjs --latest` 可在本机验证线上发行物并生成 `build/site/`。
+所有下载按钮使用 [GitHub Releases 最新版附件直链](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，例如 [Windows 版 bork.exe](https://github.com/StoneMoe/bork/releases/latest/download/bork.exe)。发布时保持附件名不变。用户点击后直接下载，浏览器需能访问 GitHub 及其附件存储域名。新版发布后，直链可能比页面显示的版本和大小先更新。
 
-站点使用相对路径，绑定域名无需改客户端或网页。使用子域名时，先在 GitHub 验证域名并在仓库的 **Settings → Pages** 设置自定义域名，然后将子域的 CNAME 指向 `stonemoe.github.io`。按[官方说明](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site)确认 DNS 和 HTTPS。上线前在目标网络分别检查页面和实际下载。注意 [GitHub Pages 的流量限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)。
+如果同步失败，已公开的版本仍然有效，原站点继续提供服务。排除故障后，在 Actions 中单独运行「部署下载页」，无需再次发布客户端。可使用 `node site/build.mjs` 离线预览空站。已登录 GitHub CLI 且环境中有 `BORK_UPDATE_KEY` 时，执行 `node site/build.mjs --latest` 可在本机验证线上清单和附件信息并生成 `build/site/`。
+
+网页资源使用相对路径，绑定域名无需改客户端或网页。使用子域名时，先在 GitHub 验证域名并在仓库的 **Settings → Pages** 设置自定义域名，然后将子域的 CNAME 指向 `stonemoe.github.io`。按[官方说明](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site)确认 DNS 和 HTTPS。上线前在目标网络分别检查页面和实际下载。注意 [GitHub Pages 的流量限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)。
 
 ## 安装与交付
 

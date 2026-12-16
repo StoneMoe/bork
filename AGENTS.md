@@ -92,7 +92,7 @@ openspec validate --all --strict
 | [bork-desktop](crates/bork-desktop/) | egui、eframe、wgpu 桌面应用及视频解码显示。 |
 | [bork-ffi](crates/bork-ffi/) | 移动宿主的 UniFFI 接口及绑定生成器。 |
 | [mobile](mobile/) | Compose Multiplatform 页面、Android 和 iOS 宿主。 |
-| [site](site/) | 独立静态下载页。只在站点部署时读取并校验公开发行物。 |
+| [site](site/) | 独立静态下载页。部署时核对签名清单和附件信息，安装包通过 GitHub Releases 直链下载。 |
 | [packaging](packaging/) 和 [scripts](scripts/) | 各平台清单、构建脚本和打包检查。图标源文件在 [assets/brand](assets/brand/)。 |
 | [tracker](tracker/) | 独立的 Tracker 服务，客户端构建无需安装它的依赖。 |
 

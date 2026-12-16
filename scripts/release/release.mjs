@@ -102,14 +102,21 @@ function signBuild() {
   seal('dist', process.env.BORK_VERSION, key, process.env.BORK_UPDATE_KEY)
 }
 
-export function checkBuild(dir, version, pin) {
-  const envelope = JSON.parse(readFileSync(resolve(dir, manifest), 'utf8'))
+export function checkManifest(envelope, version, pin) {
   const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519',
     x: Buffer.from(pin, 'hex').toString('base64url') } })
-  const data = payload(dir, version)
   requireThat(/^[0-9a-f]{128}$/.test(envelope.signature), '签名格式错误')
-  requireThat(envelope.payload === data && verify(null, Buffer.from(data), key,
-    Buffer.from(envelope.signature, 'hex')), '版本、签名或文件摘要不匹配')
+  requireThat(verify(null, Buffer.from(envelope.payload), key, Buffer.from(envelope.signature, 'hex')),
+    '更新清单签名不匹配')
+  const data = JSON.parse(envelope.payload)
+  requireThat(data.format === format && data.version === version, '更新清单格式或版本不匹配')
+  return data.assets
+}
+
+export function checkBuild(dir, version, pin) {
+  const envelope = JSON.parse(readFileSync(resolve(dir, manifest), 'utf8'))
+  checkManifest(envelope, version, pin)
+  requireThat(envelope.payload === payload(dir, version), '文件摘要不匹配')
 }
 
 function publish() {

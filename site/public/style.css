@@ -28,7 +28,7 @@ svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width:
     url("./valley.webp") 75% center / cover no-repeat #0a0e36;
 }
 
-header, nav, nav a, .brand, .locale, .actions, .section-head, #notes, #fallback {
+header, nav, nav a, .brand, .locale, .actions, .section-head, #notes {
   display: flex;
   align-items: center;
 }
@@ -38,7 +38,7 @@ header { padding: 28px 0 }
 .brand img { filter: invert(1); mix-blend-mode: screen }
 nav { font-size: 14px; font-weight: 550; gap: 24px; text-shadow: 0 1px 5px #090d2d }
 nav a { gap: 4px }
-nav a svg, #notes svg, #fallback svg { width: 16px; height: 16px }
+nav a svg, #notes svg { width: 16px; height: 16px }
 .locale { position: relative; gap: 8px; min-height: 36px }
 .locale svg:first-child { width: 18px; height: 18px }
 .locale svg:last-of-type { transform: rotate(90deg); width: 14px; height: 14px }
@@ -86,7 +86,7 @@ h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(52px, 5vw, 80px); l
 .platforms:target h2 { color: var(--apricot) }
 .section-head { gap: 15px; margin-bottom: 19px }
 h2 { font-weight: 680; letter-spacing: -.035em; font-size: 24px }
-#notes, #fallback { color: var(--muted); font-size: 14px; gap: 5px }
+#notes { color: var(--muted); font-size: 14px; gap: 5px }
 #choices { display: grid; gap: 16px; grid-template-columns: repeat(4, minmax(0, 1fr)) }
 .choice {
   display: flex;
@@ -105,7 +105,7 @@ h2 { font-weight: 680; letter-spacing: -.035em; font-size: 24px }
 .name small { font-size: 13px; color: var(--muted) }
 .more { width: 17px; height: 17px; margin-left: auto; color: var(--muted) }
 @media (hover: hover) {
-  nav a:hover, .locale:hover, #notes:hover, #guide:hover, #fallback:hover { color: var(--apricot) }
+  nav a:hover, .locale:hover, #notes:hover, #guide:hover { color: var(--apricot) }
   .primary:hover { background: #ffd2ad }
   .choice:hover { background: #1a1e3b; border-color: #676a91 }
 }
@@ -126,7 +126,7 @@ dialog .meta { margin-top: 4px }
 dialog p { margin: 20px 0 0; color: #dbe0f8 }
 dialog code { display: block; padding: 12px; font-size: 13px; margin-top: 12px; background: #090d24; border-radius: 8px; overflow-wrap: anywhere }
 dialog .primary { margin-top: 24px; width: 100%; font-size: 15px }
-#fallback { justify-content: center; margin-top: 20px }
+noscript a { color: var(--apricot); text-decoration: underline }
 
 @media (max-width: 1120px) {
   .wrap { width: 88% }

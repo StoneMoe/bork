@@ -38,11 +38,6 @@ function fileInfo(item) {
   return [arch(item), size + ' MB', 'v' + release.version].join('  ·  ')
 }
 
-function downloadLink(link, item) {
-  link.href = './v' + release.version + '/' + item.file
-  link.download = item.file
-}
-
 function showGuide(id) {
   const item = platforms[id]
   const text = messages[language.value]
@@ -53,11 +48,9 @@ function showGuide(id) {
   $('dialog code').hidden = id !== 'linux'
   if (release) {
     const download = $('#download')
-    downloadLink(download, item)
+    download.href = release.assets[item.file].url
     download.hidden = false
     $('#download span').textContent = item.file
-    $('#fallback').href = releases + '/download/v' + release.version + '/' + item.file
-    $('#fallback').hidden = false
   }
   dialog.showModal()
 }
@@ -91,7 +84,7 @@ function render() {
     $('#notes').hidden = false
   }
   if (release && platform) {
-    downloadLink($('#primary'), platform)
+    $('#primary').href = release.assets[platform.file].url
     $('#primary use').setAttribute('href', '#down')
     $('#primary span').textContent = text.download.replace('{platform}', platform.name)
     $('#status').textContent = fileInfo(platform)
@@ -102,6 +95,7 @@ function render() {
     $('#primary span').textContent = text.view
     $('#status').textContent = device === 'ios' ? text.ios : release ? 'v' + release.version : text.empty
   }
+  $('.actions').hidden = false
 }
 
 dialog.addEventListener('click', event => {
