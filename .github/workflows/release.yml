@@ -108,10 +108,10 @@ jobs:
           sparse-checkout: scripts/release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '{native-windows,native-linux,native-mac,signed-android}'
+          pattern: '{native-windows,native-linux,native-mac,signed-android,native-ios}'
           path: incoming
           digest-mismatch: error
-      - name: 签署版本和四个平台的发行物
+      - name: 签署包含所有发行物的更新清单
         env:
           BORK_VERSION: ${{ needs.plan.outputs.version }}
           BORK_UPDATE_KEY: ${{ vars.BORK_UPDATE_KEY }}

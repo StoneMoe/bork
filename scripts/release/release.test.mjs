@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { calendarVersion, checkBuild, keyHex, seal } from './release.mjs'
+import { calendarVersion, checkBuild, directDownloads, keyHex, seal } from './release.mjs'
 
 test('按 UTC+8 切换发布日，跨年后日期无前导零', () => {
   const midnight = Date.parse('2026-12-31T16:00:00Z')
@@ -27,13 +27,17 @@ test('签名与发布作业之间的替换会中止发布', t => {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const key = generateKeyPairSync('ed25519').privateKey
   const pin = keyHex(key)
-  for (const name of ['bork.exe', 'Bork-macos-arm64.zip', 'bork-linux-x86_64', 'Bork.apk']) {
-    writeFileSync(join(dir, name), name)
-  }
+  for (const name of Object.keys(directDownloads)) writeFileSync(join(dir, name), name)
+  const ipa = 'Bork-ios-unsigned.ipa'
+  assert.throws(() => seal(dir, '2.0.0', key, pin), /Bork-ios-unsigned\.ipa/)
+  writeFileSync(join(dir, ipa), ipa)
   assert.throws(() => seal(dir, '2.0.0', key, '0'.repeat(64)))
   seal(dir, '2.0.0', key, pin)
   checkBuild(dir, '2.0.0', pin)
   assert.throws(() => checkBuild(dir, '2.0.1', pin))
-  writeFileSync(join(dir, 'Bork.apk'), 'Bork.bad')
-  assert.throws(() => checkBuild(dir, '2.0.0', pin))
+  for (const name of ['Bork.apk', ipa]) {
+    writeFileSync(join(dir, name), 'modified')
+    assert.throws(() => checkBuild(dir, '2.0.0', pin), /文件摘要不匹配/)
+    writeFileSync(join(dir, name), name)
+  }
 })

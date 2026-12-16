@@ -8,12 +8,14 @@ import { pathToFileURL } from 'node:url'
 export const repo = 'StoneMoe/bork'
 const format = 'moe.iii.bork/update/v1'
 const manifest = 'bork-update.json'
-export const files = {
+export const directDownloads = {
   'bork.exe': 'native-windows',
   'bork-linux-x86_64': 'native-linux',
   'Bork-macos-arm64.zip': 'native-mac',
   'Bork.apk': 'signed-android',
 }
+// IPA 需要自行签名，只在 GitHub Releases 提供。
+const files = { ...directDownloads, 'Bork-ios-unsigned.ipa': 'native-ios' }
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const buildEpoch = Date.UTC(2020, 0, 1)
 
@@ -130,6 +132,7 @@ function publish() {
   requireThat(!drafts.includes(tag), '存在同名草稿。请先检查并清理上次未完成的发布')
   const draft = api('releases', 'POST', {
     tag_name: tag, name: 'Bork ' + tag, target_commitish: process.env.GITHUB_SHA,
+    body: '**iOS** · IPA 供侧载使用，安装前请自行签名。\n\nThe iOS IPA is unsigned. Sign it before sideloading.\n\n',
     draft: true, generate_release_notes: true,
   })
   const endpoint = 'releases/' + draft.id

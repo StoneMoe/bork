@@ -118,7 +118,7 @@ jobs:
           make android-release
           cp mobile/build/outputs/apk/release/Bork-release-unsigned.apk build/artifact/Bork-unsigned.apk
 
-      - name: 构建 iOS 真机应用
+      - name: 构建 iOS 真机应用并打包未签名 IPA
         if: matrix.platform == 'ios'
         shell: bash
         run: |
@@ -129,7 +129,12 @@ jobs:
           fi
           rustup target add aarch64-apple-ios
           make ios IOS_SDK=iphoneos
-          ditto -c -k --keepParent build/bin/iphoneos/Bork.app build/artifact/Bork-iphoneos-arm64.zip
+          # 只打包应用目录，排除同级的图标编译中间文件。
+          cd build
+          mkdir Payload
+          mv bin/iphoneos/Bork.app Payload/
+          chmod -R u=rwX,go=rX Payload
+          zip -q -X -r artifact/Bork-ios-unsigned.ipa Payload
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

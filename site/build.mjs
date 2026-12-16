@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { checkManifest, files, repo } from '../scripts/release/release.mjs'
+import { checkManifest, directDownloads, repo } from '../scripts/release/release.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const build = join(root, 'build')
@@ -34,7 +34,7 @@ function latestRelease() {
   const signed = checkManifest(envelope, version, process.env.BORK_UPDATE_KEY)
   const published = JSON.parse(gh('view', tag, '--json', 'assets')).assets
   const assets = {}
-  for (const name of Object.keys(files)) {
+  for (const name of Object.keys(directDownloads)) {
     const asset = published.find(item => item.name === name)
     if (!asset || asset.size !== signed[name]?.size || asset.digest !== 'sha256:' + signed[name].sha256) {
       throw new Error('GitHub 附件与签名清单不匹配 ' + name)

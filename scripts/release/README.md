@@ -72,14 +72,16 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 | Linux x86_64 | `bork-linux-x86_64` 是原始可执行文件。首次下载后执行 `chmod +x bork-linux-x86_64`，放到自己拥有且不允许其他用户写入的目录。以普通用户运行。系统包由包管理器更新。 |
 | macOS ARM64 | 解压 `Bork-macos-arm64.zip`，在可写目录运行完整的 `Bork.app`。更新时验证包签名和标识、交换整个应用包。使用临时签名，尚未接入 Developer ID 和公证。 |
 | Android 直装版 | `Bork.apk` 支持 arm64-v8a 和 x86_64。经[系统安装器](https://developer.android.com/google/play/app-updates)校验同包签名。调试签名无法直接升级为正式签名。 |
-| iOS | 未签名真机应用仅保存在 Actions 产物中。提交商店仍需开发者账号和签名。[iOS 由系统分发](https://developer.apple.com/app-store/review/guidelines/)。 |
+| iOS 侧载 | GitHub Releases 提供 `Bork-ios-unsigned.ipa`，适用于 iOS 16 及以上的 ARM64 真机。每次安装和更新都需自行签名。独立下载页只列出直装包。 |
+
+IPA 中的应用位于 `Payload/Bork.app`。Bork 的清单签名用于校验下载的原包。设备安装所需的 Apple 签名和描述文件由用户提供，详见 [Apple 的设备分发说明](https://developer.apple.com/help/account/provisioning-profiles/create-an-ad-hoc-provisioning-profile/)。
 
 首次安装从可信发行页获取。开发版、调试包和 Go 版没有这条更新信任链，需要手动换到第一版正式发行。发布后用两次连续的正式版本验证更新，确认下载、退出房间、安装、重启及偏好保留。
 
 ## 安全和故障处理
 
 - 清单覆盖版本、目标文件名、长度和 SHA-256。客户端先验证 Ed25519 签名，再接受更高的正式版本。下载时及交接安装前均核验文件。更新检查仅访问公开发行物，不发送房间邀请或设备标识。
-- 构建、签名、发布分属不同作业。发布前会重新验证签名和四个发行物，再检查 GitHub 草稿中实际上传的文件。检查失败时不要手工发布草稿。确认草稿来源并清理失败的同名草稿后再试。已发布的错误版本通过更高版本修复。
+- 构建、签名、发布分属不同作业。发布前会重新验证清单签名和全部发行物（含 IPA），再检查 GitHub 草稿中实际上传的文件。检查失败时不要手工发布草稿。确认草稿来源并清理失败的同名草稿后再试。已发布的错误版本通过更高版本修复。
 - 保持不可变发行开启。运行时令牌没有管理权限，发布作业只能在公开后检查最终的不可变状态。若此检查失败，先核对已公开版本，再处理仓库设置。
 - 托管方仍能隐藏更新或阻断下载。签名不能抵御已控制受信任分支、签名环境、首次安装来源或用户设备的攻击者。Windows 此流程未做 Authenticode 签名。macOS 临时签名不能替代公证，首次安装可能被 Gatekeeper 拦截。
 - 若签名密钥泄露，立即停用发布工作流，撤销环境密钥，调查受影响版本。通过独立可信渠道分发使用新公钥的客户端。服务器不能单方面更换客户端内置公钥。
