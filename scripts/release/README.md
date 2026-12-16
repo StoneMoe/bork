@@ -52,7 +52,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 ## 独立下载页
 
-[下载页工作流](../../.github/workflows/downloads.yml)发布到 GitHub Pages。仓库使用 GitHub Actions 构建模式，`github-pages` 环境只允许 `main` 分支部署。默认站点是 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/)。首次合入站点代码后会自动部署，尚无正式版时只展示平台信息和安装说明。
+[下载页工作流](../../.github/workflows/downloads.yml)将网页部署到 [bork.iii.moe](https://bork.iii.moe/)。GitHub Pages 已强制使用 HTTPS，默认地址 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/) 会跳转到该域名。`github-pages` 环境只允许 `main` 分支部署。尚无正式版时只展示平台信息和安装说明。
 
 正式发布完成后，发布工作流会调用下载页工作流。站点文件合入 `main` 时也会重新部署。构建作业只取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个附件的大小和摘要。Pages 只托管网页资源。
 
