@@ -120,6 +120,8 @@ jobs:
 
       - name: 构建 iOS 真机应用并打包未签名 IPA
         if: matrix.platform == 'ios'
+        env:
+          BORK_UPDATE_KEY: ${{ inputs.update_key }}
         shell: bash
         run: |
           if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then

@@ -10,7 +10,8 @@ Bork はゲーム向けの軽量で低遅延な P2P ボイスチャットアプ�
 
 - [bork-core](crates/bork-core/) は招待、ルームの状態、[セッションプロトコル](openspec/specs/session-protocol/spec.md)を扱います。時刻と I/O はホスト側が提供します。
 - [bork-engine](crates/bork-engine/) はネットワーク、デバイス、ファイルを管理します。[bork-media](crates/bork-media/) は Opus のエンコードとデコード、音声処理、ミキシングを担当します。
-- [デスクトップ版](crates/bork-desktop/)は Windows、macOS、Linux で egui と wgpu を使います。[Android 版と iOS 版](mobile/)は Compose Multiplatform の UI を共有し、[UniFFI](crates/bork-ffi/) 経由で同じ Rust エンジンを呼び出します。
+- [デスクトップ版](crates/bork-desktop/)は Windows、macOS、Linux で egui と wgpu を使います。
+- [Android 版と iOS 版](mobile/)は Kotlin Multiplatform でアプリのモデルを共有し、[UniFFI](crates/bork-ffi/) 経由で同じ Rust エンジンを呼び出します。UI には Android 版で Compose と Material 3、iOS 版で SwiftUI と UIKit を使います。
 - 任意で利用できる [Tracker](tracker/) はピアの検出を支援します。音声や映像は中継しません。
 
 ## 開発

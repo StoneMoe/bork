@@ -7,6 +7,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+const PROFILE_FILE: &str = "preference.yml";
+
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Language {
     #[default]
@@ -97,19 +99,25 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
-    pub fn read(dir: &Path) -> io::Result<Self> {
-        let path = dir.join("settings.json");
-        if !path.try_exists()? {
-            return Ok(Self::default());
-        }
-        let mut profile: Self = serde_json::from_slice(&std::fs::read(path)?)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "无法解析 settings.json"))?;
+    fn read(dir: &Path) -> io::Result<Self> {
+        let bytes = match std::fs::read(dir.join(PROFILE_FILE)) {
+            Ok(data) => data,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        let mut profile: Self = yaml_serde::from_slice(&bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("无法解析 {PROFILE_FILE}"),
+            )
+        })?;
+        profile.normalize_history();
+        Ok(profile)
+    }
+
+    fn normalize_history(&mut self) {
         let mut history = vec![];
-        for link in profile
-            .history
-            .iter()
-            .filter_map(|s| s.parse::<Invite>().ok())
-        {
+        for link in self.history.iter().filter_map(|s| s.parse::<Invite>().ok()) {
             let link = link.to_link();
             if !history.contains(&link) {
                 history.push(link);
@@ -118,18 +126,16 @@ impl Profile {
                 break;
             }
         }
-        profile.history = history;
-        Ok(profile)
+        self.history = history;
     }
 
     fn save(&self, dir: &Path) -> io::Result<()> {
         crate::config::ensure_dir(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        let data = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        temp.write_all(&data)?;
+        let data = yaml_serde::to_string(self).map_err(io::Error::other)?;
+        temp.write_all(data.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(dir.join("settings.json"))
-            .map_err(|e| e.error)?;
+        temp.persist(dir.join(PROFILE_FILE)).map_err(|e| e.error)?;
         Ok(())
     }
 

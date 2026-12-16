@@ -47,7 +47,7 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
     private func showPicker(_ type: UTType) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: false)
         picker.delegate = self
-        host.navigation.present(picker, animated: true)
+        host.controller.present(picker, animated: true)
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { choice = nil }

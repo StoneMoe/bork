@@ -11,6 +11,7 @@ pub enum Target {
     Linux,
     Mac,
     Android,
+    Ios,
 }
 
 impl Target {
@@ -20,6 +21,7 @@ impl Target {
             Self::Linux => "bork-linux-x86_64",
             Self::Mac => "Bork-macos-arm64.zip",
             Self::Android => "Bork.apk",
+            Self::Ios => "Bork-ios-unsigned.ipa",
         }
     }
 }

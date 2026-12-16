@@ -10,7 +10,8 @@ Bork 是一款轻量、低延迟的点对点游戏语音应用。用邀请链接
 
 - [bork-core](crates/bork-core/) 处理邀请、房间状态和[会话协议](openspec/specs/session-protocol/spec.md)。宿主提供时钟和 I/O。
 - [bork-engine](crates/bork-engine/) 管理网络、设备和文件。[bork-media](crates/bork-media/) 负责 Opus 编解码、音频处理和混音。
-- [桌面端](crates/bork-desktop/) 在 Windows、macOS 和 Linux 上使用 egui 和 wgpu。[Android 和 iOS](mobile/) 共用 Compose Multiplatform 界面，通过 [UniFFI](crates/bork-ffi/) 调用同一套 Rust 引擎。
+- [桌面端](crates/bork-desktop/) 在 Windows、macOS 和 Linux 上使用 egui 和 wgpu。
+- [Android 和 iOS](mobile/) 通过 Kotlin Multiplatform 共享应用模型，通过 [UniFFI](crates/bork-ffi/) 调用同一套 Rust 引擎。Android 界面使用 Compose 和 Material 3，iOS 使用 SwiftUI 和 UIKit。
 - 可选的 [Tracker](tracker/) 帮助成员相互发现，不转发音视频。
 
 ## 开发

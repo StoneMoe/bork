@@ -8,16 +8,18 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Bork — Voice chat for gaming</title>
   <link rel="icon" href="./appicon.ico">
-  <link rel="stylesheet" href="./style.css">
-  <script defer src="./messages.js"></script>
-  <script defer src="./release.js?links"></script>
-  <script defer src="./site.js?links"></script>
+  <link rel="stylesheet" href="./style.css?ios">
+  <script defer src="./messages.js?ios"></script>
+  <script defer src="./release.js?ios"></script>
+  <script defer src="./site.js?ios"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
     <symbol id="right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 5Q8 2 2 4v15q6-2 10 1 4-3 10-1V4q-6-2-10 1v15"/></symbol>
+    <symbol id="ios" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5.25" y="1.5" width="13.5" height="21" rx="3"/><path d="M10 4h4m-4 16h4"/></g></symbol>
     <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
     <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.4" ry="10"/><path d="M2 12h20"/></symbol>
     <symbol id="windows" viewBox="0 0 24 24"><path d="M1 3.6 10 2.4v8.8H1zm10.5-1.4L23 .6v10.6H11.5zM1 12.7h9v8.8l-9-1.3zm10.5 0H23v10.7l-11.5-1.6z"/></symbol>
@@ -53,13 +55,25 @@
           <a class="primary" id="primary" href="#platforms">
             <svg aria-hidden="true"><use href="#arrow"/></svg><span>Explore platforms</span>
           </a>
+          <button class="primary" id="iosGuide" type="button" aria-haspopup="dialog" hidden>
+            <svg aria-hidden="true"><use href="#book"/></svg><span data-text="iosTitle"></span>
+          </button>
           <button id="guide" type="button" aria-haspopup="dialog" hidden>
             <span data-text="install"></span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8v.2"/></svg>
           </button>
         </div>
         <div class="meta" id="status"></div>
-        <noscript><div class="actions"><!-- downloads --></div></noscript>
+        <noscript>
+          <div class="actions"><!-- downloads --></div>
+          <details>
+            <summary>iOS installation guide</summary>
+            <p>iPhone or iPad, OS 16 or later. Sign the IPA with a tool like
+              <a href="https://sideloadly.io/">Sideloadly</a> before installing.
+              With a free Apple Account, refresh the signature within 7 days.</p>
+            <!-- ipa -->
+          </details>
+        </noscript>
       </section>
     </div>
 
@@ -87,6 +101,24 @@
     <h2 id="platformName"></h2>
     <div class="meta" id="details"></div>
     <p id="instructions"></p>
+    <div id="iosMethods" hidden>
+      <details name="method">
+        <summary><span>Sideloadly<small data-text="desktopMethod"></small></span><svg aria-hidden="true"><use href="#right"/></svg></summary>
+        <p data-text="sideloadly"></p>
+        <a href="https://sideloadly.io/" target="_blank" rel="noopener"><span data-text="official"></span><svg aria-hidden="true"><use href="#external"/></svg></a>
+      </details>
+      <details name="method">
+        <summary><span>SideStore<small data-text="deviceMethod"></small></span><svg aria-hidden="true"><use href="#right"/></svg></summary>
+        <p data-text="sideStore"></p>
+        <a href="https://docs.sidestore.io/docs/installation/prerequisites" target="_blank" rel="noopener"><span data-text="official"></span><svg aria-hidden="true"><use href="#external"/></svg></a>
+      </details>
+      <details name="method">
+        <summary><span>AltStore Classic<small data-text="serverMethod"></small></span><svg aria-hidden="true"><use href="#right"/></svg></summary>
+        <p data-text="altStore"></p>
+        <a href="https://faq.altstore.io/altstore-classic/your-altstore" target="_blank" rel="noopener"><span data-text="official"></span><svg aria-hidden="true"><use href="#external"/></svg></a>
+      </details>
+      <p class="renewal" data-text="renewal"></p>
+    </div>
     <code hidden>chmod +x bork-linux-x86_64<br>./bork-linux-x86_64</code>
     <a class="primary" id="download" hidden><svg aria-hidden="true"><use href="#down"/></svg><span></span></a>
   </dialog>

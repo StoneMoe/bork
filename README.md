@@ -10,7 +10,8 @@ Bork is a lightweight, low-latency peer-to-peer voice chat app for gaming. Rooms
 
 - [bork-core](crates/bork-core/) handles invites, room state, and the [session protocol](openspec/specs/session-protocol/spec.md). The host supplies the clock and I/O.
 - [bork-engine](crates/bork-engine/) manages networking, devices, and files. [bork-media](crates/bork-media/) handles Opus, audio processing, and mixing.
-- The [desktop client](crates/bork-desktop/) uses egui and wgpu on Windows, macOS, and Linux. [Android and iOS](mobile/) share a Compose Multiplatform UI and call the same Rust engine through [UniFFI](crates/bork-ffi/).
+- The [desktop client](crates/bork-desktop/) uses egui and wgpu on Windows, macOS, and Linux.
+- [Android and iOS](mobile/) share a Kotlin Multiplatform model and call the same Rust engine through [UniFFI](crates/bork-ffi/). Android uses Compose with Material 3. iOS uses SwiftUI and UIKit.
 - The optional [tracker](tracker/) helps peers discover each other. It never relays media.
 
 ## Development

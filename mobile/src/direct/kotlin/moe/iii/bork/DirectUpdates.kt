@@ -15,31 +15,30 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.Json
+import moe.iii.bork.bindings.updateState
 
 internal fun BorkApplication.appUpdater(scope: CoroutineScope): AppUpdater? =
     if (BuildConfig.DEBUG) null else DirectUpdates.create(this, scope)
 
 private class DirectUpdates private constructor(
     private val app: BorkApplication,
-    private val scope: CoroutineScope,
-    initial: UpdateInfo,
-) : AppUpdater {
+    scope: CoroutineScope,
+    initial: String,
+    read: (String) -> String?,
+) : AppUpdater(scope, initial, read), UpdateInstaller {
     companion object {
-        @JvmStatic private external fun updateState(directory: String, action: String): String?
         @JvmStatic private external fun takeApk(): Int
 
         fun create(app: BorkApplication, scope: CoroutineScope): DirectUpdates? {
-            val initial = updateState(app.cacheDir.absolutePath, "resume") ?: return null
-            return DirectUpdates(app, scope, Json.decodeFromString(initial))
+            val dir = app.cacheDir.absolutePath
+            val read = { action: String -> updateState(dir, action) }
+            return DirectUpdates(app, scope, read("resume") ?: return null, read)
         }
     }
 
-    override var info by mutableStateOf(initial)
     override var installing by mutableStateOf(false)
     override var installFailed by mutableStateOf(false)
     override var canInstall by mutableStateOf(false)
-    private var progress: Job? = null
     private val installer = app.packageManager.packageInstaller
     private var session: Int? = null
     // 系统确认页可以取消。持有已验证的文件描述符，用户重试时无需重新下载。
@@ -50,20 +49,7 @@ private class DirectUpdates private constructor(
         if (apk == null && !installing) command("resume")
     }
 
-    override fun check() = command("check")
     override fun download() = command("download")
-
-    private fun command(action: String) {
-        progress?.cancel()
-        progress = scope.launch {
-            val dir = app.cacheDir.absolutePath
-            info = Json.decodeFromString(checkNotNull(updateState(dir, action)))
-            while (info.phase == UpdatePhase.Checking || info.phase == UpdatePhase.Downloading) {
-                delay(180)
-                info = Json.decodeFromString(checkNotNull(updateState(dir, "state")))
-            }
-        }
-    }
 
     override fun install() {
         if (installing || app.model.inRoom || info.phase != UpdatePhase.Ready) return

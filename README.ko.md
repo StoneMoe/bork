@@ -10,7 +10,8 @@ Bork는 게임을 위한 가벼운 저지연 P2P 음성 채팅 앱입니다. 계
 
 - [bork-core](crates/bork-core/)는 초대, 방 상태, [세션 프로토콜](openspec/specs/session-protocol/spec.md)을 처리합니다. 호스트는 시계와 I/O를 제공합니다.
 - [bork-engine](crates/bork-engine/)은 네트워크, 장치, 파일을 관리합니다. [bork-media](crates/bork-media/)는 Opus 인코딩과 디코딩, 오디오 처리, 믹싱을 담당합니다.
-- [데스크톱 앱](crates/bork-desktop/)은 Windows, macOS, Linux에서 egui와 wgpu를 사용합니다. [Android와 iOS 앱](mobile/)은 Compose Multiplatform UI를 공유하고 [UniFFI](crates/bork-ffi/)를 통해 같은 Rust 엔진을 호출합니다.
+- [데스크톱 앱](crates/bork-desktop/)은 Windows, macOS, Linux에서 egui와 wgpu를 사용합니다.
+- [Android와 iOS 앱](mobile/)은 Kotlin Multiplatform으로 앱 모델을 공유하고 [UniFFI](crates/bork-ffi/)를 통해 같은 Rust 엔진을 호출합니다. Android UI에는 Compose와 Material 3를, iOS UI에는 SwiftUI와 UIKit을 사용합니다.
 - 선택 사항인 [트래커](tracker/)는 피어가 서로를 찾도록 돕습니다. 음성이나 영상은 중계하지 않습니다.
 
 ## 개발

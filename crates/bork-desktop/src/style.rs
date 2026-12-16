@@ -101,7 +101,12 @@ pub fn install(ctx: &egui::Context) {
             Color::from_black_alpha(31)
         };
         let p = palette(v);
-        if v.dark_mode {
+        if cfg!(windows) {
+            // 提高细笔画边缘的覆盖率，实心部分保持原色。
+            let gamma = if v.dark_mode { 0.76 } else { 0.88 };
+            v.text_options.color_transfer_function =
+                egui::epaint::FontColorTransferFunction::Gamma(gamma);
+        } else if v.dark_mode {
             // 默认的深色补偿会过度提亮笔画边缘，挤掉小号汉字的留白。
             v.text_options.color_transfer_function =
                 egui::epaint::FontColorTransferFunction::Gamma(0.82);

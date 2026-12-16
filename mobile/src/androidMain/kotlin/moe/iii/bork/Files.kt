@@ -27,11 +27,7 @@ internal fun Files(model: Model) = with(model.state) {
                         ?.nickname?.takeIf { it.isNotBlank() } ?: file.peer.take(8)
                     val who = if (file.outgoing) t("发给 $peer", "To $peer") else t("来自 $peer", "From $peer")
                     val export = model.exports[file.id]
-                    val status = when (export) {
-                        Export.Saving -> t("正在保存", "Saving")
-                        Export.Retry -> t("保存失败", "Save failed")
-                        null -> status(file.status)
-                    }
+                    val status = model.transferStatusText(file)
                     Text("$who · ${fileSize(file.size)} · $status",
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     if (export == Export.Retry) {
@@ -64,15 +60,4 @@ internal fun fileSize(bytes: Long): String {
     val mib = bytes >= 1024 * 1024
     val tenths = bytes * 10 / if (mib) 1024 * 1024 else 1024
     return "${tenths / 10}.${tenths % 10} " + if (mib) "MiB" else "KiB"
-}
-
-private fun State.status(code: String) = when (code) {
-    "offered" -> t("等待接收", "Pending")
-    "accepting", "preparing" -> t("准备中", "Preparing")
-    "transferring" -> t("传输中", "Transferring")
-    "waiting" -> t("等待确认", "Awaiting confirmation")
-    "completed" -> t("已完成", "Completed")
-    "rejected" -> t("已拒绝", "Declined")
-    "canceled" -> t("已取消", "Cancelled")
-    else -> t("失败", "Failed")
 }

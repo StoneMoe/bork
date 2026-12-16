@@ -1,4 +1,5 @@
 import UIKit
+import SwiftUI
 import BorkUI
 
 @main
@@ -26,7 +27,7 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
         switch app.host {
         case .success(let host):
             self.host = host
-            window.rootViewController = host.navigation
+            window.rootViewController = host.controller
         case .failure:
             let message = UILabel()
             message.textAlignment = .center
@@ -40,8 +41,10 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
-        host?.model.systemLanguage(value: Locale.preferredLanguages.first ?? "en")
-        host?.audio.resume()
+        guard let host else { return }
+        host.model.systemLanguage(value: Locale.preferredLanguages.first ?? "en")
+        host.model.resumeUpdates()
+        host.audio.resume()
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
@@ -49,9 +52,10 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-final class MobileHost: NSObject, Host, UIGestureRecognizerDelegate {
+final class MobileHost: NSObject, Host {
     let client: Client
-    let navigation = UINavigationController()
+    private lazy var app = BorkAppModel(host: self)
+    lazy var controller = UIHostingController(rootView: BorkRoot(app: app))
     private let commands = DispatchQueue(label: "moe.iii.bork.commands")
     lazy var model = Model(host: self, snapshot: client.snapshot(),
                            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
@@ -68,9 +72,10 @@ final class MobileHost: NSObject, Host, UIGestureRecognizerDelegate {
         client = try Client(directory: data.path, systemLanguage: Locale.preferredLanguages.first ?? "en")
         super.init()
         let updates = client.subscribe()
-        navigation.setNavigationBarHidden(true, animated: false)
-        navigation.setViewControllers([PagesKt.makePage(model: model, page: .home)], animated: false)
-        navigation.interactivePopGestureRecognizer?.delegate = self
+        let cache = manager.temporaryDirectory.path
+        PagesKt.observe(model: model, read: { action in
+            updateState(cacheDir: cache, action: action)
+        }, changed: { [weak self] in self?.app.refresh() })
         DispatchQueue(label: "moe.iii.bork.updates").async { [weak self] in
             while self != nil {
                 guard let change = updates.wait(timeoutMs: 1000) else { continue }
@@ -79,17 +84,14 @@ final class MobileHost: NSObject, Host, UIGestureRecognizerDelegate {
         }
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil
-    }
-
     func open(page: Page) {
         guard page != .home else { return back() }
-        let controller = PagesKt.makePage(model: model, page: page)
-        navigation.pushViewController(controller, animated: true)
+        app.path.append(page)
     }
 
-    func back() { navigation.popViewController(animated: true) }
+    func back() {
+        if !app.path.isEmpty { app.path.removeLast() }
+    }
 
     private func receive(_ change: Change) {
         let previous = model.inRoom
@@ -97,7 +99,7 @@ final class MobileHost: NSObject, Host, UIGestureRecognizerDelegate {
         documents.refresh()
         if let warning = change.warning { model.notifyUser(code: warning) }
         guard previous != model.inRoom else { return }
-        navigation.popToRootViewController(animated: false)
+        app.path = NavigationPath()
         if model.inRoom { audio.enter() } else { audio.leave() }
     }
 
@@ -125,11 +127,11 @@ final class MobileHost: NSObject, Host, UIGestureRecognizerDelegate {
         guard let link = client.shareInvite() else { return }
         let panel = UIActivityViewController(activityItems: [link], applicationActivities: nil)
         if let popover = panel.popoverPresentationController {
-            popover.sourceView = navigation.view
-            let bounds = navigation.view.bounds.inset(by: navigation.view.safeAreaInsets)
-            popover.sourceRect = CGRect(x: bounds.maxX - 125, y: bounds.minY + 12, width: 40, height: 40)
+            popover.sourceView = controller.view
+            let bounds = controller.view.bounds.inset(by: controller.view.safeAreaInsets)
+            popover.sourceRect = CGRect(x: bounds.minX + 16, y: bounds.minY, width: 44, height: 44)
         }
-        navigation.present(panel, animated: true)
+        controller.present(panel, animated: true)
     }
 
     func doCopyDiagnostics() {
@@ -149,6 +151,18 @@ final class MobileHost: NSObject, Host, UIGestureRecognizerDelegate {
     func watch(peer: String) {
         let player = ScreenPlayer(host: self, peer: peer)
         player.modalPresentationStyle = .fullScreen
-        navigation.present(player, animated: true)
+        controller.present(player, animated: true)
+    }
+}
+
+extension View {
+    @ViewBuilder func glassButton(prominent: Bool = false) -> some View {
+        if #available(iOS 26, *) {
+            if prominent { buttonStyle(.glassProminent) }
+            else { buttonStyle(.glass) }
+        } else {
+            if prominent { buttonStyle(.borderedProminent) }
+            else { buttonStyle(.bordered) }
+        }
     }
 }

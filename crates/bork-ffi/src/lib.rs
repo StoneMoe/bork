@@ -8,14 +8,42 @@ mod model;
 use bork_engine::{
     Command, Engine, Error, Event, PeerId, RoomError, Subscription, TransferId, VideoReader,
 };
+use bork_update::{Target, Updater};
 use data_encoding::HEXLOWER;
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 uniffi::setup_scaffolding!();
+
+// 页面和场景重建时沿用同一次检查。
+static UPDATER: OnceLock<Option<Updater>> = OnceLock::new();
+
+// UniFFI 在宿主机生成两端绑定，导出接口必须与目标平台一致。
+fn mobile_updater(cache_dir: String) -> Option<Updater> {
+    let target = if cfg!(target_os = "ios") {
+        Target::Ios
+    } else if cfg!(target_os = "android") && option_env!("BORK_ANDROID_DIRECT") == Some("1") {
+        Target::Android
+    } else {
+        return None;
+    };
+    Updater::new_in(target, || {}, cache_dir.into())
+}
+
+#[uniffi::export]
+pub fn update_state(cache_dir: String, action: String) -> Option<String> {
+    let updater = UPDATER.get_or_init(|| mobile_updater(cache_dir)).as_ref()?;
+    match action.as_str() {
+        "resume" => updater.check_if_due(),
+        "check" => updater.check(),
+        "download" => updater.download(),
+        _ => {}
+    }
+    Some(serde_json::to_string(&updater.state()).unwrap())
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum ClientError {
@@ -56,7 +84,7 @@ impl Client {
         })
     }
 
-    /// Swift 和 JVM 各转发一次，共享页面统一处理业务错误和本地化。
+    /// Swift 和 JVM 各转发一次，共享模型统一处理业务错误和本地化。
     pub fn execute(&self, request: String) -> Option<String> {
         let Ok(intent) = serde_json::from_str::<model::Intent>(&request) else {
             return Some("invalidRequest".into());

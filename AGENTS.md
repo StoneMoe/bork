@@ -63,7 +63,7 @@
 2. 在变更目录编写增量规格、设计和任务。修改已有需求时写明完整的新要求，保留仍适用的场景。实现细节和备选方案放在设计里。
 3. 逐项实施和验证。只有实际完成的任务才勾选。运行 `openspec validate --all --strict`，并按影响范围验证产品行为。全部完成后再归档，复核合并后的现行规格。
 
-自动更新与签名发布见[变更](openspec/changes/signed-client-updates/proposal.md)和[发布指南](scripts/release/README.md)。日常开发无需配置发布密钥，用户只在直装正式版中收到更新提示。
+自动更新与签名发布见[变更](openspec/changes/signed-client-updates/proposal.md)和[发布指南](scripts/release/README.md)。日常开发无需配置发布密钥。受支持的直装正式版可在应用内更新，iOS 侧载正式版只检查版本并提示。
 
 根目录的英文、简繁中文、日文和韩文 README 面向开发者，保持语言导航和内容同步。首次下载和安装说明放在[独立下载页](site/public/)。在仓库根目录执行 `node site/build.mjs`，打开 `build/site/index.html` 即可离线查看首次发布前的页面。
 
@@ -88,10 +88,10 @@ openspec validate --all --strict
 | [bork-core](crates/bork-core/) | 邀请、会话协议、房间状态、拓扑、可靠分片和传输。网络、时钟和磁盘由宿主提供。 |
 | [bork-media](crates/bork-media/) | Opus、回声消除、降噪、抖动缓冲和混音。 |
 | [bork-engine](crates/bork-engine/) | 命令、快照、配置、设备、网络、文件、全局快捷键及 Windows 原生采集。 |
-| [bork-update](crates/bork-update/) | 直装版的版本检查、发布签名验证、下载和安装前校验。 |
+| [bork-update](crates/bork-update/) | 正式版的版本检查、发布签名验证，以及直装版的下载和安装前校验。 |
 | [bork-desktop](crates/bork-desktop/) | egui、eframe、wgpu 桌面应用及视频解码显示。 |
 | [bork-ffi](crates/bork-ffi/) | 移动宿主的 UniFFI 接口及绑定生成器。 |
-| [mobile](mobile/) | Compose Multiplatform 页面、Android 和 iOS 宿主。 |
+| [mobile](mobile/) | Kotlin Multiplatform 共享模型与平台宿主。Android 使用 Compose 和 Material 3，iOS 使用 SwiftUI 和 UIKit。 |
 | [site](site/) | 独立静态下载页。部署时核对签名清单和附件信息，安装包通过 GitHub Releases 直链下载。 |
 | [packaging](packaging/) 和 [scripts](scripts/) | 各平台清单、构建脚本和打包检查。图标源文件在 [assets/brand](assets/brand/)。 |
 | [tracker](tracker/) | 独立的 Tracker 服务，客户端构建无需安装它的依赖。 |
@@ -129,9 +129,17 @@ cargo fmt --all --check
 
 ### 配置
 
-桌面端在相同目录的 `settings.json` 中保存偏好和最近六个房间的邀请。此文件包含入房凭证，不要把它附到诊断报告中。
+所有平台都在同一目录下使用 `config.yml` 和 `preference.yml`。两个文件都使用 YAML。桌面端使用以下用户配置目录，移动或替换程序不会改变这个目录。
 
-Bork 将网络配置存放在用户配置目录下的 `bork/config.yml`。首次启动时写入以下完整默认配置：
+- Windows 使用 `%LocalAppData%\bork\`。
+- macOS 使用 `~/Library/Application Support/bork/`。
+- Linux 使用 `${XDG_CONFIG_HOME:-~/.config}/bork/`。
+
+移动端使用应用私有目录。Android 使用 `noBackupFilesDir`，iOS 使用沙盒内的 `Library/Application Support/bork/`。
+
+`preference.yml` 由客户端自动保存，包含昵称、偏好、音频设置和最近六个房间的邀请。文件不存在时，客户端使用默认偏好，最近房间为空。此文件包含入房凭证，不要把它附到诊断报告中。
+
+`config.yml` 保存网络配置。首次启动时写入以下完整默认配置：
 
 ```yaml
 network:
@@ -143,12 +151,6 @@ network:
     - https://bork-pex.iii.moe/announce
   port_mapping: true
 ```
-
-各平台配置路径：
-
-- Windows：`%LocalAppData%\bork\config.yml`
-- macOS：`~/Library/Application Support/bork/config.yml`
-- Linux：`${XDG_CONFIG_HOME:-~/.config}/bork/config.yml`
 
 - 空的 `stun_servers` 列表会禁用公共 STUN 服务。
 - 空的 `tracker_urls` 列表会禁用公共 Tracker 服务。

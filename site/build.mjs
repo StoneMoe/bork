@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { checkManifest, directDownloads, repo } from '../scripts/release/release.mjs'
+import { checkManifest, directDownloads, iosPackage, repo } from '../scripts/release/release.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const build = join(root, 'build')
@@ -34,8 +34,10 @@ function latestRelease() {
   const signed = checkManifest(envelope, version, process.env.BORK_UPDATE_KEY)
   const published = JSON.parse(gh('view', tag, '--json', 'assets')).assets
   const assets = {}
-  for (const name of Object.keys(directDownloads)) {
+  for (const name of [...Object.keys(directDownloads), iosPackage]) {
     const asset = published.find(item => item.name === name)
+    // 早期正式版尚未发布 IPA。清单和附件只缺一方时仍须阻止部署。
+    if (name === iosPackage && !asset && !Object.hasOwn(signed, name)) continue
     if (!asset || asset.size !== signed[name]?.size || asset.digest !== 'sha256:' + signed[name].sha256) {
       throw new Error('GitHub 附件与签名清单不匹配 ' + name)
     }
@@ -54,8 +56,12 @@ function copyPublic(site, release) {
   cpSync(join(import.meta.dirname, 'public'), site, { recursive: true, filter: rejectLinks })
   const index = join(site, 'index.html')
   const links = Object.entries(release?.assets ?? {})
+    .filter(([name]) => name !== iosPackage)
     .map(([name, asset]) => '<a href="' + asset.url + '">' + name + '</a>')
-  writeFileSync(index, readFileSync(index, 'utf8').replace('<!-- downloads -->', links.join(' ')))
+  const ipa = release?.assets[iosPackage]
+  writeFileSync(index, readFileSync(index, 'utf8')
+    .replace('<!-- downloads -->', links.join(' '))
+    .replace('<!-- ipa -->', ipa ? '<a href="' + ipa.url + '">Download unsigned IPA</a>' : 'No IPA is available yet.'))
   const brand = join(root, 'assets/brand')
   cpSync(join(brand, 'appicon.ico'), join(site, 'appicon.ico'), { filter: rejectLinks })
 }

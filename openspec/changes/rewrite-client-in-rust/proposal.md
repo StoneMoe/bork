@@ -6,7 +6,7 @@ Go 版桌面界面持有部分设置和房间历史，还承担 H.264 解码。�
 
 ## What Changes
 
-- 在同一仓库内逐步替换客户端。Windows、macOS、Linux 共用一套桌面界面，Android、iOS 共用一套移动界面。
+- 在同一仓库内逐步替换客户端。Windows、macOS、Linux 共用一套桌面界面。Android 和 iOS 共享应用模型，使用各自平台的原生界面。
 - 房间、媒体、网络、文件和持久偏好独立于窗口。换界面时保留引擎及非图形平台模块。
 - 桌面运行环境和 Windows 单文件交付已纳入[现行交付规格](../../specs/client-delivery/spec.md)。
 - 保留邀请 v1、现行线协议 v3、无固定中心依赖、语音优先、日志按次启用和原有信任边界。协议演进独立评估，不因更换语言引入另一套协议。
@@ -20,7 +20,7 @@ Go 版桌面界面持有部分设置和房间历史，还承担 H.264 解码。�
 ### Modified Capabilities
 
 - `connectivity` — 在 Apple 平台使用系统 Bonjour。在 iOS 上使用系统允许的局域网发现和网关协议。
-- `client-delivery` — 新增移动端原生交互与共享界面要求。
+- `client-delivery` — 新增移动端共享模型、操作语义和平台原生交互要求。
 
 ## Impact
 

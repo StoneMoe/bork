@@ -5,7 +5,7 @@ use bork_engine::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-// 共享页面只解析一次业务快照。Swift 与 Android 宿主无需再各自维护一套页面模型。
+// 移动端的共享模型只解析一次业务快照，两端的原生界面直接读取模型。
 pub(super) fn snapshot(state: &Snapshot) -> String {
     let recent: Vec<_> = state
         .recent

@@ -52,7 +52,9 @@ pub fn config_dir() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::home_dir().map(|p| p.join(".config")));
-    base.map(|p| p.join("bork"))
+    // 不把空路径或相对路径解析到程序启动时的工作目录。
+    base.filter(|p| p.is_absolute())
+        .map(|p| p.join("bork"))
         .ok_or_else(|| io::Error::other("无法定位用户配置目录"))
 }
 

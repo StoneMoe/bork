@@ -14,8 +14,8 @@ export const directDownloads = {
   'Bork-macos-arm64.zip': 'native-mac',
   'Bork.apk': 'signed-android',
 }
-// IPA 需要自行签名，只在 GitHub Releases 提供。
-const files = { ...directDownloads, 'Bork-ios-unsigned.ipa': 'native-ios' }
+export const iosPackage = 'Bork-ios-unsigned.ipa'
+const files = { ...directDownloads, [iosPackage]: 'native-ios' }
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const buildEpoch = Date.UTC(2020, 0, 1)
 

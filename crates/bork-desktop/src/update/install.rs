@@ -43,8 +43,9 @@ impl Installation {
         builder.prefix(".bork-");
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        // 下载目录可能在另一分区。替换和回滚都要在程序所在的文件系统内完成。
         let staging = builder.tempdir_in(parent)?;
-        // 临时目录可能在另一块盘。始终从校验过的文件句柄读取，避免通过临时文件名重新打开。
+        // 始终从校验过的文件句柄读取，避免通过临时文件名重新打开。
         let package = staging.path().join("package");
         download.rewind()?;
         let mut output = File::create_new(&package)?;
@@ -258,12 +259,13 @@ fn single_file_commit_retires_previous_handle_and_rejects_stale_instance() {
         executable,
     };
     let stage = |bytes: &[u8]| {
-        let mut file = tempfile::tempfile_in(base.path()).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
         std::io::Write::write_all(&mut file, bytes).unwrap();
         installation.stage(file).unwrap()
     };
     let first = stage(b"new");
     let directory = first.staging.path().to_owned();
+    assert_eq!(directory.parent(), Some(base.path()));
     let stale = stage(b"stale");
     installation.commit(first, || Ok(())).unwrap();
     assert!(!directory.exists());

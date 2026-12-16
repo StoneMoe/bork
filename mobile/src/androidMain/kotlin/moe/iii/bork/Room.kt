@@ -33,7 +33,7 @@ internal fun ColumnScope.RoomView(model: Model, room: Room) = with(model.state) 
                 Text(t("邀请朋友加入", "Invite friends"))
             }
         }
-        if (Export.Retry in model.exports.values) item {
+        if (model.hasSaveFailure) item {
             OutlinedButton({ model.host.open(Page.Files) }, Modifier.fillMaxWidth()) {
                 Text(t("文件保存失败，重新选择目录", "Save failed. Choose another folder"))
             }

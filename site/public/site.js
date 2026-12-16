@@ -3,6 +3,7 @@ const platforms = {
   mac: { name: 'macOS', arch: 'ARM64', file: 'Bork-macos-arm64.zip' },
   linux: { name: 'Linux', arch: 'x86_64', file: 'bork-linux-x86_64' },
   android: { name: 'Android', arch: 'ARM64 / x86_64', file: 'Bork.apk' },
+  ios: { name: 'iOS', arch: 'iOS 16+', file: 'Bork-ios-unsigned.ipa' },
 }
 
 const $ = selector => document.querySelector(selector)
@@ -32,7 +33,10 @@ function arch(item) {
 }
 
 function fileInfo(item) {
-  const size = (release.assets[item.file].size / 1048576).toLocaleString(language.value, {
+  const asset = release?.assets[item.file]
+  const text = messages[language.value]
+  if (!asset) return arch(item) + ' · ' + (item === platforms.ios ? text.noIpa : text.empty)
+  const size = (asset.size / 1048576).toLocaleString(language.value, {
     maximumFractionDigits: 1,
   })
   return [arch(item), size + ' MB', 'v' + release.version].join('  ·  ')
@@ -41,18 +45,26 @@ function fileInfo(item) {
 function showGuide(id) {
   const item = platforms[id]
   const text = messages[language.value]
-  $('#platformName').textContent = item.name
+  const ios = id === 'ios'
+  $('#platformName').textContent = ios ? text.iosTitle : item.name
   $('dialog .os use').setAttribute('href', '#' + id)
-  $('#details').textContent = release ? fileInfo(item) : arch(item) + ' · ' + text.empty
+  $('#details').textContent = fileInfo(item)
   $('#instructions').textContent = text[id + 'Guide']
-  $('dialog code').hidden = id !== 'linux'
-  if (release) {
-    const download = $('#download')
-    download.href = release.assets[item.file].url
-    download.hidden = false
-    $('#download span').textContent = item.file
+  $('#iosMethods').hidden = !ios
+  dialog.classList.toggle('ios', ios)
+  if (ios) {
+    for (const method of dialog.querySelectorAll('details')) method.open = false
+    $('#iosMethods details').open = true
   }
+  $('dialog code').hidden = id !== 'linux'
+  const download = $('#download')
+  const asset = release?.assets[item.file]
+  download.hidden = !asset
+  if (asset) download.href = asset.url
+  else download.removeAttribute('href')
+  $('#download span').textContent = ios ? text.downloadIpa : item.file
   dialog.showModal()
+  dialog.scrollTop = 0
 }
 
 function renderChoices() {
@@ -62,7 +74,7 @@ function renderChoices() {
     const button = $('#choice').content.firstElementChild.cloneNode(true)
     button.querySelector('.os use').setAttribute('href', '#' + id)
     button.querySelector('strong').textContent = item.name
-    button.querySelector('small').textContent = arch(item)
+    button.querySelector('small').textContent = id === 'ios' ? messages[language.value].iosCard : arch(item)
     button.onclick = () => showGuide(id)
     choices.append(button)
   }
@@ -83,7 +95,12 @@ function render() {
     $('#notes').href = releases + '/tag/v' + release.version
     $('#notes').hidden = false
   }
-  if (release && platform) {
+  if (device === 'ios') {
+    $('#primary').hidden = true
+    $('#iosGuide').hidden = false
+    $('#iosGuide').onclick = () => showGuide('ios')
+    $('#status').textContent = fileInfo(platform)
+  } else if (release && platform) {
     $('#primary').href = release.assets[platform.file].url
     $('#primary use').setAttribute('href', '#down')
     $('#primary span').textContent = text.download.replace('{platform}', platform.name)
@@ -93,7 +110,7 @@ function render() {
     $('#guide').onclick = () => showGuide(device)
   } else {
     $('#primary span').textContent = text.view
-    $('#status').textContent = device === 'ios' ? text.ios : release ? 'v' + release.version : text.empty
+    $('#status').textContent = release ? 'v' + release.version : text.empty
   }
   $('.actions').hidden = false
 }

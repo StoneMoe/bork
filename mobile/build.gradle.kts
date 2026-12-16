@@ -61,8 +61,6 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(compose.runtime)
-            implementation(compose.foundation)
-            implementation("org.jetbrains.compose.material3:material3:1.9.0")
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
         }
@@ -71,6 +69,8 @@ kotlin {
                 kotlin.srcDir("../build/bindings/moe")
                 kotlin.srcDir(if (direct) "src/direct/kotlin" else "src/managed/kotlin")
                 dependencies {
+                    implementation(compose.foundation)
+                    implementation("org.jetbrains.compose.material3:material3:1.9.0")
                     implementation("androidx.activity:activity-compose:1.11.0")
                     implementation("net.java.dev.jna:jna:5.18.1@aar")
                     // 平台证书验证器的 Java 类和 Cargo 中的 JNI 调用必须同版。

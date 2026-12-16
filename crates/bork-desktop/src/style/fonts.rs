@@ -15,12 +15,16 @@ pub(super) fn install(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     let mut collection = Collection::new(Default::default());
     let mut cache = SourceCache::default();
+    // Windows 优先用 Noto Sans SC。可变字体能加粗正文的细横画，同时保留标题的笔画间隙。
     let sans: &[&str] = &[
+        #[cfg(windows)]
+        "Noto Sans SC",
         "Microsoft YaHei UI",
         "Microsoft YaHei",
         "PingFang SC",
         "Hiragino Sans GB",
         "Noto Sans CJK SC",
+        #[cfg(not(windows))]
         "Noto Sans SC",
         "Source Han Sans SC",
     ];
@@ -32,20 +36,25 @@ pub(super) fn install(ctx: &Context) {
         "Menlo",
         "Consolas",
     ];
+    let (regular, semibold) = if cfg!(windows) {
+        (450., 600.)
+    } else {
+        (400., 650.)
+    };
     for (id, family, base, names, weight) in [
         (
             "ui-bold",
             bold(13.).family,
             FontFamily::Proportional,
             sans,
-            650.,
+            semibold,
         ),
         (
             "ui",
             FontFamily::Proportional,
             FontFamily::Proportional,
             sans,
-            400.,
+            regular,
         ),
         (
             "brand",
@@ -72,18 +81,35 @@ pub(super) fn install(ctx: &Context) {
         if let Some(font) = query.first_available_font() {
             let mut data = FontData::from_blob(font.blob.into_raw_parts().0, font.index);
             data.tweak.coords.push("wght", weight);
-            // 小字号的微软雅黑需要按像素对齐横笔。保留平滑边缘，避免粗体的相邻笔画粘在一起。
             if base == FontFamily::Proportional {
-                data.tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
-                    light: false,
-                    symmetric_rendering: false,
-                    preserve_linear_metrics: false,
-                });
+                tune_ui_font(&mut data);
             }
             fonts.font_data.insert(id.into(), data.into());
             chain.insert(0, id.into());
         }
         fonts.families.insert(family, chain);
     }
+    // 诊断里的地址和中文说明会混排。等宽字体缺少汉字时沿用正文的字形。
+    #[cfg(windows)]
+    if fonts.font_data.contains_key("ui") {
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("ui".into());
+    }
     ctx.set_fonts(fonts);
+}
+
+fn tune_ui_font(data: &mut FontData) {
+    if cfg!(windows) {
+        // 100% 缩放时将正文从 12 像素增至 13 像素。布局和绘制共用同一比例。
+        data.tweak.scale = 13. / 12.;
+    }
+    // 微软雅黑在非对称模式下会把多条横画压到同一像素行。
+    data.tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
+        light: false,
+        symmetric_rendering: cfg!(windows),
+        preserve_linear_metrics: false,
+    });
 }

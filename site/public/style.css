@@ -87,15 +87,15 @@ h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(52px, 5vw, 80px); l
 .section-head { gap: 15px; margin-bottom: 19px }
 h2 { font-weight: 680; letter-spacing: -.035em; font-size: 24px }
 #notes { color: var(--muted); font-size: 14px; gap: 5px }
-#choices { display: grid; gap: 16px; grid-template-columns: repeat(4, minmax(0, 1fr)) }
+#choices { display: grid; gap: 14px; grid-template-columns: repeat(5, minmax(0, 1fr)) }
 .choice {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   border: 1px solid #272c48;
   background: #12162f;
   text-align: left;
-  padding: 22px;
+  padding: 20px 16px;
   border-radius: 15px;
   transition: background .18s, border-color .18s;
 }
@@ -105,7 +105,7 @@ h2 { font-weight: 680; letter-spacing: -.035em; font-size: 24px }
 .name small { font-size: 13px; color: var(--muted) }
 .more { width: 17px; height: 17px; margin-left: auto; color: var(--muted) }
 @media (hover: hover) {
-  nav a:hover, .locale:hover, #notes:hover, #guide:hover { color: var(--apricot) }
+  nav a:hover, .locale:hover, #notes:hover, #guide:hover, summary:hover { color: var(--apricot) }
   .primary:hover { background: #ffd2ad }
   .choice:hover { background: #1a1e3b; border-color: #676a91 }
 }
@@ -126,17 +126,64 @@ dialog .meta { margin-top: 4px }
 dialog p { margin: 20px 0 0; color: #dbe0f8 }
 dialog code { display: block; padding: 12px; font-size: 13px; margin-top: 12px; background: #090d24; border-radius: 8px; overflow-wrap: anywhere }
 dialog .primary { margin-top: 24px; width: 100%; font-size: 15px }
+dialog.ios {
+  width: min(500px, calc(100% - 24px));
+  max-height: calc(100dvh - 32px);
+  overscroll-behavior: contain;
+}
+dialog.ios > .os { float: left; margin: 2px 10px 0 -4px; color: var(--apricot) }
+dialog.ios h2 { margin: 0 28px 0 0; line-height: 1.35; text-wrap: balance }
+dialog.ios .meta { clear: both; margin-top: 10px }
+dialog.ios p { margin-top: 14px; font-size: 15px; line-height: 1.6; text-wrap: pretty }
+dialog.ios:lang(ko) { word-break: keep-all }
+dialog.ios .primary { margin-top: 18px }
+#iosMethods { margin-top: 18px; border-top: 1px solid #323958 }
+#iosMethods details { border-bottom: 1px solid #323958 }
+summary { cursor: pointer; font-weight: 650 }
+#iosMethods summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  list-style: none;
+}
+#iosMethods summary::-webkit-details-marker { display: none }
+#iosMethods summary svg { width: 17px; height: 17px; flex: none; color: var(--muted) }
+#iosMethods small { display: block; font-size: 13px; color: var(--muted); font-weight: 400 }
+#iosMethods details[open] summary svg { transform: rotate(90deg); color: var(--apricot) }
+#iosMethods details p { margin: 0; font-size: 14px }
+#iosMethods a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  color: var(--apricot);
+  font-size: 14px;
+  font-weight: 600;
+}
+#iosMethods a:hover { text-decoration: underline }
+#iosMethods a svg { width: 15px; height: 15px }
+#iosMethods .renewal { color: #c5cbea; font-size: 13px }
+noscript details { margin: 18px 0 }
 noscript a { color: var(--apricot); text-decoration: underline }
 
+@media (max-width: 1320px) {
+  #choices { gap: 12px }
+  .choice { gap: 8px; padding: 18px 12px }
+  .choice .os { width: 26px; height: 26px }
+}
 @media (max-width: 1120px) {
   .wrap { width: 88% }
-  #choices { gap: 12px }
-  .choice { gap: 12px; padding: 18px 14px }
-  .choice .os { width: 26px; height: 26px }
   .hero { background-position: center, 80% center }
+}
+@media (min-width: 901px) and (max-width: 1190px) {
+  .choice .more { display: none }
+  .name small { font-size: 12px }
 }
 @media (max-width: 900px) {
   #choices { grid-template-columns: 1fr 1fr }
+  .choice:last-child { grid-column: 1 / -1 }
   .hero {
     background: linear-gradient(0deg, var(--base), transparent 15%),
       linear-gradient(90deg, #090e33bf 0%, transparent 73%), url("./valley.webp") 83% center / cover;
@@ -188,9 +235,13 @@ noscript a { color: var(--apricot); text-decoration: underline }
   #choices { gap: 10px }
   .choice { position: relative; padding: 15px; align-items: start; flex-direction: column; gap: 9px }
   .choice .more { position: absolute; right: 10px; top: 18px }
+  .choice:last-child { flex-direction: row; align-items: center }
+  .choice:last-child .more { position: static }
   .name strong { font-size: 16px }
   .name small { font-size: 12px }
   dialog { padding: 26px 22px }
+  dialog.ios { padding: 22px 20px }
+  dialog.ios > .os { width: 25px; height: 25px }
 }
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth }

@@ -1,4 +1,4 @@
-//! 直装版的发布渠道。检查和下载按需在后台执行，不持有房间、配置或设备标识。
+//! 正式版的发布渠道。检查和下载按需在后台执行，不持有房间、配置或设备标识。
 mod manifest;
 #[cfg(test)]
 mod tests;
@@ -147,6 +147,10 @@ impl Updater {
     }
 
     pub fn download(&self) {
+        // 侧载 IPA 需要用户在应用外重新签名。iOS 只检查版本。
+        if matches!(self.0.channel.target, Target::Ios) {
+            return;
+        }
         let release = {
             let mut status = self.0.status.lock().unwrap();
             if !matches!(status.phase, Phase::Available | Phase::DownloadFailed) {
