@@ -88,6 +88,24 @@ fn preferences_and_history_survive_restart_without_exposing_links() {
 }
 
 #[test]
+fn offline_report_keeps_bork_events_and_excludes_external_logs() {
+    init_logging();
+    let engine = Engine::new(NetworkConfig::loopback()).unwrap();
+    engine
+        .execute(Command::Create("private-room".into()))
+        .unwrap();
+    tracing::warn!(target: "http_client", "private-query");
+    tracing::debug!("diagnostic-debug-event");
+    engine.execute(Command::Leave).unwrap();
+    let report = engine.diagnostics().unwrap();
+    assert!(report.contains("Offline"));
+    assert!(report.contains("diagnostic-debug-event"));
+    assert!(report.contains("离开房间"));
+    assert!(!report.contains("private-room"));
+    assert!(!report.contains("private-query"));
+}
+
+#[test]
 fn tracker_hides_credentials_and_unregisters_on_exit() {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

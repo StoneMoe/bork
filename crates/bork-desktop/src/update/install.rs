@@ -11,6 +11,13 @@ use tempfile::TempDir;
 #[cfg(any(test, not(target_os = "macos")))]
 use std::fs;
 
+const STAGING_PREFIX: &str = ".bork-";
+const STAGING_SUFFIX_LEN: usize = 6;
+#[cfg(not(target_os = "macos"))]
+const PREVIOUS: &str = "previous";
+#[cfg(windows)]
+const UPDATE_DIR: &str = "BORK_UPDATE_DIR";
+
 pub(super) struct Installation {
     executable: PathBuf,
     original: Handle,
@@ -27,6 +34,10 @@ impl Installation {
         let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
         let target = target(&executable)?;
         let original = Handle::from_path(&executable).ok()?;
+        #[cfg(windows)]
+        if let Ok(name) = std::env::var(UPDATE_DIR) {
+            cleanup_previous(&executable, &name);
+        }
         Some((
             Self {
                 executable,
@@ -40,7 +51,9 @@ impl Installation {
         let current = destination(&self.executable).ok_or(io::ErrorKind::InvalidInput)?;
         let parent = current.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let mut builder = tempfile::Builder::new();
-        builder.prefix(".bork-");
+        builder
+            .prefix(STAGING_PREFIX)
+            .rand_bytes(STAGING_SUFFIX_LEN);
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         // 下载目录可能在另一分区。替换和回滚都要在程序所在的文件系统内完成。
@@ -60,9 +73,10 @@ impl Installation {
     }
 
     pub fn restart(&self, prepared: Prepared) -> io::Result<()> {
-        self.commit(prepared, || {
-            Command::new(&self.executable).spawn().map(|_| ())
-        })
+        let mut command = Command::new(&self.executable);
+        #[cfg(windows)]
+        command.env(UPDATE_DIR, prepared.staging.path().file_name().unwrap());
+        self.commit(prepared, || command.spawn().map(|_| ()))
     }
 
     fn commit(
@@ -83,6 +97,66 @@ impl Installation {
             restart,
         )
     }
+}
+
+#[cfg(windows)]
+fn cleanup_previous(executable: &Path, name: &str) {
+    // 环境变量只能指定程序旁的单个临时目录。其他目录可能保存着回滚失败的副本。
+    let Some(suffix) = name.strip_prefix(STAGING_PREFIX) else {
+        return;
+    };
+    if suffix.len() != STAGING_SUFFIX_LEN || !suffix.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
+        return;
+    }
+    let staging = executable.with_file_name(name);
+    let _ = std::thread::Builder::new()
+        .name("bork-cleanup".into())
+        .spawn(move || {
+            if let Err(err) = remove_previous(&staging) {
+                tracing::warn!(kind = ?err.kind(), os_code = err.raw_os_error(), "未能清理上次更新的旧程序");
+            }
+        });
+}
+
+#[cfg(windows)]
+fn remove_previous(staging: &Path) -> io::Result<()> {
+    use std::{
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        time::Duration,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+
+    // 不跟随目录联接，也不允许在清理期间将目录替换成指向别处的链接。
+    let dir = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(staging)?;
+    if dir.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // 旧进程退出前，Windows 可能拒绝删除运行中的映像。其他程序也可能短暂占用文件。
+    let previous = staging.join(PREVIOUS);
+    let mut delay = Duration::from_millis(100);
+    while let Err(err) = fs::remove_file(&previous) {
+        let busy = matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        if !busy || delay > Duration::from_secs(15) {
+            return Err(err);
+        }
+        std::thread::sleep(delay);
+        delay *= 2;
+    }
+    drop(dir);
+    fs::remove_dir(staging)
 }
 
 #[cfg(windows)]
@@ -139,13 +213,19 @@ fn replace(
     ready: &Path,
     restart: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let backup = staging.path().join("previous");
+    let backup = staging.path().join(PREVIOUS);
     // Windows 的运行中映像可改名，直接覆盖可能被拒绝。Linux 则保留硬链接并原子替换。
     #[cfg(windows)]
     fs::rename(current, &backup)?;
     #[cfg(unix)]
     fs::hard_link(current, &backup)?;
     let result = fs::rename(ready, current).and_then(|_| restart());
+    #[cfg(windows)]
+    if result.is_ok() {
+        // 新进程接手清理，避免两个进程同时操作临时目录。
+        let _ = staging.keep();
+        return Ok(());
+    }
     if result.is_err()
         && let Err(err) = fs::rename(backup, current)
     {
@@ -268,6 +348,8 @@ fn single_file_commit_retires_previous_handle_and_rejects_stale_instance() {
     assert_eq!(directory.parent(), Some(base.path()));
     let stale = stage(b"stale");
     installation.commit(first, || Ok(())).unwrap();
+    #[cfg(windows)]
+    remove_previous(&directory).unwrap();
     assert!(!directory.exists());
     assert!(
         installation

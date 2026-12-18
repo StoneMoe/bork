@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import BorkUI
 
 // 房间和更新状态由共享模型持有。导航路径和短时提示属于当前 iOS 界面。
@@ -9,6 +10,7 @@ final class BorkAppModel: ObservableObject {
     @Published var path = NavigationPath()
     @Published var showingUpdate = false
     @Published var notice: String?
+    @Published var report: DiagnosticReport?
 
     init(host: MobileHost) { self.host = host }
 
@@ -53,6 +55,13 @@ struct BorkRoot: View {
                 }
         }
         .overlay(alignment: .top) { notice }
+        .fileExporter(isPresented: exportingReport, document: app.report, contentType: .plainText,
+                      defaultFilename: "Bork-diagnostics.txt") { result in
+            switch result {
+            case .success: app.model.notifyUser(code: "saved")
+            case .failure: app.model.notifyUser(code: "diagnosticsFailed")
+            }
+        }
         .sheet(isPresented: $app.showingUpdate) {
             if let version = app.model.updateInfo?.version {
                 VersionSheet(app: app, version: version)
@@ -60,6 +69,11 @@ struct BorkRoot: View {
         }
         .preferredColorScheme(app.theme)
         .environment(\.locale, Locale(identifier: app.model.isChinese ? "zh-Hans" : "en"))
+    }
+
+    private var exportingReport: Binding<Bool> {
+        // 取消导出时系统只重置绑定，不调用完成回调。
+        Binding(get: { app.report != nil }, set: { if !$0 { app.report = nil } })
     }
 
     @ViewBuilder private var home: some View {

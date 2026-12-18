@@ -1,8 +1,11 @@
 mod card;
 mod controls;
 mod files;
+mod folder;
 pub(crate) use files::failure as file_failure;
 mod members;
+#[cfg(windows)]
+mod picker;
 mod screen;
 
 use crate::{
@@ -10,17 +13,19 @@ use crate::{
     style::{Text, colors},
     video::Player,
 };
-use bork_engine::{Engine, MemberState, PeerId, RoomSnapshot, ScreenSource, Snapshot};
+use bork_engine::{Engine, MemberState, PeerId, RoomSnapshot, Snapshot};
 use eframe::egui::{self, Align, Layout, Rect, Ui, UiBuilder, vec2};
 
 #[derive(Default)]
 pub struct RoomUi {
     pub fullscreen: bool,
-    pub(crate) sources: Option<Vec<ScreenSource>>,
+    #[cfg(windows)]
+    picker: Option<picker::SourcePicker>,
     selected: Option<(PeerId, [u8; 16])>,
     player: Option<Player>,
     gain: Option<controls::Gain>,
-    saved_to: std::collections::BTreeMap<bork_engine::TransferId, std::path::PathBuf>,
+    choosing_recipient: bool, // 有传输记录时，用户可以从列表切到收件人选择页。
+    pub(crate) file_paths: std::collections::BTreeMap<bork_engine::TransferId, std::path::PathBuf>, // 本机选择的源文件或另存为路径，随传输记录移除。
     #[cfg(feature = "screenshots")]
     pub preview_files: bool,
 }
@@ -28,7 +33,7 @@ pub struct RoomUi {
 impl RoomUi {
     pub fn sync(&mut self, engine: &Engine, state: &Snapshot, ctx: &egui::Context) {
         let Some(room) = &state.room else { return };
-        self.saved_to
+        self.file_paths
             .retain(|id, _| room.transfers.iter().any(|t| t.id == *id));
         let active = owners(room);
         let selected = self
@@ -38,22 +43,23 @@ impl RoomUi {
         if self.selected == selected {
             return;
         }
-        self.select(engine, selected, ctx);
+        self.select(engine, room.id, selected, ctx);
     }
 
     fn select(
         &mut self,
         engine: &Engine,
+        local: PeerId,
         selected: Option<(PeerId, [u8; 16])>,
         ctx: &egui::Context,
     ) {
+        // 手动切换和远端停播后的自动切换，都只在继续观看远端时保留全屏。
+        self.fullscreen &= selected.is_some_and(|(owner, _)| owner != local);
         self.selected = selected;
         self.player = None;
-        let Some((owner, _)) = selected else {
-            self.fullscreen = false;
-            return;
-        };
-        if let Ok(reader) = engine.watch_video(owner) {
+        if let Some((owner, _)) = selected
+            && let Ok(reader) = engine.watch_video(owner)
+        {
             self.player = Player::new(reader, ctx.clone()).ok();
         }
     }
@@ -125,6 +131,7 @@ impl App {
         if self.room.selected.is_some() {
             self.viewer(ui, frame, room);
         }
+        #[cfg(windows)]
         self.source_picker(ui.ctx());
     }
 }

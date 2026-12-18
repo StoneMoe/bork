@@ -80,6 +80,11 @@ h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(52px, 5vw, 80px); l
 #guide { min-height: 42px; font-weight: 550; font-size: 15px; text-shadow: 0 1px 5px #090d2d }
 #guide svg { display: none }
 .meta { font-size: 14px; line-height: 1.5; color: #c5cbea; margin-top: 14px; font-variant-numeric: tabular-nums }
+.mirrors { color: var(--muted); font-size: 14px }
+.mirrors a { display: inline-block; padding: 6px 0; text-decoration: underline; text-underline-offset: 3px }
+.mirrors a:hover { color: var(--apricot) }
+dialog .mirrors { margin-top: 4px; text-align: center }
+dialog .mirrors:empty { display: none }
 #status { min-height: 21px; text-shadow: 0 1px 5px #090d2d }
 
 .platforms { padding: clamp(26px, 2.7vw, 44px) 0 56px }

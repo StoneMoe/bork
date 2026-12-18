@@ -3,7 +3,7 @@ use eframe::egui::{
     self, Color32, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Add,
     History,
@@ -11,21 +11,27 @@ pub enum Icon {
     Back,
     Forward,
     Close,
+    CloseWindow,
     Minimize,
     Maximize,
     Restore,
     Copy,
-    Folder,
     Check,
     Cross,
     Settings,
+    Keyboard,
     Warning,
     Download,
     Mic,
     Speaker,
     Silent,
     Share,
+    #[cfg(windows)]
+    Display,
+    #[cfg(windows)]
+    Window,
     File,
+    Folder,
     Expand,
     Shrink,
 }
@@ -35,7 +41,9 @@ impl Icon {
         let scale = size / 24.;
         let point = |x: f32, y: f32| center + vec2(x - 12., y - 12.) * scale;
         let weight = match self {
-            Self::Minimize | Self::Maximize | Self::Restore | Self::Close => 1.5,
+            Self::Minimize | Self::Maximize | Self::Restore | Self::CloseWindow | Self::Close => {
+                1.5
+            }
             Self::Add | Self::Join | Self::History | Self::File | Self::Share => 1.6,
             Self::Check => 2.4,
             Self::Cross => 2.2,
@@ -86,7 +94,7 @@ impl Icon {
                 line(&[(12., 5.), (5., 12.), (12., 19.)]);
             }
             Forward => line(&[(9., 6.), (15., 12.), (9., 18.)]),
-            Close | Cross => {
+            Close | CloseWindow | Cross => {
                 line(&[(7., 7.), (17., 17.)]);
                 line(&[(7., 17.), (17., 7.)]);
             }
@@ -96,19 +104,6 @@ impl Icon {
                 rect(4., 8., 16., 20., 1.);
                 line(&[(8., 8.), (8., 4.), (20., 4.), (20., 16.), (16., 16.)]);
             }
-            Folder => line(&[
-                (3., 6.),
-                (4.5, 4.5),
-                (9., 4.5),
-                (11.5, 7.),
-                (19.5, 7.),
-                (21., 8.5),
-                (21., 18.),
-                (19.5, 19.5),
-                (4.5, 19.5),
-                (3., 18.),
-                (3., 6.),
-            ]),
             Copy => {
                 rect(8.5, 8.5, 19.5, 19.5, 2.);
                 line(&[
@@ -130,6 +125,15 @@ impl Icon {
                     line(&[(x + 4., y), (20., y)]);
                     line(&[(x, y - 3.), (x, y + 3.)]);
                 }
+            }
+            Keyboard => {
+                rect(2., 5., 22., 19., 2.);
+                for y in [9., 12.] {
+                    for x in [6., 10., 14., 18.] {
+                        painter.circle_filled(point(x, y), scale, color);
+                    }
+                }
+                line(&[(8., 15.), (16., 15.)]);
             }
             Warning => {
                 line(&[(12., 4.5), (20., 19.), (4., 19.), (12., 4.5)]);
@@ -183,6 +187,34 @@ impl Icon {
                 line(&[(9., 10.), (12., 7.), (15., 10.)]);
                 line(&[(12., 7.), (12., 13.)]);
             }
+            #[cfg(windows)]
+            Display => {
+                rect(2., 4., 22., 17., 2.);
+                line(&[(12., 17.), (12., 21.)]);
+                line(&[(8., 21.), (16., 21.)]);
+            }
+            #[cfg(windows)]
+            Window => {
+                rect(2., 4., 22., 20., 2.);
+                line(&[(2., 9.), (22., 9.)]);
+            }
+            Folder => {
+                line(&[
+                    (3., 7.),
+                    (3., 5.5),
+                    (4.5, 4.),
+                    (9., 4.),
+                    (11.5, 6.5),
+                    (19.5, 6.5),
+                    (21., 8.),
+                    (21., 18.5),
+                    (19.5, 20.),
+                    (4.5, 20.),
+                    (3., 18.5),
+                    (3., 7.),
+                ]);
+                line(&[(3., 10.), (21., 10.)]);
+            }
             File => {
                 line(&[
                     (6., 3.),
@@ -228,17 +260,16 @@ impl Icon {
         let hover = r.hovered() || r.has_focus();
         let mut ink = color;
         if hover {
-            let (fill, fg) = match self {
-                Icon::Close if side == 36. => (p.solid_danger, Color32::WHITE),
-                Icon::Back if side == 36. => (p.danger.gamma_multiply(0.08), p.danger),
-                _ => (p.accent.gamma_multiply(0.08), p.strong),
+            let (fill, fg, radius) = match self {
+                Icon::CloseWindow => (p.solid_danger, Color32::WHITE, 0),
+                Icon::Restore | Icon::Maximize | Icon::Minimize => {
+                    (p.accent.gamma_multiply(0.08), p.strong, 0)
+                }
+                Icon::Close => (p.accent.gamma_multiply(0.07), p.strong, 7),
+                Icon::Back if side == 36. => (p.danger.gamma_multiply(0.08), p.danger, 8),
+                _ => (p.accent.gamma_multiply(0.08), p.strong, 8),
             };
-            let sharp = matches!(
-                self,
-                Icon::Close | Icon::Restore | Icon::Maximize | Icon::Minimize
-            );
-            ui.painter()
-                .rect_filled(rect, if sharp { 0 } else { 8 }, fill);
+            ui.painter().rect_filled(rect, radius, fill);
             ink = fg;
         }
         self.paint(ui.painter(), rect.center(), size, ink);

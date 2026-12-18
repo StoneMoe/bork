@@ -83,6 +83,15 @@ pub fn palette(visuals: &egui::Visuals) -> Palette {
     }
 }
 
+pub fn popup_frame(ctx: &egui::Context) -> egui::Frame {
+    let style = ctx.global_style();
+    let p = palette(&style.visuals);
+    egui::Frame::popup(&style)
+        .inner_margin(0)
+        .stroke(p.hairline(p.accent.gamma_multiply(0.25)))
+        .corner_radius(11)
+}
+
 pub fn set_theme(ctx: &egui::Context, theme: Theme) {
     ctx.set_theme(match theme {
         Theme::System => egui::ThemePreference::System,
@@ -101,12 +110,7 @@ pub fn install(ctx: &egui::Context) {
             Color::from_black_alpha(31)
         };
         let p = palette(v);
-        if cfg!(windows) {
-            // 提高细笔画边缘的覆盖率，实心部分保持原色。
-            let gamma = if v.dark_mode { 0.76 } else { 0.88 };
-            v.text_options.color_transfer_function =
-                egui::epaint::FontColorTransferFunction::Gamma(gamma);
-        } else if v.dark_mode {
+        if v.dark_mode {
             // 默认的深色补偿会过度提亮笔画边缘，挤掉小号汉字的留白。
             v.text_options.color_transfer_function =
                 egui::epaint::FontColorTransferFunction::Gamma(0.82);
@@ -130,6 +134,18 @@ pub fn install(ctx: &egui::Context) {
         v.panel_fill = p.bg;
         v.window_corner_radius = 9.into();
         v.menu_corner_radius = 10.into();
+        // egui 用线性渐变绘制阴影。加宽过渡并减小偏移，避免右下方出现一块实色。
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 5],
+            blur: 32,
+            spread: 0,
+            color: p.shadow.gamma_multiply(0.14),
+        };
+        v.window_shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 44,
+            ..v.popup_shadow
+        };
         v.extreme_bg_color = p.surface;
         v.text_edit_bg_color = Some(p.surface);
         v.weak_text_color = Some(p.muted);
@@ -185,12 +201,19 @@ pub fn sync_strokes(ctx: &egui::Context) {
 
 pub fn truncated(
     ui: &Ui,
-    label: &str,
+    label: impl Into<egui::RichText>,
     font: FontId,
     color: Color,
     width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let mut job = egui::text::LayoutJob {
+        break_on_newline: false,
+        wrap: egui::text::TextWrapping::truncate_at_width(width),
+        ..Default::default()
+    };
+    label
+        .into()
+        .color(color)
+        .append_to(&mut job, ui.style(), font.into(), egui::Align::Center);
     ui.painter().layout_job(job)
 }

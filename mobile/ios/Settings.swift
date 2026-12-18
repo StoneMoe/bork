@@ -1,5 +1,22 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import BorkUI
+
+struct DiagnosticReport: FileDocument {
+    static let readableContentTypes: [UTType] = [.plainText]
+    private let data: Data
+
+    init(_ text: String) { data = Data(text.utf8) }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data = data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
 
 struct SettingsView: View {
     private enum Tab { case voice, preferences, diagnostics }
@@ -103,14 +120,14 @@ struct SettingsView: View {
             }
         }
         Section {
-            Button(action: app.host.doCopyDiagnostics) {
-                Label(app.t("复制报告", "Copy report"), systemImage: "doc.on.doc")
+            Button(action: app.host.saveDiagnostics) {
+                Label(app.t("另存为…", "Save as…"), systemImage: "square.and.arrow.down")
             }
         } header: {
             Text(app.t("诊断报告", "Diagnostic report"))
         } footer: {
-            Text(app.t("报告包含本机和房间成员的 IP 地址，请仅与可信的人分享。",
-                       "The report includes your IP addresses and those of other members. Share it only with people you trust."))
+            Text(app.t("报告包含近期日志、本机和其他成员的 IP 地址。请仅与可信的人分享。",
+                       "The report includes recent logs and IP addresses for you and other members. Share it only with people you trust."))
         }
     }
 

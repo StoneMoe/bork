@@ -163,11 +163,11 @@ private fun Diagnostics(model: Model) = with(model.state) {
     Panel {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(t("诊断报告", "Diagnostic report"), style = MaterialTheme.typography.titleMedium)
-            Text(t("报告包含本机和房间成员的 IP 地址，请仅与可信的人分享。",
-                "The report contains your IP addresses and those of other members. Share it only with people you trust."),
+            Text(t("报告包含近期日志、本机和其他成员的 IP 地址。请仅与可信的人分享。",
+                "The report includes recent logs and IP addresses for you and other members. Share it only with people you trust."),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedButton(model.host::copyDiagnostics, Modifier.fillMaxWidth()) {
-                Text(t("复制报告", "Copy report"))
+            OutlinedButton(model.host::saveDiagnostics, Modifier.fillMaxWidth()) {
+                Text(t("另存为…", "Save as…"))
             }
         }
     }

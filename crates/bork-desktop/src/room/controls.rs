@@ -1,11 +1,11 @@
-use super::members::slash;
+use super::{files::incoming, members::slash};
 use crate::{
     app::App,
     icons::{Icon, accessible},
     settings::key_label,
     style::{bold, colors, pixel_stroke},
 };
-use bork_engine::{Command, FileStatus, RoomSnapshot, screen_sources};
+use bork_engine::{Command, RoomSnapshot};
 use eframe::egui::{
     self, Align, Align2, FontId, Layout, Rect, Sense, StrokeKind, Ui, UiBuilder, vec2,
 };
@@ -20,8 +20,9 @@ impl App {
         let lang = self.lang();
         let width = 136.5;
         ui.spacing_mut().item_spacing.x = 7.;
-        let sharing = room.share.screen.is_some() || room.share.starting;
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
+            let sharing = room.share.screen.is_some() || room.share.starting;
             let (icon, title, note) = if sharing {
                 (
                     Icon::Share,
@@ -43,28 +44,26 @@ impl App {
                 if sharing {
                     self.execute(Command::StopScreen);
                 } else {
-                    self.room.sources = Some(screen_sources());
+                    self.room.picker = Some(super::picker::SourcePicker::open(ui.ctx()));
                 }
             }
         }
-        let offered = room
-            .transfers
-            .iter()
-            .any(|t| !t.outgoing && t.status == FileStatus::Offered);
-        let count = room.transfers.len();
-        let note = if offered {
-            lang.t("有文件待接收", "Incoming file").to_owned()
-        } else if count > 0 {
-            format!("{count} {}", lang.t("条记录", "transfers"))
+        let pending = room.transfers.iter().filter(|t| incoming(t)).count();
+        let note = if pending > 0 {
+            format!("{pending} {}", lang.t("个待接收", "incoming"))
+        } else if room.transfers.iter().any(|t| !t.status.terminal()) {
+            lang.t("进行中", "In progress").to_owned()
+        } else if room.transfers.is_empty() {
+            lang.t("选择成员", "Pick a member").to_owned()
         } else {
-            lang.t("选择成员发送", "Pick a member").to_owned()
+            lang.t("传输记录", "Transfers").to_owned()
         };
         let file = feature(
             ui,
             Icon::File,
             lang.t("文件分享", "Files"),
             &note,
-            offered,
+            pending > 0,
             width,
         );
         self.files(&file, room);
@@ -235,8 +234,8 @@ fn feature(
     );
     let note = crate::style::truncated(
         ui,
-        note,
-        FontId::proportional(11.),
+        egui::RichText::new(note).variation("wght", 400.),
+        FontId::monospace(9.),
         p.faint,
         rect.width() - 44.,
     );
@@ -310,6 +309,8 @@ fn audio_button(
 
 fn gain_slider(ui: &mut Ui, rect: Rect, label: &str, value: &mut u16) -> egui::Response {
     let p = colors(ui);
+    ui.painter()
+        .add(ui.visuals().popup_shadow.as_shape(rect, 8));
     ui.painter().rect(
         rect,
         8,
@@ -325,17 +326,30 @@ fn gain_slider(ui: &mut Ui, rect: Rect, label: &str, value: &mut u16) -> egui::R
     );
     line.spacing_mut().slider_width = 110.;
     line.spacing_mut().interact_size.y = 16.;
-    let visuals = line.visuals_mut();
-    visuals.widgets.inactive.bg_fill = p.accent;
-    visuals.widgets.active.bg_fill = p.emphasized;
-    visuals.widgets.hovered.bg_fill = p.emphasized;
-    visuals.widgets.inactive.bg_stroke = pixel_stroke(ui.painter(), 2., p.hover);
+    // egui 的轨道和常态滑块共用底色。单独绘制轨道，先在滑块下层占位，再按交互状态填色。
+    line.spacing_mut().slider_rail_height = 0.;
+    let rail_index = ui.painter().add(egui::Shape::Noop);
+    let widgets = &mut line.visuals_mut().widgets;
+    widgets.inactive.bg_fill = p.accent;
+    widgets.inactive.fg_stroke = pixel_stroke(ui.painter(), 2., p.hover);
+    widgets.hovered = widgets.inactive;
+    widgets.hovered.bg_fill = p.emphasized;
+    widgets.active = widgets.hovered;
     let r = line.add(
         egui::Slider::new(value, 0..=200)
+            .handle_shape(egui::style::HandleShape::Circle)
             .show_value(false)
             .step_by(5.),
     );
     r.widget_info(|| egui::WidgetInfo::slider(true, *value as f64, label));
+    let fill = if r.hovered() || r.has_focus() || r.dragged() {
+        p.accent.gamma_multiply(0.28)
+    } else {
+        p.contrast.gamma_multiply(0.14)
+    };
+    let rail = Rect::from_center_size(r.rect.center(), vec2(r.rect.width(), 4.));
+    ui.painter()
+        .set(rail_index, egui::Shape::rect_filled(rail, 2, fill));
     ui.painter().text(
         rect.right_center() - vec2(11., 0.),
         Align2::RIGHT_CENTER,

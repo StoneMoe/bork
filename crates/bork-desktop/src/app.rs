@@ -1,5 +1,4 @@
 use crate::{
-    Host,
     icons::Icon,
     lobby::Lobby,
     room::RoomUi,
@@ -7,7 +6,7 @@ use crate::{
     style::{self, Text, colors},
     update::Updates,
 };
-use bork_engine::{Command, Error, Event, Locale, RoomError, Snapshot, Subscription};
+use bork_engine::{Command, Engine, Error, Event, Locale, RoomError, Snapshot, Subscription};
 use eframe::egui::{self, Align, Context, Layout, RichText, Ui, UiBuilder, ViewportCommand, vec2};
 use std::{
     sync::Arc,
@@ -18,9 +17,11 @@ use std::{
 mod interaction_test;
 #[cfg(feature = "screenshots")]
 mod preview;
+mod warnings;
+use warnings::Warning;
 
 pub struct App {
-    pub host: Host,
+    pub engine: Engine,
     subscription: Subscription,
     pub state: Arc<Snapshot>,
     pub lobby: Lobby,
@@ -30,29 +31,28 @@ pub struct App {
     focused: bool,
     native_fullscreen: bool,
     invite_copied: Option<Instant>,
-    notices: Vec<String>,
-    dismissed: Vec<String>,
+    notices: Vec<Warning>,
+    dismissed: Vec<Warning>,
     #[cfg(feature = "screenshots")]
     pub(crate) preview: preview::Preview,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, mut host: Host) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, engine: Engine) -> Self {
         let ctx = cc.egui_ctx.clone();
         if let Some(render) = cc.wgpu_render_state.as_ref() {
             tracing::info!(backend=?render.adapter.get_info().backend, "初始化桌面渲染");
         }
         style::install(&ctx);
-        let state = host.engine.snapshot();
+        let state = engine.snapshot();
         style::set_theme(&ctx, state.preferences.theme);
         let wake = ctx.clone();
-        let subscription = host.engine.subscribe(move || wake.request_repaint());
-        let notices = host.warning.take().into_iter().collect();
+        let subscription = engine.subscribe(move || wake.request_repaint());
         let app = Self {
-            host,
+            engine,
             state,
             subscription,
-            notices,
+            notices: vec![],
             focused: true,
             native_fullscreen: false,
             dismissed: vec![],
@@ -95,18 +95,8 @@ impl App {
         .into()
     }
 
-    pub fn warn(&mut self, text: impl Into<String>) {
-        let message = text.into();
-        if !self.notices.contains(&message) {
-            if self.notices.len() >= 8 {
-                self.notices.remove(0);
-            }
-            self.notices.push(message);
-        }
-    }
-
     pub fn execute(&mut self, command: Command) -> bool {
-        match self.host.engine.execute(command) {
+        match self.engine.execute(command) {
             Ok(()) => true,
             Err(e) => {
                 self.warn(self.error(&e));
@@ -141,95 +131,7 @@ impl App {
             self.execute(Command::SystemLanguage(bork_engine::system_language()));
         }
         self.focused = focused;
-        self.room.sync(&self.host.engine, &self.state, ctx);
-    }
-
-    fn ongoing_warnings(&self) -> Vec<String> {
-        use bork_engine::PttError;
-        let lang = self.lang();
-        let state = &self.state;
-        let share = state.room.as_ref().map(|r| &r.share);
-        let describe = |detail: &String, zh, en| format!("{} · {detail}", lang.t(zh, en));
-        [
-            state
-                .network_error
-                .as_ref()
-                .map(|e| describe(e, "网络连接已断开", "Network connection lost")),
-            state.ptt_error.map(|e| {
-                match e {
-                    PttError::InvalidKey => lang.t(
-                        "当前按键无法用于按键说话",
-                        "Choose a different push-to-talk key",
-                    ),
-                    PttError::InputMonitoring => lang.t(
-                        "请在系统设置的输入监控中允许 Bork 使用按键说话",
-                        "Allow Bork in System Settings › Privacy & Security › Input Monitoring",
-                    ),
-                    PttError::Unavailable => lang.t(
-                        "无法使用全局按键说话，请检查桌面快捷键权限",
-                        "Check permission to use global shortcuts for push to talk",
-                    ),
-                    PttError::Disconnected => lang.t(
-                        "按键说话已断开，麦克风已静音",
-                        "Push to talk disconnected. Your microphone is muted.",
-                    ),
-                }
-                .to_owned()
-            }),
-            state.audio.error.as_ref().map(|e| {
-                if state.audio.running && !state.audio.capture {
-                    lang.t(
-                        "麦克风不可用，仍可收听房间语音。",
-                        "Microphone unavailable. You can still listen.",
-                    )
-                    .to_owned()
-                } else {
-                    describe(
-                        e,
-                        "音频异常，请检查设备",
-                        "Audio unavailable. Check your devices",
-                    )
-                }
-            }),
-            share
-                .and_then(|s| s.video_error.as_ref())
-                .map(|e| describe(e, "无法共享画面", "Could not share the screen")),
-            share
-                .and_then(|s| s.audio_error.as_ref())
-                .map(|e| describe(e, "无法共享系统声音", "Could not share system audio")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    fn warnings(&mut self, ui: &mut Ui) {
-        let ongoing = self.ongoing_warnings();
-        self.dismissed.retain(|msg| ongoing.contains(msg));
-        let messages: Vec<_> = ongoing
-            .into_iter()
-            .filter(|msg| !self.dismissed.contains(msg))
-            .chain(self.notices.iter().cloned())
-            .collect();
-        if messages.is_empty() {
-            return;
-        }
-        let lang = self.lang();
-        let r = Icon::Warning.tinted(ui, lang.t("需要关注", "Notifications"), colors(ui).danger);
-        egui::Popup::from_toggle_button_response(&r).show(|ui| {
-            ui.set_width(340.);
-            ui.strong(lang.t("需要关注", "Notifications"));
-            for msg in messages {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if Icon::Close.button(ui, lang.t("关闭", "Dismiss")).clicked() {
-                        self.notices.retain(|n| n != &msg);
-                        self.dismissed.push(msg.clone());
-                    }
-                    ui.add(egui::Label::new(&msg).wrap());
-                });
-            }
-        });
+        self.room.sync(&self.engine, &self.state, ctx);
     }
 
     fn invite(&mut self, ui: &mut Ui) {
@@ -255,7 +157,7 @@ impl App {
             )
         };
         if response.clicked() {
-            match self.host.engine.share_invite() {
+            match self.engine.share_invite() {
                 Ok(link) => {
                     ui.ctx().copy_text(link);
                     let delay = Duration::from_secs(2);
@@ -300,26 +202,34 @@ impl App {
         } else {
             ui.add_space(24.);
         }
+        // egui 只在同一个标签的字符之间加字距，分段着色时需保留段间的字距。
+        let spacing = 2.7;
         let brand = RichText::new("BORK")
             .font(style::wordmark())
-            .extra_letter_spacing(2.7)
+            .line_height(Some(15.))
+            .extra_letter_spacing(spacing)
             .color(p.text);
         ui.add(egui::Label::new(brand).selectable(false).extend());
+        ui.add_space(spacing);
         let tail = if state.room.is_some() { "/" } else { "/VOICE" };
         ui.add(
             egui::Label::new(
                 RichText::new(tail)
                     .monospace()
                     .size(15.)
-                    .extra_letter_spacing(2.7)
+                    .line_height(Some(15.))
+                    .extra_letter_spacing(spacing)
                     .color(p.accent),
             )
             .selectable(false)
             .extend(),
         );
         if let Some(room) = &state.room {
+            ui.add_space(spacing);
             let label = RichText::new(&room.name)
                 .font(style::bold(15.))
+                .variation("wght", 550.)
+                .line_height(Some(15.))
                 .extra_letter_spacing(1.2)
                 .color(p.strong);
             ui.scope(|ui| {
@@ -419,7 +329,7 @@ fn maximize(ui: &Ui) {
 fn window_controls(ui: &mut Ui, lang: Text) {
     let p = colors(ui);
     ui.add_space(16.);
-    if Icon::Close
+    if Icon::CloseWindow
         .sized(ui, lang.t("关闭窗口", "Close"), p.muted, 36., 16.)
         .clicked()
     {

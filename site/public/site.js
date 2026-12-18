@@ -42,6 +42,17 @@ function fileInfo(item) {
   return [arch(item), size + ' MB', 'v' + release.version].join('  ·  ')
 }
 
+function renderMirrors(container, asset) {
+  container.replaceChildren()
+  for (const { name, url } of asset?.mirrors ?? []) {
+    const link = document.createElement('a')
+    link.href = url
+    link.textContent = name
+    if (container.childElementCount) container.append(' · ')
+    container.append(link)
+  }
+}
+
 function showGuide(id) {
   const item = platforms[id]
   const text = messages[language.value]
@@ -63,6 +74,7 @@ function showGuide(id) {
   if (asset) download.href = asset.url
   else download.removeAttribute('href')
   $('#download span').textContent = ios ? text.downloadIpa : item.file
+  renderMirrors($('#guideMirrors'), asset)
   dialog.showModal()
   dialog.scrollTop = 0
 }
@@ -102,6 +114,7 @@ function render() {
     $('#status').textContent = fileInfo(platform)
   } else if (release && platform) {
     $('#primary').href = release.assets[platform.file].url
+    renderMirrors($('#primaryMirrors'), release.assets[platform.file])
     $('#primary use').setAttribute('href', '#down')
     $('#primary span').textContent = text.download.replace('{platform}', platform.name)
     $('#status').textContent = fileInfo(platform)

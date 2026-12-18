@@ -1,8 +1,6 @@
 package moe.iii.bork
 
 import android.app.Application
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -99,17 +97,7 @@ class BorkApplication : Application(), Host {
         activity?.startActivity(Intent.createChooser(send, null))
     }
 
-    override fun copyDiagnostics() {
-        scope.launch {
-            try {
-                val report = withContext(commands) { client.diagnostics() }
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Bork", report))
-                model.notifyUser("copied")
-            } catch (_: Exception) {
-                model.notifyUser("unavailable")
-            }
-        }
-    }
+    override fun saveDiagnostics() = documents.saveDiagnostics()
 
     override fun sendFile(peer: String) {
         documents.sendingTo = peer

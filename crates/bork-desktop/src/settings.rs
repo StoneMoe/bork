@@ -8,11 +8,10 @@ use crate::{
 use bork_engine::{Command, DeviceList, Language, Preferences, Snapshot};
 use eframe::egui::{self, Align2, Context, Key, Sense, StrokeKind, Ui, vec2};
 use std::{
-    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
-use widgets::{device, key_button, select, themes, toggle};
+use widgets::{device, key_button, nickname, select, themes, toggle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -29,10 +28,11 @@ pub struct Settings {
     devices: DeviceList,
     scan: Option<mpsc::Receiver<Result<DeviceList, String>>>,
     next_scan: Option<Instant>,
+    scan_failed: bool,
     capturing: bool,
     report: bork_engine::Diagnostics,
     refreshed: Option<Instant>,
-    copied: Option<Instant>,
+    report_saved: Option<Instant>,
 }
 
 impl Settings {
@@ -45,10 +45,11 @@ impl Settings {
             devices: state.audio.devices.clone(),
             scan: None,
             next_scan: None,
+            scan_failed: false,
             capturing: false,
             report: Default::default(),
             refreshed: None,
-            copied: None,
+            report_saved: None,
         }
     }
 
@@ -159,8 +160,10 @@ impl Settings {
                 } else {
                     p.faint
                 };
+                // 为底部的 2 像素选中线留出空间。
+                let center = rect.center() - vec2(0., 1.);
                 ui.painter()
-                    .text(rect.center(), Align2::CENTER_CENTER, *label, bold(11.), ink);
+                    .text(center, Align2::CENTER_CENTER, *label, bold(11.), ink);
                 if r.clicked() {
                     next = Some(*tab);
                 }
@@ -180,7 +183,7 @@ impl Settings {
             }
             ui.add_space(4.);
             if Icon::Close
-                .sized(ui, lang.t("关闭设置", "Close settings"), p.muted, 36., 19.)
+                .button(ui, lang.t("关闭设置", "Close settings"))
                 .clicked()
             {
                 ui.close();
@@ -210,6 +213,7 @@ impl Settings {
             let interval = Duration::from_secs(2);
             self.next_scan = Some(Instant::now() + interval);
             ctx.request_repaint_after(interval);
+            self.scan_failed = result.is_err();
             return result.is_ok_and(|devices| self.replace_devices(devices));
         }
         if let Some(delay) = self
@@ -256,12 +260,15 @@ impl Settings {
                 capture_allowed: audio.allow_capture,
             });
         }
+        // 首次枚举完成前和刷新失败时，缓存里的设备列表不能用于判断设备是否已断开。
+        let scanned = self.next_scan.is_some() && !self.scan_failed;
         device(
             ui,
             Icon::Speaker,
             lang.t("扬声器", "Speaker"),
             &self.devices.outputs,
             &mut audio.output,
+            scanned,
             lang,
         );
         device(
@@ -270,21 +277,18 @@ impl Settings {
             lang.t("麦克风", "Microphone"),
             &self.devices.inputs,
             &mut audio.input,
+            scanned,
             lang,
         );
-        if self.next_scan.is_some()
-            && (self.devices.inputs.is_empty() || self.devices.outputs.is_empty())
-        {
-            ui.add_space(7.);
+        if self.scan_failed {
+            let message = lang.t("无法刷新音频设备列表", "Could not refresh audio devices");
+            ui.add_space(8.);
             ui.horizontal(|ui| {
                 ui.add_space(30.);
-                ui.weak(lang.t(
-                    "没有可用的麦克风或扬声器。",
-                    "No microphone or speaker is available.",
-                ));
+                ui.colored_label(colors(ui).warning, message);
             });
         }
-        ui.add_space(18.);
+        ui.add_space(17.);
         toggle(
             ui,
             lang.t("按键说话", "Push to talk"),
@@ -369,19 +373,7 @@ impl Settings {
     fn preferences(&mut self, ui: &mut Ui, app: &mut App, prefs: &mut Preferences) {
         let lang = app.lang();
         let p = colors(ui);
-        ui.colored_label(p.muted, lang.t("昵称", "Nickname"));
-        ui.add_space(8.);
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut self.nickname)
-                .char_limit(32)
-                .desired_width(f32::INFINITY)
-                .min_size(vec2(0., 38.))
-                .align(Align2::LEFT_CENTER)
-                .margin(egui::Margin::symmetric(10, 4))
-                .font(egui::FontId::proportional(12.))
-                .hint_text(lang.t("未设置", "Not set")),
-        );
-        if field.lost_focus() {
+        if nickname(ui, &mut self.nickname, lang).lost_focus() {
             self.save_name(app);
         }
         ui.add_space(18.);
@@ -401,6 +393,7 @@ impl Settings {
                 (Language::Chinese, "简体中文"),
                 (Language::English, "English"),
             ],
+            None,
         );
     }
 }
@@ -416,20 +409,6 @@ fn tab_key(ui: &Ui, i: usize) -> Option<usize> {
         .into_iter()
         .find_map(|(key, to)| input.consume_key(egui::Modifiers::NONE, key).then_some(to))
     })
-}
-
-fn open_folder(path: &Path) -> std::io::Result<()> {
-    let program = if cfg!(windows) {
-        "explorer.exe"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(program)
-        .arg(path)
-        .spawn()
-        .map(|_| ())
 }
 
 pub fn key_label(code: &str) -> &str {

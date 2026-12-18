@@ -14,15 +14,8 @@ impl Window {
     fn new() -> Self {
         let ctx = Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let engine = crate::Engine::new(NetworkConfig::loopback()).unwrap();
-        let app = App::new(
-            &cc,
-            Host {
-                engine,
-                logs: None,
-                warning: None,
-            },
-        );
+        let engine = Engine::new(NetworkConfig::loopback()).unwrap();
+        let app = App::new(&cc, engine);
         let mut window = Self { ctx, app, time: 0. };
         window.idle();
         window
@@ -115,9 +108,10 @@ fn escape_during_key_capture_keeps_settings_open() {
     let mut w = Window::new();
     w.click(if cfg!(windows) { 729. } else { 846. }, 47.);
     assert!(w.app.settings.is_some());
-    w.click(623., 286.);
+    // 设备刷新失败时上方多一行提示。点击两种布局都落在按钮内的位置。
+    w.click(623., 272.);
     assert!(w.app.state.preferences.ptt);
-    w.click(620., 342.);
+    w.click(620., 327.);
     w.key(Key::Escape);
     assert!(w.app.settings.is_some());
     w.key(Key::Escape);

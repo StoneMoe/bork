@@ -57,8 +57,8 @@ struct VersionSheet: View {
                 .accessibilityHidden(true)
             Text(app.t("发现新版本", "Update available"))
                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text(app.t("请从 GitHub Releases 获取新版 IPA，签名后安装。",
-                       "Get the new IPA from GitHub Releases and sign it before installing."))
+            Text(app.t("请从 Bork 主页或 GitHub Releases 下载新版 IPA，签名后安装。",
+                       "Download the IPA from the Bork website or GitHub Releases. Sign it before installing."))
                 .fixedSize(horizontal: false, vertical: true)
             Text("Bork \(version)").font(.footnote).foregroundStyle(.secondary)
             Button { dismiss() } label: {

@@ -2,7 +2,7 @@ mod install;
 
 use crate::{
     icons::{Icon, accessible},
-    style::{Text, bold, colors},
+    style::{Text, bold, colors, popup_frame},
 };
 use bork_update::{Phase, State, Updater};
 use eframe::egui::{self, Align, Context, Layout, Response, RichText, Ui, vec2};
@@ -15,12 +15,19 @@ use std::{
 #[derive(Default)]
 pub struct Updates {
     live: Option<(Updater, Arc<Installation>)>,
-    preparing: Option<mpsc::Receiver<io::Result<Prepared>>>,
-    install_failed: bool,
+    preparing: Option<PendingInstall>,
+    install_error: Option<(String, io::ErrorKind)>, // 安装错误只属于用户确认过的目标版本。
     #[cfg(feature = "screenshots")]
     sample: Option<State>,
     #[cfg(feature = "screenshots")]
     preview_header: bool,
+    #[cfg(feature = "screenshots")]
+    preview_preparing: bool,
+}
+
+struct PendingInstall {
+    result: mpsc::Receiver<io::Result<Prepared>>,
+    popup: egui::Id, // 安装失败时回到发起操作的标题栏或诊断页。
 }
 
 impl Updates {
@@ -37,12 +44,14 @@ impl Updates {
     }
 
     pub fn check_if_due(&self) {
-        if let Some((updater, _)) = &self.live {
+        if self.preparing.is_none()
+            && let Some((updater, _)) = &self.live
+        {
             updater.check_if_due();
         }
     }
 
-    fn state(&self) -> Option<State> {
+    fn state(&mut self) -> Option<State> {
         if self.preparing.is_some() {
             return None;
         }
@@ -50,17 +59,22 @@ impl Updates {
         if let Some(sample) = &self.sample {
             return Some(sample.clone());
         }
-        self.live.as_ref().map(|(updater, _)| updater.state())
+        let state = self.live.as_ref()?.0.state();
+        if let Some((version, _)) = &self.install_error
+            && *version != state.version
+        {
+            self.install_error = None;
+        }
+        Some(state)
     }
 
     pub fn header(&mut self, ui: &mut Ui, lang: Text, in_room: bool) {
         let Some(state) = self.state() else { return };
         let p = colors(ui);
         let tint = match state.phase {
-            Phase::Available if self.install_failed => p.warning,
+            phase if self.failed(phase) => p.warning,
             Phase::Available | Phase::Downloading => p.accent,
             Phase::Ready => p.green,
-            Phase::DownloadFailed => p.warning,
             _ => return,
         };
         let label = self.title(lang, state.phase);
@@ -104,9 +118,16 @@ impl Updates {
         });
     }
 
+    fn failed(&self, phase: Phase) -> bool {
+        phase == Phase::DownloadFailed
+            || (matches!(phase, Phase::Available | Phase::Ready) && self.install_error.is_some())
+    }
+
     fn title(&self, lang: Text, phase: Phase) -> &'static str {
         match phase {
-            Phase::Available if self.install_failed => lang.t("更新未安装", "Update not installed"),
+            Phase::Available | Phase::Ready if self.install_error.is_some() => {
+                lang.t("更新未安装", "Update not installed")
+            }
             Phase::Downloading => lang.t("正在下载更新", "Downloading update"),
             Phase::Ready => lang.t("更新已就绪", "Update ready"),
             Phase::DownloadFailed => lang.t("下载未完成", "Download incomplete"),
@@ -124,12 +145,10 @@ impl Updates {
         header: bool,
     ) {
         let p = colors(ui);
-        let frame = egui::Frame::popup(ui.style())
-            .inner_margin(15)
-            .corner_radius(11)
-            .stroke(p.hairline(p.accent.gamma_multiply(0.25)));
+        let frame = popup_frame(ui.ctx()).inner_margin(15);
+        let id = ui.scope_id().with(("update", header));
         let popup = egui::Popup::from_toggle_button_response(&r)
-            .id(ui.scope_id().with(("update", header)))
+            .id(id)
             .align(egui::RectAlign::BOTTOM_END)
             .gap(7.)
             .frame(frame)
@@ -145,6 +164,10 @@ impl Updates {
             ui.set_width(256.);
             ui.spacing_mut().item_spacing = vec2(8., 8.);
             ui.horizontal(|ui| {
+                if self.failed(state.phase) {
+                    let (rect, _) = ui.allocate_exact_size(vec2(18., 18.), egui::Sense::hover());
+                    Icon::Warning.paint(ui.painter(), rect.center(), 18., p.warning);
+                }
                 let title = self.title(lang, state.phase);
                 ui.label(RichText::new(title).font(bold(14.)).color(p.strong));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -167,7 +190,7 @@ impl Updates {
             if state.phase == Phase::Downloading {
                 progress(ui, state);
             } else {
-                self.action(ui, lang, in_room, state);
+                self.action(ui, lang, in_room, state, id);
             }
         });
     }
@@ -178,6 +201,10 @@ impl Updates {
                 "校验通过。离开房间后即可安装。",
                 "Verified. Leave the room to install.",
             ),
+            Phase::Ready if self.install_error.is_some() => lang.t(
+                "未能开始安装，请重试。",
+                "Installation could not start. Try again.",
+            ),
             Phase::Ready => lang.t(
                 "签名和文件校验通过。重启后使用新版本。",
                 "Signature and download verified. Restart Bork to update.",
@@ -186,11 +213,25 @@ impl Updates {
                 "下载或校验失败。当前版本未更改。",
                 "Download or verification failed. Bork is unchanged.",
             ),
-            _ if self.install_failed => lang.t(
-                "请确认应用目录可写，然后再试。",
-                "Check that the app folder is writable, then retry.",
+            _ => self.download_hint(lang),
+        }
+    }
+
+    fn download_hint(&self, lang: Text) -> &'static str {
+        match &self.install_error {
+            Some((_, io::ErrorKind::PermissionDenied)) => lang.t(
+                "访问被拒绝。请检查应用目录的写入权限。",
+                "Access denied. Check write access to the app folder.",
             ),
-            _ => lang.t(
+            Some((_, io::ErrorKind::StorageFull)) => lang.t(
+                "磁盘空间不足，请清理后再试。",
+                "Free up disk space and try again.",
+            ),
+            Some(_) => lang.t(
+                "请重新下载更新后再试。",
+                "Download the update again to retry.",
+            ),
+            None => lang.t(
                 "下载后自动校验，由你决定何时安装。",
                 "Bork will verify the download and ask before installing.",
             ),
@@ -201,7 +242,7 @@ impl Updates {
         if state.phase == Phase::Ready {
             return lang.t("重启并更新", "Restart and update").to_owned();
         }
-        let action = if state.phase == Phase::DownloadFailed || self.install_failed {
+        let action = if self.failed(state.phase) {
             lang.t("重新下载", "Retry download")
         } else {
             lang.t("下载更新", "Download")
@@ -209,7 +250,7 @@ impl Updates {
         format!("{action}   ·   {:.1} MB", state.size as f64 / 1e6)
     }
 
-    fn action(&mut self, ui: &mut Ui, lang: Text, in_room: bool, state: &State) {
+    fn action(&mut self, ui: &mut Ui, lang: Text, in_room: bool, state: &State, popup: egui::Id) {
         let p = colors(ui);
         let ready = state.phase == Phase::Ready;
         let blocked = ready && in_room;
@@ -222,13 +263,12 @@ impl Updates {
             && !blocked
             && let Some((updater, installation)) = &self.live
         {
-            self.install_failed = false;
+            self.install_error = None;
             if ready {
-                self.preparing = Some(stage(
-                    updater.clone(),
-                    installation.clone(),
-                    ui.ctx().clone(),
-                ));
+                self.preparing = Some(PendingInstall {
+                    result: stage(updater.clone(), installation.clone(), ui.ctx().clone()),
+                    popup,
+                });
                 ui.close();
             } else {
                 updater.download();
@@ -237,22 +277,21 @@ impl Updates {
     }
 
     pub fn installing(&mut self, ctx: &Context, lang: Text, in_room: bool) {
-        let Some(rx) = &self.preparing else { return };
-        let result = match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => {
-                egui::Modal::new(egui::Id::unique("install-update")).show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(lang.t("正在准备更新…", "Preparing update…"));
-                    });
-                });
-                return;
-            }
+        #[cfg(feature = "screenshots")]
+        if self.preview_preparing {
+            return preparing(ctx, lang);
+        }
+        let Some(pending) = &self.preparing else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return preparing(ctx, lang),
             Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("更新准备中断")),
             Ok(result) => result,
         };
+        let popup = pending.popup;
         self.preparing = None;
-        let Some((_, installation)) = &self.live else {
+        let Some((updater, installation)) = &self.live else {
             return;
         };
         if in_room {
@@ -262,8 +301,10 @@ impl Updates {
         match result.and_then(|ready| installation.restart(ready)) {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(err) => {
-                tracing::warn!(%err, "无法安装更新");
-                self.install_failed = true;
+                // 临时目录的错误文本可能包含本机路径，诊断报告只保留错误分类和系统码。
+                tracing::warn!(kind = ?err.kind(), os_code = err.raw_os_error(), "无法安装更新");
+                self.install_error = Some((updater.state().version, err.kind()));
+                egui::Popup::open_id(ctx, popup);
                 ctx.request_repaint();
             }
         }
@@ -271,22 +312,62 @@ impl Updates {
 
     #[cfg(feature = "screenshots")]
     pub fn preview(&mut self, scene: &str) {
+        if scene.contains("preparing") {
+            self.preview_preparing = true;
+            return;
+        }
         self.preview_header = !scene.contains("settings");
+        let version = String::from("1.4.0");
         self.sample = Some(State {
             phase: if scene.contains("progress") {
                 Phase::Downloading
             } else if scene.contains("ready") {
                 Phase::Ready
+            } else if scene.contains("install-failed") {
+                self.install_error = Some((version.clone(), io::ErrorKind::PermissionDenied));
+                Phase::Available
             } else if scene.contains("failed") {
                 Phase::DownloadFailed
             } else {
                 Phase::Available
             },
-            version: "1.4.0".into(),
+            version,
             received: 18_230_000,
             size: 29_312_512,
         });
     }
+}
+
+fn preparing(ctx: &Context, lang: Text) {
+    let p = crate::style::palette(&ctx.global_style().visuals);
+    egui::Modal::new(egui::Id::unique("install-update"))
+        .frame(popup_frame(ctx).inner_margin(18))
+        .backdrop_color(p.shadow.gamma_multiply(0.44))
+        .show(ctx, |ui| {
+            ui.set_width(230.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 13.;
+                egui::Frame::NONE
+                    .fill(p.accent.gamma_multiply(0.12))
+                    .corner_radius(10)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.add(egui::Spinner::new().size(20.).color(p.accent));
+                    });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.;
+                    let title = lang.t("正在准备更新", "Preparing update");
+                    ui.label(RichText::new(title).font(bold(14.)).color(p.strong));
+                    ui.colored_label(
+                        p.muted,
+                        lang.t(
+                            "准备完成后，Bork 将自动重启。",
+                            "Bork will restart when ready.",
+                        ),
+                    );
+                });
+            });
+        });
 }
 
 fn stage(

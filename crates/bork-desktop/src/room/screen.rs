@@ -1,43 +1,13 @@
-use super::{card, display_name, owners};
+use super::{display_name, members::avatar, owners, short_id};
 use crate::{
     app::App,
     icons::{Icon, accessible},
-    style::{self, Text, colors},
+    style,
 };
-use bork_engine::{Command, RoomSnapshot, ScreenSource, SourceKind};
-use eframe::egui::{self, Color32, Context, Rect, Sense, Ui, vec2};
+use bork_engine::{PeerId, RoomSnapshot};
+use eframe::egui::{self, Color32, Rect, Sense, Ui, vec2};
 
 impl App {
-    pub(super) fn source_picker(&mut self, ctx: &Context) {
-        let Some(sources) = self.room.sources.take() else {
-            return;
-        };
-        let lang = self.lang();
-        let modal = egui::Modal::new(egui::Id::unique("share-source")).frame(card::frame(ctx))
-            .show(ctx, |ui| {
-                ui.set_width(card::width(ctx));
-                card::header(ui, lang, lang.t("选择分享内容","Choose what to share"),
-                    lang.t("选择显示器或窗口。系统支持时，同时共享 Bork 之外的系统声音。",
-                        "Choose a display or window. When supported, include system audio except Bork."));
-                let height = (ctx.content_rect().height() - 148.).min(430.);
-                egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
-                        if sources.is_empty() {
-                            ui.weak(lang.t("没有可共享的画面", "No screens available"));
-                        }
-                        let selected = source_group(ui, &sources, SourceKind::Monitor, lang)
-                            .or_else(|| source_group(ui, &sources, SourceKind::Window, lang));
-                        if let Some(source) = selected && self.execute(Command::StartScreen {source, system_audio:true}) {
-                            ui.close();
-                        }
-                    });
-                });
-            });
-        if !modal.should_close() {
-            self.room.sources = Some(sources);
-        }
-    }
-
     pub(super) fn viewer(&mut self, ui: &mut Ui, frame: &eframe::Frame, room: &RoomSnapshot) {
         if self.room.fullscreen {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -61,16 +31,11 @@ impl App {
             let size = vec2(height * aspect, height);
             // 初始位置避开右下角的语音按钮。拖动和调整大小交给原生 egui 窗口。
             let default = rect.right_bottom() - size - vec2(24., 104.);
-            let panel =
-                egui::Frame::NONE
-                    .fill(BLACK)
-                    .corner_radius(12)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 10],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(71),
-                    });
+            let panel = egui::Frame::NONE
+                .fill(BLACK)
+                .corner_radius(VIEWER_RADIUS)
+                .stroke(ui.visuals().window_stroke)
+                .shadow(ui.visuals().window_shadow);
             egui::Window::new(self.lang().t("共享画面", "Screen share"))
                 .id(egui::Id::unique("screen-viewer"))
                 .frame(panel)
@@ -91,11 +56,8 @@ impl App {
         };
         let lang = self.lang();
         let full = self.room.fullscreen;
-        let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click());
-        if r.double_clicked() {
-            self.room.fullscreen = !full;
-        }
-        let radius = if full { 0 } else { 12 };
+        let (_, rect) = ui.allocate_space(ui.available_size());
+        let radius = if full { 0 } else { VIEWER_RADIUS };
         ui.painter().rect_filled(rect, radius, BLACK);
         let output = match (&mut self.room.player, frame.wgpu_render_state()) {
             (Some(player), Some(render)) => player.update(render),
@@ -136,33 +98,30 @@ impl App {
         self.overlay(ui, room, owner, rect);
     }
 
-    fn overlay(
-        &mut self,
-        ui: &mut Ui,
-        room: &RoomSnapshot,
-        owner: bork_engine::PeerId,
-        rect: Rect,
-    ) {
-        let lang = self.lang();
-        let shown = display_name(room, owner, lang);
-        let full = self.room.fullscreen;
+    fn fullscreen_button(&mut self, ui: &mut Ui, rect: Rect) -> egui::Response {
+        let picture = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
         let toggle = Rect::from_min_size(rect.right_bottom() - vec2(40., 32.), vec2(24., 24.));
         let button = ui.interact(toggle, ui.scope_id().with("full"), Sense::click());
-        let (icon, label) = if full {
-            (Icon::Shrink, lang.t("退出全屏", "Exit fullscreen"))
+        if button.clicked() || picture.double_clicked() {
+            self.room.fullscreen = !self.room.fullscreen;
+        }
+        let lang = self.lang();
+        let label = if self.room.fullscreen {
+            lang.t("退出全屏", "Exit fullscreen")
         } else {
-            (Icon::Expand, lang.t("全屏显示", "Fullscreen"))
+            lang.t("全屏显示", "Fullscreen")
         };
         accessible(ui, &button, label);
-        let button = button.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if button.clicked() {
-            self.room.fullscreen = !full;
-        }
+        button.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    fn overlay(&mut self, ui: &mut Ui, room: &RoomSnapshot, owner: PeerId, rect: Rect) {
+        let lang = self.lang();
+        let shown = display_name(room, owner, lang);
+        let button = (owner != room.id).then(|| self.fullscreen_button(ui, rect));
         let sharers = owners(room);
-        let area = Rect::from_min_size(
-            rect.left_bottom() + vec2(12., -35.),
-            vec2(rect.width() - 66., 30.),
-        );
+        let width = rect.width() - if button.is_some() { 66. } else { 24. };
+        let area = Rect::from_min_size(rect.left_bottom() + vec2(12., -35.), vec2(width, 30.));
         let pick = ui.interact(
             area,
             ui.scope_id().with("sharer"),
@@ -174,28 +133,42 @@ impl App {
         );
         let popup = egui::Popup::from_toggle_button_response(&pick);
         let visible = ui.rect_contains_pointer(rect)
-            || button.has_focus()
+            || button.as_ref().is_some_and(egui::Response::has_focus)
             || pick.has_focus()
             || popup.is_open();
-        let opacity = ui.ctx().animate_bool_with_time(button.id, visible, 0.14);
+        let opacity = ui.ctx().animate_bool_with_time(pick.id, visible, 0.14);
         if opacity == 0. {
             return;
         }
         let mut shade = rect;
         shade.min.y = shade.max.y - 55.;
-        style::fade(
-            ui.painter(),
-            shade,
-            Color32::TRANSPARENT,
-            Color32::from_black_alpha(194).gamma_multiply(opacity),
-            true,
-        );
-        let white = Color32::WHITE.gamma_multiply(opacity);
-        if button.hovered() || button.has_focus() {
-            ui.painter()
-                .rect_filled(toggle, 6, Color32::from_black_alpha(158));
+        let shadow = Color32::from_black_alpha(194).gamma_multiply(opacity);
+        if !self.room.fullscreen {
+            // egui 将圆角半径限制在矩形高度的一半。底边留出完整直径，避免遮罩越过画面。
+            let corners = egui::CornerRadius {
+                sw: VIEWER_RADIUS,
+                se: VIEWER_RADIUS,
+                ..Default::default()
+            };
+            let bottom = shade.bottom() - 2. * f32::from(VIEWER_RADIUS);
+            let (top, edge) = shade.split_top_bottom_at_y(bottom);
+            ui.painter().rect_filled(edge, corners, shadow);
+            shade = top;
         }
-        icon.paint(ui.painter(), toggle.center(), 16., white);
+        style::fade(ui.painter(), shade, Color32::TRANSPARENT, shadow, true);
+        let white = Color32::WHITE.gamma_multiply(opacity);
+        if let Some(button) = button {
+            if button.hovered() || button.has_focus() {
+                ui.painter()
+                    .rect_filled(button.rect, 6, Color32::from_black_alpha(158));
+            }
+            let icon = if self.room.fullscreen {
+                Icon::Shrink
+            } else {
+                Icon::Expand
+            };
+            icon.paint(ui.painter(), button.rect.center(), 16., white);
+        }
         let name = style::truncated(ui, &shown, style::bold(12.), white, area.width() - 18.);
         let at = area.left_center() + vec2(0., -name.size().y / 2.);
         let arrow = area.left_center() + vec2(name.size().x + 12., 0.);
@@ -203,11 +176,9 @@ impl App {
         if sharers.len() < 2 {
             return;
         }
-        accessible(
-            ui,
-            &pick,
-            lang.t("选择要观看的屏幕分享者", "Choose a screen"),
-        );
+        let label = lang.t("选择要观看的屏幕分享者", "Choose a screen");
+        accessible(ui, &pick, label);
+        let opened = pick.clicked();
         pick.on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.painter().line(
             vec![
@@ -217,54 +188,104 @@ impl App {
             ],
             (1., white),
         );
-        popup.align(egui::RectAlign::TOP_START).show(|ui| {
-            for (peer, stream) in sharers {
-                if ui
-                    .selectable_label(peer == owner, display_name(room, peer, lang))
-                    .clicked()
-                    && peer != owner
-                {
-                    self.room
-                        .select(&self.host.engine, Some((peer, stream)), ui.ctx());
-                    ui.close();
+        popup
+            .align(egui::RectAlign::TOP_START)
+            .gap(5.)
+            .frame(style::popup_frame(ui.ctx()).inner_margin(5))
+            .accessible_name(label)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.sharer_menu(ui, room, sharers, owner, opened));
+    }
+
+    fn sharer_menu(
+        &mut self,
+        ui: &mut Ui,
+        room: &RoomSnapshot,
+        sharers: Vec<(PeerId, [u8; 16])>,
+        owner: PeerId,
+        opened: bool,
+    ) {
+        let entries: Vec<_> = sharers
+            .into_iter()
+            .map(|(id, stream)| (id, stream, display_name(room, id, self.lang())))
+            .collect();
+        ui.set_width(224.);
+        ui.spacing_mut().item_spacing.y = 0.;
+        egui::ScrollArea::vertical()
+            .max_height(6. * ROW_HEIGHT)
+            .show(ui, |ui| {
+                for &(id, stream, ref name) in &entries {
+                    let duplicate = id != room.id
+                        && entries
+                            .iter()
+                            .any(|(other, _, n)| *other != id && n == name);
+                    let selected = id == owner;
+                    let row = sharer_row(ui, id, name, duplicate, selected);
+                    if opened && selected {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.clicked() {
+                        ui.close();
+                        if !selected {
+                            self.room
+                                .select(&self.engine, room.id, Some((id, stream)), ui.ctx());
+                        }
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
+const VIEWER_RADIUS: u8 = 12;
 const BLACK: Color32 = Color32::from_rgb(8, 9, 13);
+const ROW_HEIGHT: f32 = 42.;
 
-fn source_group(
+fn sharer_row(
     ui: &mut Ui,
-    sources: &[ScreenSource],
-    kind: SourceKind,
-    lang: Text,
-) -> Option<ScreenSource> {
-    let title = match kind {
-        SourceKind::Monitor => lang.t("显示器", "Displays"),
-        SourceKind::Window => lang.t("窗口", "Windows"),
-    };
-    let mut entries = sources.iter().filter(|src| src.kind == kind).peekable();
-    entries.peek()?;
-    ui.label(
-        egui::RichText::new(title)
-            .font(style::bold(10.))
-            .color(colors(ui).faint),
-    );
-    ui.add_space(7.);
-    for source in entries {
-        let name = if source.primary {
-            format!("{}{}", source.name, lang.t("（主显示器）", " (Primary)"))
-        } else {
-            source.name.clone()
-        };
-        let size = format!("{} × {}", source.width, source.height);
-        if card::choice(ui, ui.available_width(), &name, None, &size).clicked() {
-            return Some(source.clone());
-        }
-        ui.add_space(6.);
+    id: PeerId,
+    name: &str,
+    duplicate: bool,
+    selected: bool,
+) -> egui::Response {
+    let p = style::colors(ui);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+    let r = ui.interact(row, ui.scope_id().with(id), Sense::click());
+    let hover = r.hovered() || r.has_focus();
+    if hover || selected {
+        let fill = p.accent.gamma_multiply(if hover { 0.14 } else { 0.08 });
+        ui.painter().rect_filled(row.shrink(1.), 7, fill);
     }
-    ui.add_space(10.);
-    None
+    avatar(ui, row.left_center() + vec2(22., 0.), name, 14.);
+    if selected {
+        Icon::Check.paint(
+            ui.painter(),
+            row.right_center() - vec2(19., 0.),
+            16.,
+            p.accent,
+        );
+    }
+    let at = row.left_center() + vec2(45., 0.);
+    let label = if duplicate {
+        let hint = short_id(id);
+        ui.painter().text(
+            at + vec2(0., 8.),
+            egui::Align2::LEFT_CENTER,
+            &hint,
+            egui::FontId::monospace(10.),
+            p.muted,
+        );
+        format!("{name}, {hint}")
+    } else {
+        name.to_owned()
+    };
+    let title = style::truncated(ui, name, style::bold(12.), p.strong, row.width() - 80.);
+    let elided = title.elided;
+    let center = at - vec2(0., if duplicate { 7. } else { 0. });
+    ui.painter()
+        .galley(center - vec2(0., title.size().y / 2.), title, p.strong);
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &label)
+    });
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided { r.on_hover_text(name) } else { r }
 }

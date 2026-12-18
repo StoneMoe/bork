@@ -13,8 +13,42 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
     private val work = Dispatchers.IO.limitedParallelism(2)
     private val pending = mutableMapOf<String, Copy>()
     private val retry = mutableMapOf<String, Copy>()
+    private var report: ByteArray? = null
     var sendingTo: String? = null
     var receiving: Pair<String, String>? = null
+
+    fun saveDiagnostics() {
+        // 打开系统选择器会让应用进入后台，先取得用户点击时的诊断信息。
+        scope.launch {
+            try {
+                val version = app.model.version
+                val bytes = withContext(work) { "Bork $version\n${app.client.diagnostics()}".encodeToByteArray() }
+                if (report != null) return@launch
+                report = bytes
+                checkNotNull(app.activity).createReport.launch("Bork-diagnostics.txt")
+            } catch (_: Exception) {
+                report = null
+                app.model.notifyUser("diagnosticsFailed")
+            }
+        }
+    }
+
+    fun writeDiagnostics(uri: Uri?) {
+        val bytes = report
+        report = null
+        if (uri == null) return
+        if (bytes == null) return app.model.notifyUser("diagnosticsFailed")
+        scope.launch {
+            try {
+                withContext(work) {
+                    checkNotNull(resolver.openOutputStream(uri)).use { it.write(bytes) }
+                }
+                app.model.notifyUser("saved")
+            } catch (_: Exception) {
+                app.model.notifyUser("diagnosticsFailed")
+            }
+        }
+    }
 
     private class Copy(val path: File, val destination: Uri?) {
         fun clean() {

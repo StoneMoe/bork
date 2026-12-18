@@ -33,8 +33,15 @@ impl App {
                     0,
                 ),
             };
+            let id = TransferId([i as u8; 16]);
+            if status == FileStatus::Completed {
+                // 示例收件使用临时目录，不读取用户的下载记录。
+                self.room
+                    .file_paths
+                    .insert(id, std::env::temp_dir().join(name));
+            }
             room.transfers.push(Transfer {
-                id: TransferId([i as u8; 16]),
+                id,
                 peer: peer.id,
                 outgoing: i == 1,
                 name: name.into(),
@@ -50,7 +57,7 @@ impl App {
         let Ok(scene) = std::env::var("BORK_PREVIEW") else {
             return self;
         };
-        let engine = &self.host.engine;
+        let engine = &self.engine;
         if scene.contains("update") {
             self.updates.preview(&scene);
         }
@@ -122,7 +129,7 @@ impl App {
             window.name = "Bork · 周五游戏厅 — 窗口预览".into();
             window.width = 1024;
             window.height = 680;
-            self.room.sources = Some(vec![source, window]);
+            self.room.preview_sources(source, window);
         }
         if scene.contains("create") {
             self.lobby.open(Page::Create);

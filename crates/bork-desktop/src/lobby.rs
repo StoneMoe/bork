@@ -3,7 +3,7 @@ use crate::{
     icons::{Icon, accessible},
     style::{self, Text, bold, colors},
 };
-use bork_engine::{Command, RecentRoom};
+use bork_engine::{Command, Error, RecentRoom, RoomError};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Key, Layout, Rect, RichText, Sense, StrokeKind, TextEdit,
     Ui, UiBuilder, vec2,
@@ -23,6 +23,7 @@ pub struct Lobby {
     name: String,
     invite: String,
     focus_input: bool,
+    invalid_input: bool,
     gradient: Option<egui::TextureHandle>,
     focus_button: Option<Page>,
 }
@@ -36,11 +37,18 @@ impl App {
         } else {
             self.lobby.form(ui, lang, active)
         };
-        if let Some(command) = action
-            && self.execute(command)
-            && self.host.engine.snapshot().room.is_some()
-        {
-            self.lobby = Lobby::default();
+        let Some(command) = action else {
+            return;
+        };
+        match self.engine.execute(command) {
+            Ok(()) if self.engine.snapshot().room.is_some() => self.lobby = Lobby::default(),
+            Ok(()) => {}
+            Err(Error::Room(RoomError::Invite(_))) if self.lobby.page != Page::Home => {
+                self.lobby.invalid_input = true;
+                self.lobby.focus_input = true;
+                ui.ctx().request_repaint();
+            }
+            Err(error) => self.warn(self.error(&error)),
         }
     }
 }
@@ -48,6 +56,7 @@ impl App {
 impl Lobby {
     pub fn open(&mut self, page: Page) {
         self.page = page;
+        self.invalid_input = false;
         self.focus_input = true;
     }
 
@@ -138,8 +147,7 @@ impl Lobby {
     fn form(&mut self, ui: &mut Ui, lang: Text, active: bool) -> Option<Command> {
         let create = self.page == Page::Create;
         let p = colors(ui);
-        let size = ui.max_rect().size();
-        let width = (size.x - (ui.ctx().viewport_rect().width() * 0.18).clamp(88., 280.)).min(700.);
+        let width = 560.;
         let bounds = Rect::from_center_size(
             ui.max_rect().center(),
             vec2(width, if create { 112. } else { 168. }),
@@ -156,37 +164,26 @@ impl Lobby {
         } else {
             lang.t("加入房间", "Join room")
         };
-        header.label(RichText::new(title).font(bold(19.)).color(p.strong));
+        header.label(
+            RichText::new(title)
+                .font(bold(19.))
+                .line_height(Some(19. * 1.2))
+                .extra_letter_spacing(-0.015 * 19.)
+                .color(p.strong),
+        );
         if back.clicked() || (active && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.focus_button = Some(self.page);
             self.page = Page::Home;
             return None;
         }
-        let origin = bounds.center_top() + vec2(-280., 58.);
+        let origin = bounds.left_top() + vec2(0., 58.);
         let label = lang.t("进入", "Enter");
         let submit_width = measure(ui, label, 12., 0.6) + 35.;
         let input = Rect::from_min_size(
             origin,
-            vec2(560. - submit_width - 12., if create { 54. } else { 88. }),
+            vec2(width - submit_width - 12., if create { 54. } else { 88. }),
         );
         let response = self.input(ui, lang, input);
-        if !create {
-            let start = input.left_bottom() + vec2(12., 15.);
-            let prefix = ui.painter().text(
-                start,
-                Align2::LEFT_CENTER,
-                lang.t("链接格式：", "Link format: "),
-                FontId::proportional(10.),
-                p.faint,
-            );
-            ui.painter().text(
-                prefix.right_center(),
-                Align2::LEFT_CENTER,
-                "bork://join/…",
-                FontId::monospace(10.),
-                p.soft,
-            );
-        }
         let at = if create {
             input.center().y
         } else {
@@ -198,7 +195,16 @@ impl Lobby {
         );
         let enter =
             active && create && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if !submit(ui, area, label, title).clicked() && !enter {
+        let value = if create { &self.name } else { &self.invite };
+        let empty = value.trim().is_empty();
+        let clicked = submit(ui, area, label, title, !empty).clicked();
+        if empty {
+            if enter {
+                response.request_focus();
+            }
+            return None;
+        }
+        if !(clicked || enter) {
             return None;
         }
         if create {
@@ -235,24 +241,40 @@ impl Lobby {
                 TextEdit::multiline(&mut self.invite)
                     .desired_rows(2)
                     .char_limit(512),
-                lang.t(
-                    "粘贴房间成员发送的邀请链接",
-                    "Paste the invite link from a room member",
-                ),
+                lang.t("粘贴邀请链接或邀请码", "Paste an invite link or code"),
             )
         };
         let font = FontId::proportional(15.);
         let edit = edit
             .id(id)
             .hint_text(RichText::new(hint).font(font.clone()).color(p.faint))
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 14)))
             .font(font)
-            .min_size(rect.size())
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 0)))
             .desired_width(rect.width());
-        let r = ui.place(rect, edit);
+        let r = if create {
+            ui.place(rect, edit.min_size(rect.size()))
+        } else {
+            // 长邀请可以换行，滚动范围限制在输入框内，给下方的提示留出空间。
+            let inner = rect.shrink2(vec2(0., 14.));
+            let mut field = ui.new_child(UiBuilder::new().max_rect(inner));
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(inner.height())
+                .auto_shrink([false, false])
+                .show(&mut field, |ui| ui.add(edit.min_size(inner.size())))
+                .inner
+        };
+        if r.changed() {
+            self.invalid_input = false;
+        }
+        self.input_hint(ui, lang, rect, focused, r.hovered());
+        r
+    }
+
+    fn input_hint(&self, ui: &Ui, lang: Text, rect: Rect, focused: bool, hovered: bool) {
+        let p = colors(ui);
         let alpha = if focused {
             0.72
-        } else if r.hovered() {
+        } else if hovered {
             0.38
         } else {
             0.2
@@ -260,9 +282,41 @@ impl Lobby {
         ui.painter().hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            p.hairline(p.accent.gamma_multiply(alpha)),
+            p.hairline(if self.invalid_input {
+                p.danger
+            } else {
+                p.accent.gamma_multiply(alpha)
+            }),
         );
-        r
+        let start = rect.left_bottom() + vec2(12., 16.);
+        if self.invalid_input {
+            let reason = if self.page == Page::Create {
+                lang.t(
+                    "房间名最多 64 个字符",
+                    "Use up to 64 characters for the room name",
+                )
+            } else {
+                lang.t(
+                    "邀请无效，请检查链接或邀请码是否完整",
+                    "Invalid invite. Check the full link or code.",
+                )
+            };
+            ui.painter().text(
+                start,
+                Align2::LEFT_CENTER,
+                reason,
+                FontId::proportional(12.),
+                p.danger,
+            );
+        } else if self.page == Page::Join {
+            ui.painter().text(
+                start,
+                Align2::LEFT_CENTER,
+                "bork://join/…",
+                FontId::monospace(11.),
+                p.soft,
+            );
+        }
     }
 }
 
@@ -274,26 +328,29 @@ fn measure(ui: &Ui, label: &str, size: f32, spacing: f32) -> f32 {
         + label.chars().count() as f32 * spacing
 }
 
-fn submit(ui: &mut Ui, rect: Rect, label: &str, title: &str) -> egui::Response {
+fn submit(ui: &mut Ui, rect: Rect, label: &str, title: &str, enabled: bool) -> egui::Response {
     let p = colors(ui);
-    let r = ui.interact(rect, ui.scope_id().with("enter"), Sense::click());
-    accessible(ui, &r, title);
+    let mut line = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    if !enabled {
+        line.disable();
+    }
+    let r = line.interact(rect, ui.scope_id().with("enter"), Sense::click());
+    accessible(&line, &r, title);
     let over = r.hovered() || r.has_focus();
     let color = if over { p.strong } else { p.emphasized };
     let text = RichText::new(label)
         .font(bold(12.))
         .extra_letter_spacing(0.6)
         .color(color);
-    let mut line = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
     line.add_space(8.);
     line.add(egui::Label::new(text).selectable(false).extend());
     let dx = ui.ctx().animate_bool(r.id, over) * 2.;
     Icon::Forward.paint(
-        ui.painter(),
+        line.painter(),
         rect.right_center() + vec2(dx - 11., 0.),
         14.,
         color,

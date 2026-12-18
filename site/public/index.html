@@ -8,10 +8,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Bork — Voice chat for gaming</title>
   <link rel="icon" href="./appicon.ico">
-  <link rel="stylesheet" href="./style.css?ios">
+  <link rel="stylesheet" href="./style.css?mirrors">
   <script defer src="./messages.js?ios"></script>
-  <script defer src="./release.js?ios"></script>
-  <script defer src="./site.js?ios"></script>
+  <script defer src="./release.js?mirrors"></script>
+  <script defer src="./site.js?mirrors"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -64,6 +64,7 @@
           </button>
         </div>
         <div class="meta" id="status"></div>
+        <div class="mirrors" id="primaryMirrors"></div>
         <noscript>
           <div class="actions"><!-- download-links --></div>
           <details>
@@ -121,6 +122,7 @@
     </div>
     <code hidden>chmod +x bork-linux-x86_64<br>./bork-linux-x86_64</code>
     <a class="primary" id="download" hidden><svg aria-hidden="true"><use href="#down"/></svg><span></span></a>
+    <div class="mirrors" id="guideMirrors"></div>
   </dialog>
 </body>
 </html>

@@ -19,7 +19,7 @@ Go 和 Rust 的公告逻辑都只选前四个公网端点，其中 IPv6 最多�
 
 - `connectivity` 覆盖公网候选发布、会合、直连探测和故障恢复。
 - `session-protocol` 补充已认证会话发现新来源的路径校验规则。
-- `diagnostics` 在可复制报告里汇总公网映射、出口和公告结果。
+- `diagnostics` 在诊断报告里汇总公网映射、出口和公告结果。
 
 ## Impact
 

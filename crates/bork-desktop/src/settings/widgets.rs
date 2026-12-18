@@ -3,8 +3,9 @@ use crate::{
     style::{Text, bold, colors, truncated},
 };
 use bork_engine::Theme;
+use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    self, Align, Align2, FontId, Layout, Rect, Response, Sense, StrokeKind, Ui, vec2,
+    self, Align, Align2, FontId, Layout, Rect, Response, Sense, StrokeKind, TextFormat, Ui, vec2,
 };
 
 pub fn device(
@@ -13,24 +14,53 @@ pub fn device(
     label: &str,
     options: &[String],
     selected: &mut String,
+    scanned: bool,
     lang: Text,
 ) {
     let system = lang.t("系统默认", "System default");
+    let missing = (!selected.is_empty() && !options.contains(selected)).then(|| selected.clone());
+    let warning = if !scanned {
+        None
+    } else if options.is_empty() {
+        Some(
+            lang.t(
+                &format!("未检测到{label}"),
+                &format!("{label} not detected"),
+            )
+            .to_owned(),
+        )
+    } else if missing.is_some() {
+        Some(lang.t("所选设备不可用", "Selection unavailable").to_owned())
+    } else {
+        None
+    };
     ui.add_space(14.);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.;
         let (rect, _) = ui.allocate_exact_size(vec2(20., 38.), Sense::hover());
-        icon.paint(ui.painter(), rect.center(), 18., colors(ui).muted);
+        let p = colors(ui);
+        let ink = if warning.is_some() {
+            p.warning
+        } else {
+            p.muted
+        };
+        icon.paint(ui.painter(), rect.center(), 18., ink);
         let mut entries = vec![(String::new(), system)];
         entries.extend(options.iter().map(|s| (s.clone(), s.as_str())));
-        if !selected.is_empty() && !options.contains(selected) {
-            entries.push((selected.clone(), lang.t("设备不可用", "Device unavailable")));
+        if let Some(name) = &missing {
+            entries.push((name.clone(), name));
         }
-        select(ui, label, selected, &entries);
+        select(ui, label, selected, &entries, warning.as_deref());
     });
 }
 
-pub fn select<T: Clone + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, items: &[(T, &str)]) {
+pub fn select<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    items: &[(T, &str)],
+    warning: Option<&str>,
+) {
     let name = items
         .iter()
         .find(|(key, _)| key == value)
@@ -38,7 +68,11 @@ pub fn select<T: Clone + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, ite
     let p = colors(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
     r.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("{label} {name}"))
+        let title = match warning {
+            Some(message) => format!("{label} {name} · {message}"),
+            None => format!("{label} {name}"),
+        };
+        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, title)
     });
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     let popup = egui::Popup::from_toggle_button_response(&r);
@@ -50,13 +84,21 @@ pub fn select<T: Clone + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, ite
     };
     ui.painter()
         .rect(rect, 7, fill, p.hairline(stroke), StrokeKind::Inside);
-    let text = truncated(
-        ui,
-        name,
-        FontId::proportional(12.),
-        p.text,
-        rect.width() - 44.,
-    );
+    let mut width = rect.width() - 44.;
+    if let Some(message) = warning {
+        let status = ui.painter().text(
+            rect.right_center() - vec2(34., 0.),
+            Align2::RIGHT_CENTER,
+            message,
+            FontId::proportional(11.),
+            p.warning,
+        );
+        width -= status.width() + 12.;
+    }
+    let text = truncated(ui, name, FontId::proportional(12.), p.text, width);
+    if text.elided && !popup.is_open() {
+        r.clone().on_hover_text(name);
+    }
     ui.painter().galley(
         rect.left_center() + vec2(11., -text.size().y / 2.),
         text,
@@ -84,8 +126,16 @@ pub fn select<T: Clone + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, ite
             .max_height(230.)
             .show(ui, |ui| {
                 ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                    option_colors(ui);
                     for (key, name) in items {
-                        if ui.selectable_label(value == key, *name).clicked() {
+                        let selected = value == key;
+                        let mut option = egui::Button::selectable(selected, *name)
+                            .corner_radius(5)
+                            .stroke(egui::Stroke::NONE);
+                        if selected {
+                            option = option.right_text(egui::RichText::new("✓").color(p.accent));
+                        }
+                        if ui.add(option).clicked() {
                             *value = key.clone();
                             r.request_focus();
                             ui.close();
@@ -94,6 +144,50 @@ pub fn select<T: Clone + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, ite
                 });
             });
     });
+}
+
+fn option_colors(ui: &mut Ui) {
+    let p = colors(ui);
+    let highlight = p.accent.gamma_multiply(0.10);
+    // egui 默认让选中项沿用文本选区配色。这里只调整下拉列表，保留输入框的选区对比度。
+    let v = ui.visuals_mut();
+    v.selection.bg_fill = highlight;
+    v.selection.stroke.color = p.strong;
+    v.widgets.inactive.fg_stroke.color = p.muted;
+    for state in [&mut v.widgets.hovered, &mut v.widgets.active] {
+        state.weak_bg_fill = highlight;
+        state.fg_stroke.color = p.strong;
+    }
+}
+
+pub fn nickname(ui: &mut Ui, name: &mut String, lang: Text) -> Response {
+    let p = colors(ui);
+    let id = ui.make_persistent_id("nickname");
+    let focused = ui.memory(|m| m.has_focus(id));
+    ui.colored_label(
+        if focused { p.soft } else { p.muted },
+        lang.t("昵称", "Nickname"),
+    );
+    ui.add_space(8.);
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.widgets.inactive.bg_stroke = p.hairline(p.contrast.gamma_multiply(0.10));
+        v.widgets.hovered.bg_stroke = p.hairline(p.accent.gamma_multiply(0.34));
+        v.selection.stroke = p.hairline(p.accent.gamma_multiply(0.62));
+        ui.add(
+            egui::TextEdit::singleline(name)
+                .id(id)
+                .background_color(if focused { p.hover } else { p.surface })
+                .char_limit(32)
+                .desired_width(f32::INFINITY)
+                .min_size(vec2(0., 38.))
+                .align(Align2::LEFT_CENTER)
+                .margin(egui::Margin::symmetric(10, 4))
+                .font(FontId::proportional(12.))
+                .hint_text(lang.t("未设置", "Not set")),
+        )
+    })
+    .inner
 }
 
 pub fn themes(ui: &mut Ui, value: &mut Theme, lang: Text) {
@@ -158,13 +252,19 @@ pub fn themes(ui: &mut Ui, value: &mut Theme, lang: Text) {
 fn option_row(ui: &mut Ui, title: &str, description: &str, first: bool, indent: f32) -> Response {
     let p = colors(ui);
     let width = ui.available_width();
-    let note = ui.painter().layout(
-        description.into(),
-        FontId::proportional(12.),
-        p.muted,
-        width - 106. - indent,
-    );
-    let h = (note.size().y + 37.).max(55.);
+    let mut heading = TextFormat::simple(bold(12.), p.text);
+    heading.coords.push("wght", 600.);
+    heading.line_height = Some(16.);
+    let title = ui
+        .painter()
+        .layout_job(LayoutJob::single_section(title.into(), heading));
+    let mut body = TextFormat::simple(FontId::proportional(12.), p.muted);
+    body.line_height = Some(18.);
+    let mut note = LayoutJob::single_section(description.into(), body);
+    note.wrap.max_width = width - 106. - indent;
+    let note = ui.painter().layout_job(note);
+    let note_offset = title.size().y + 5.;
+    let h = 8. + note_offset + note.size().y + 8.;
     let (rect, r) = ui.allocate_exact_size(vec2(width, h), Sense::click());
     let row = rect.expand2(vec2(8., 0.));
     if !first {
@@ -179,9 +279,9 @@ fn option_row(ui: &mut Ui, title: &str, description: &str, first: bool, indent: 
             .rect_filled(row, 7, p.accent.gamma_multiply(0.035));
     }
     let start = rect.left_top() + vec2(indent, 8.);
+    ui.painter().galley(start, title, p.text);
     ui.painter()
-        .text(start, Align2::LEFT_TOP, title, bold(12.), p.text);
-    ui.painter().galley(start + vec2(0., 21.), note, p.muted);
+        .galley(start + vec2(0., note_offset), note, p.muted);
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

@@ -134,14 +134,13 @@ final class MobileHost: NSObject, Host {
         controller.present(panel, animated: true)
     }
 
-    func doCopyDiagnostics() {
+    func saveDiagnostics() {
+        let version = model.version
         commands.async { [self] in
-            let report = try? client.diagnostics()
+            let report = try? DiagnosticReport("Bork \(version)\n\(client.diagnostics())")
             DispatchQueue.main.async {
-                if let report {
-                    UIPasteboard.general.setItems([["public.utf8-plain-text": report]], options: [.localOnly: true])
-                    self.model.notifyUser(code: "copied")
-                } else { self.model.notifyUser(code: "unavailable") }
+                if let report { self.app.report = report }
+                else { self.model.notifyUser(code: "diagnosticsFailed") }
             }
         }
     }

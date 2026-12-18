@@ -1,3 +1,5 @@
+mod thumbnail;
+
 use super::{ScreenSource, SourceKind};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, RECT},
@@ -33,12 +35,16 @@ pub fn list() -> Vec<ScreenSource> {
         .collect()
 }
 
-unsafe extern "system" fn monitor(handle: HMONITOR, _: HDC, _: *mut RECT, context: LPARAM) -> i32 {
+fn monitor_info(handle: HMONITOR) -> Option<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) } == 0 {
+    (unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) } != 0).then_some(info)
+}
+
+unsafe extern "system" fn monitor(handle: HMONITOR, _: HDC, _: *mut RECT, context: LPARAM) -> i32 {
+    let Some(info) = monitor_info(handle) else {
         return 1;
-    }
+    };
     let r = info.monitorInfo.rcMonitor;
     let name = String::from_utf16_lossy(&info.szDevice);
     let list = unsafe { &mut *(context as *mut Vec<((i32, i32), ScreenSource)>) };

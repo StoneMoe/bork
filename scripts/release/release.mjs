@@ -72,7 +72,7 @@ export function keyHex(key) {
   return Buffer.from(jwk.x, 'base64url').toString('hex')
 }
 
-function describe(path) {
+export function describe(path) {
   const info = lstatSync(path)
   requireThat(info.isFile() && info.size > 0 && info.size <= 256 * 1024 * 1024, '发行物类型或大小错误')
   return { size: info.size, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') }

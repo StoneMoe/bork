@@ -12,7 +12,6 @@ use bork_engine::{Engine, config_dir, init_logging};
 use eframe::egui;
 use std::{
     io::{self, Write},
-    path::PathBuf,
     process::ExitCode,
 };
 
@@ -20,32 +19,29 @@ const VERSION: &str = env!("BORK_VERSION");
 const LOGO: &[u8] = include_bytes!("../../../assets/brand/appicon.png");
 
 fn main() -> ExitCode {
-    let args = std::env::args_os().skip(1);
-    #[cfg(windows)]
-    if args.len() != 0 {
-        // Windows 的 GUI 程序默认没有终端。仅带参数启动时尝试复用父进程的控制台。
-        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    }
-    let mut log = false;
-    for arg in args {
+    if let Some(arg) = std::env::args_os().nth(1) {
+        #[cfg(windows)]
+        {
+            // Windows 的 GUI 程序默认没有终端。仅带参数启动时尝试复用父进程的控制台。
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        }
         match arg.to_str() {
             Some("--version") => {
                 let _ = writeln!(io::stdout(), "bork {VERSION}");
                 return ExitCode::SUCCESS;
             }
-            Some("--log-file") => log = true,
             Some("--help" | "-h") => {
-                let _ = writeln!(io::stdout(), "bork [--log-file] [--version]");
+                let _ = writeln!(io::stdout(), "bork [--version]");
                 return ExitCode::SUCCESS;
             }
             _ => {
-                let _ = writeln!(io::stderr(), "bork [--log-file] [--version]");
+                let _ = writeln!(io::stderr(), "bork [--version]");
                 return ExitCode::from(2);
             }
         }
     }
-    match launch(log) {
+    match launch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Bork 启动失败 {e}");
@@ -59,39 +55,17 @@ fn main() -> ExitCode {
     }
 }
 
-struct Host {
-    engine: Engine,
-    logs: Option<PathBuf>,
-    warning: Option<String>,
-}
-
-fn open(log: bool) -> Result<Host, Box<dyn std::error::Error>> {
+fn open_engine() -> Result<Engine, bork_engine::Error> {
     #[cfg(feature = "screenshots")]
     if std::env::var_os("BORK_PREVIEW").is_some() {
-        return Ok(Host {
-            engine: Engine::new(bork_engine::NetworkConfig::loopback())?,
-            logs: log
-                .then(config_dir)
-                .transpose()?
-                .map(|dir| dir.join("logs")),
-            warning: None,
-        });
+        return Engine::new(bork_engine::NetworkConfig::loopback());
     }
-    let base = config_dir()?;
-    let (logs, warning) = match init_logging(&base, log) {
-        Ok(path) => (path, None),
-        Err(_) => (None, Some("无法写入日志。仍可以复制诊断报告。".into())),
-    };
-    tracing::info!(version = VERSION, "启动 Bork");
-    Ok(Host {
-        engine: Engine::open(&base)?,
-        logs,
-        warning,
-    })
+    Engine::open(&config_dir()?)
 }
 
-fn launch(log: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let host = open(log)?;
+fn launch() -> Result<(), Box<dyn std::error::Error>> {
+    init_logging();
+    let engine = open_engine()?;
     let icon = eframe::icon_data::from_png_bytes(LOGO)?;
     let viewport = egui::ViewportBuilder::default()
         .with_title("Bork")
@@ -108,7 +82,7 @@ fn launch(log: bool) -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "Bork",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, host)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, engine)))),
     )?;
     Ok(())
 }

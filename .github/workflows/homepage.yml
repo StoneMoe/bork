@@ -28,6 +28,7 @@ jobs:
       (github.workflow_ref == 'StoneMoe/bork/.github/workflows/homepage.yml@refs/heads/main' ||
        github.workflow_ref == 'StoneMoe/bork/.github/workflows/release.yml@refs/heads/main')
     runs-on: ubuntu-24.04
+    environment: bork-homepage
     timeout-minutes: 10
     permissions:
       contents: read
@@ -42,12 +43,17 @@ jobs:
             site
             assets/brand
             scripts/release
-      - name: 校验发布签名并生成主页
+      - name: 校验发布签名、同步备用下载并生成主页
         env:
           GH_TOKEN: ${{ github.token }}
           BORK_UPDATE_KEY: ${{ vars.BORK_UPDATE_KEY }}
           BORK_VERSION: ${{ inputs.version }}
-        run: node site/build.mjs --latest
+          # Runner 会在执行脚本前打印步骤环境，部署标识也需要由 Secrets 遮蔽。
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node site/build.mjs --sync
       - name: 上传主页静态文件
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

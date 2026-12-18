@@ -57,7 +57,7 @@
 | 提议、确认和校验 | [文件传输](openspec/specs/file-transfer/spec.md) |
 | 采集、播放与恢复 | [屏幕共享](openspec/specs/screen-sharing/spec.md) |
 | 发布形式、平台和语言 | [客户端交付](openspec/specs/client-delivery/spec.md) |
-| 按次日志和报告隐私 | [诊断](openspec/specs/diagnostics/spec.md) |
+| 内存日志、报告导出和隐私 | [诊断](openspec/specs/diagnostics/spec.md) |
 
 1. 改行为前，先读受影响的规格及相关变更。新变更用 `openspec new change <name>`，在提案中列出新增和修改的能力。
 2. 在变更目录编写增量规格、设计和任务。修改已有需求时写明完整的新要求，保留仍适用的场景。实现细节和备选方案放在设计里。
@@ -92,7 +92,7 @@ openspec validate --all --strict
 | [bork-desktop](crates/bork-desktop/) | egui、eframe、wgpu 桌面应用及视频解码显示。 |
 | [bork-ffi](crates/bork-ffi/) | 移动宿主的 UniFFI 接口及绑定生成器。 |
 | [mobile](mobile/) | Kotlin Multiplatform 共享模型与平台宿主。Android 使用 Compose 和 Material 3，iOS 使用 SwiftUI 和 UIKit。 |
-| [site](site/) | Bork 静态主页。部署时核对签名清单和附件信息，安装包通过 GitHub Releases 直链下载。 |
+| [site](site/) | Bork 静态主页。部署时核对签名清单和附件信息，默认通过 GitHub Releases 直链下载。 |
 | [packaging](packaging/) 和 [scripts](scripts/) | 各平台清单、构建脚本和打包检查。图标源文件在 [assets/brand](assets/brand/)。 |
 | [tracker](tracker/) | 独立的 Tracker 服务，客户端构建无需安装它的依赖。 |
 
@@ -116,7 +116,6 @@ cargo fmt --all --check
 - Linux 的最低 glibc 版本取决于构建环境。要兼容较旧的发行版，使用对应的系统库构建，并用 `readelf --version-info` 检查产物。本次 x86_64 验证包需要 glibc 2.35 或更高版本。
 - macOS 的 `make package-mac` 生成 `Bork.app`，默认使用临时签名。指定 `CODESIGN_IDENTITY` 可更换签名身份。签名与公证分开处理。
 - `--version` 输出版本。Windows 版是图形程序。在 PowerShell 脚本中用 `$version = .\build\bin\bork.exe --version | Out-String` 等待输出，直接赋值可能提前返回。
-- `--log-file` 仅在本次运行中启用文件日志。默认只向标准错误输出日志，不创建日志目录、文件或锁。
 - 无窗口示例在本机回环地址加入同一房间。互通测试使用 [Go 基线生成的邀请和握手报文](crates/bork-core/tests/go_interop.rs)。硬件测试和需要局域网权限的测试按需单独运行。
 
 ### 移动端
@@ -161,7 +160,8 @@ network:
 - 对 Tracker 返回的 IPv4 地址，客户端优先探测原端口。每条有效地址最多尝试三轮相邻端口预测，重复公告保留已用轮数。客户端每两秒最多尝试一轮，诊断显示尝试轮数和进入低优先级队列的包数。
 - 如果自动端口映射和 UDP 打洞都失败，可将 `udp_listen` 改为固定端口（例如 `'[::]:40000'`），并在路由器上手动转发同一个 UDP 端口。在运营商共享出口下，仅转发家用路由器的端口可能仍无法入站。可尝试可入站的 IPv6、更换网络，或让能同时直连双方的成员加入房间。
 - 默认 Tracker 可看到派生的 tracker hash、派生的 20 字节 tracker `peer_id`、候选地址和源地址，但无法获取 `RoomSeed`、房间状态或媒体明文；tracker `peer_id` 由本次入房的 `PeerID` 派生。
-- “设置 → 诊断”始终可以复制诊断报告。成功启用文件日志后，还可打开日志目录。报告包含本机和远端的 IP 地址，省略邀请、房间密钥、Tracker 路径和查询参数以及本机日志路径。启用后，Windows 日志位于 `%LocalAppData%\bork\logs\bork.log`，达到 4 MiB 后轮转并保留一份旧日志。
+- 运行日志只保存在本次进程的内存中，[队列](crates/bork-engine/src/logging.rs)满时淘汰最旧的记录。需要排查问题时，在退出前使用“设置 → 诊断 → 另存为…”保存 UTF-8 文本报告。离房后仍可导出近期日志。
+- 报告包含当前连接状态和近期日志，可能含本机和其他成员的 IP 地址。请仅与可信的人分享。不要记录邀请、房间密钥、Tracker 路径和查询参数或本机文件路径。
 
 ### 名词表
 

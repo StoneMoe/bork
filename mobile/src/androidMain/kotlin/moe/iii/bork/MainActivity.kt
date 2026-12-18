@@ -27,6 +27,9 @@ class MainActivity : ComponentActivity() {
     internal val chooseOutput = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
         if (app.ready) app.documents.receive(it)
     }
+    internal val createReport = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) {
+        if (app.ready) app.documents.writeDiagnostics(it)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

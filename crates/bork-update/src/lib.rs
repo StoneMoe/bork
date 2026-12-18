@@ -115,7 +115,7 @@ impl Updater {
     }
 
     pub fn check(&self) {
-        {
+        let previous = {
             let mut status = self.0.status.lock().unwrap();
             if matches!(
                 status.phase,
@@ -126,16 +126,11 @@ impl Updater {
             status.phase = Phase::Checking;
             status.received = 0;
             status.checked = Some(Instant::now());
-        }
-        self.run(Phase::CheckFailed, |shared| {
-            let release = transport::check(&shared.channel)?;
+            status.release.as_ref().and_then(|r| stable(&r.version))
+        };
+        self.run(Phase::CheckFailed, move |shared| {
+            let release = transport::check(&shared.channel, previous)?;
             let mut status = shared.status.lock().unwrap();
-            // 已看过的新版也作为本次运行的下限，避免被旧的合法清单替换。
-            if let Some(previous) = &status.release
-                && release.as_ref().and_then(|r| stable(&r.version)) < stable(&previous.version)
-            {
-                return Err(());
-            }
             status.phase = if release.is_some() {
                 Phase::Available
             } else {

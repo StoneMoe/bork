@@ -60,7 +60,8 @@ impl Person<'_> {
         let speaking = self.speaking && !self.state.muted;
         let p = colors(ui);
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 58.), Sense::hover());
-        let galley = style::truncated(ui, &name, bold(13.), p.strong, rect.width() - 180.);
+        let label = RichText::new(&name).variation("wght", 620.);
+        let galley = style::truncated(ui, label, bold(13.), p.strong, rect.width() - 180.);
         let at = rect.left_center() + vec2(11., 0.);
         let bounds = Rect::from_min_size(at - vec2(0., galley.size().y / 2.), galley.size());
         let r = ui.interact(
@@ -117,10 +118,13 @@ impl Person<'_> {
             );
         }
         ui.painter().galley(bounds.min, galley, p.strong);
-        self.icons(ui, bounds.right_center() + vec2(13., 0.));
+        self.icons(ui, bounds.right_center() + vec2(13., 0.), lang);
         self.connection(ui, rect.right_center() - vec2(11., 0.), lang);
         let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let popup = egui::Popup::from_toggle_button_response(&r);
+        let popup = egui::Popup::from_toggle_button_response(&r)
+            .gap(7.)
+            .frame(style::popup_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(16, 11)))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         if r.hovered() || r.has_focus() || popup.is_open() {
             ui.painter()
                 .hline(bounds.x_range(), bounds.bottom(), p.hairline(p.accent));
@@ -128,19 +132,38 @@ impl Person<'_> {
         popup.show(|ui| self.details(ui, room, lang, &name));
     }
 
-    fn icons(&self, ui: &Ui, mut at: egui::Pos2) {
-        for (icon, visible) in [
-            (Icon::Mic, self.state.muted),
-            (Icon::Silent, self.state.playback_muted),
+    fn icons(&self, ui: &Ui, mut at: egui::Pos2, lang: Text) {
+        let p = colors(ui);
+        for (icon, visible, hint) in [
+            (
+                Icon::Mic,
+                self.state.muted,
+                lang.t("麦克风已静音", "Microphone muted"),
+            ),
+            (
+                Icon::Silent,
+                self.state.playback_muted,
+                lang.t("扬声器已静音", "Speaker muted"),
+            ),
+            (
+                Icon::Share,
+                self.sharing,
+                lang.t("正在分享屏幕", "Sharing screen"),
+            ),
         ] {
-            if visible {
-                icon.paint(ui.painter(), at, 14., colors(ui).danger);
-                slash(ui, at, 14.);
-                at.x += 20.;
+            if !visible {
+                continue;
             }
-        }
-        if self.sharing {
-            Icon::Share.paint(ui.painter(), at, 14., colors(ui).accent);
+            if matches!(icon, Icon::Share) {
+                icon.paint(ui.painter(), at, 14., p.accent);
+            } else {
+                icon.paint(ui.painter(), at, 14., p.danger);
+                slash(ui, at, 14.);
+            }
+            let bounds = Rect::from_center_size(at, vec2(18., 18.));
+            ui.interact(bounds, ui.scope_id().with(hint), Sense::hover())
+                .on_hover_text(hint);
+            at.x += 20.;
         }
     }
 
@@ -181,10 +204,51 @@ impl Person<'_> {
     }
 
     fn details(&self, ui: &mut Ui, room: &RoomSnapshot, lang: Text, name: &str) {
-        ui.set_width(330.);
-        ui.strong(name);
-        ui.label(self.status(lang));
-        ui.separator();
+        let p = colors(ui);
+        ui.set_width(320.);
+        ui.spacing_mut().item_spacing.y = 0.;
+        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
+        avatar(ui, header.left_center() + vec2(19., 0.), name, 19.);
+        let at = header.left_center() + vec2(50., 0.);
+        let title = style::truncated(ui, name, bold(14.), p.strong, header.width() - 110.);
+        let bounds = Rect::from_min_size(at - vec2(0., 19.), title.size());
+        ui.place(bounds, egui::Label::new(title).selectable(true));
+        self.icons(ui, bounds.right_center() + vec2(13., 0.), lang);
+        ui.painter().text(
+            at + vec2(0., 10.),
+            Align2::LEFT_CENTER,
+            self.status(lang),
+            FontId::proportional(11.),
+            p.muted,
+        );
+        ui.add_space(8.);
+        ui.painter()
+            .hline(header.x_range(), ui.cursor().top(), p.border);
+        ui.add_space(7.);
+        egui::Grid::new("member-details")
+            .num_columns(2)
+            .min_row_height(29.)
+            .max_col_width(224.)
+            .spacing(vec2(14., 0.))
+            .show(ui, |ui| self.connection_details(ui, room, lang));
+    }
+
+    fn connection_details(&self, ui: &mut Ui, room: &RoomSnapshot, lang: Text) {
+        match self.remote.map(|m| m.path) {
+            None => info(
+                ui,
+                lang.t("监听地址", "Listening address"),
+                &room.listen.to_string(),
+            ),
+            Some(ConnectionPath::Direct(address)) => info(
+                ui,
+                lang.t("远端地址", "Remote address"),
+                &address.to_string(),
+            ),
+            Some(ConnectionPath::Bridge { via, .. }) => {
+                info(ui, lang.t("下一跳", "Next hop"), &via.to_string())
+            }
+        }
         info(ui, "Peer ID", &self.id.to_string());
         if let Some(remote) = self.remote {
             let session = remote
@@ -192,34 +256,22 @@ impl Person<'_> {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
-            info(ui, "Session", &session);
-            match remote.path {
-                ConnectionPath::Direct(address) => info(
-                    ui,
-                    lang.t("远端地址", "Remote address"),
-                    &address.to_string(),
-                ),
-                ConnectionPath::Bridge { via, .. } => {
-                    info(ui, lang.t("下一跳", "Next hop"), &via.to_string())
-                }
-            }
-        } else {
-            info(
-                ui,
-                lang.t("监听地址", "Listening address"),
-                &room.listen.to_string(),
-            );
-        }
-        if self.state.muted {
-            ui.weak(lang.t("麦克风已静音", "Microphone muted"));
-        }
-        if self.state.playback_muted {
-            ui.weak(lang.t("扬声器已静音", "Speaker muted"));
-        }
-        if self.sharing {
-            ui.weak(lang.t("正在分享屏幕", "Sharing screen"));
+            info(ui, "Session ID", &session);
         }
     }
+}
+
+pub(super) fn avatar(ui: &Ui, at: egui::Pos2, name: &str, radius: f32) {
+    let p = colors(ui);
+    ui.painter()
+        .circle_filled(at, radius, p.accent.gamma_multiply(0.12));
+    ui.painter().text(
+        at,
+        Align2::CENTER_CENTER,
+        name.chars().next().unwrap_or_default(),
+        bold(radius - 2.),
+        p.soft,
+    );
 }
 
 pub(super) fn connection_status(peer: &bork_engine::Member, lang: Text) -> String {
@@ -235,12 +287,20 @@ pub(super) fn connection_status(peer: &bork_engine::Member, lang: Text) -> Strin
 }
 
 fn info(ui: &mut Ui, label: &str, value: &str) {
-    ui.small(label);
+    let p = colors(ui);
+    ui.label(RichText::new(label).size(11.).color(p.muted));
     ui.add(
-        egui::Label::new(RichText::new(value).monospace())
-            .selectable(true)
-            .wrap(),
+        egui::Label::new(
+            RichText::new(value)
+                .monospace()
+                .size(11.)
+                .variation("wght", 400.)
+                .color(p.text),
+        )
+        .selectable(true)
+        .wrap(),
     );
+    ui.end_row();
 }
 
 pub(super) fn slash(ui: &Ui, center: egui::Pos2, size: f32) {
@@ -297,8 +357,25 @@ fn waiting(ui: &mut Ui, lang: Text, stage: Stage) {
         ),
     };
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.;
         ui.add_space(11.);
-        ui.label(RichText::new(title).font(bold(12.)).color(colors(ui).text));
-        ui.label(RichText::new(detail).size(11.).color(colors(ui).muted));
+        let phase = ui.input(|i| i.time) * std::f64::consts::TAU / 2.4;
+        let opacity = egui::lerp(0.58..=1., (1. + phase.cos() as f32) * 0.5);
+        let heading = ui.label(
+            RichText::new(title)
+                .font(bold(12.))
+                .variation("wght", 580.)
+                .color(colors(ui).text.gamma_multiply(opacity)),
+        );
+        // 仅在等待标题可见时低频刷新，避免空房间按显示器刷新率重绘。
+        if ui.is_rect_visible(heading.rect) && !crate::app::hidden(ui.ctx()) {
+            ui.ctx().request_repaint_after_secs(0.1);
+        }
+        ui.label(
+            RichText::new(detail)
+                .size(11.)
+                .line_height(Some(16.))
+                .color(colors(ui).muted),
+        );
     });
 }

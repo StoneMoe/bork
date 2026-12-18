@@ -38,7 +38,19 @@ impl Diagnostics {
         }
     }
 
+    /// 只在导出时读取日志，诊断页的定期刷新只需网络快照。
     pub fn report(&self) -> String {
+        let mut report = format!(
+            "{} {}\n{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.connection_report()
+        );
+        crate::logging::append_to(&mut report);
+        report
+    }
+
+    fn connection_report(&self) -> String {
         let Some(listen) = self.listen else {
             return "Offline".into();
         };

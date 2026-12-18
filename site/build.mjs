@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { checkManifest, directDownloads, iosPackage, repo } from '../scripts/release/release.mjs'
+import { syncMirrors } from './mirrors.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const build = join(root, 'build')
@@ -26,11 +27,12 @@ function latestTag() {
   return release.tagName
 }
 
-function latestRelease() {
+async function latestRelease() {
   const tag = latestTag()
   if (!tag) return null
   const version = tag.slice(1)
-  const envelope = JSON.parse(gh('download', tag, '--pattern', 'bork-update.json', '--output', '-'))
+  const manifest = gh('download', tag, '--pattern', 'bork-update.json', '--output', '-')
+  const envelope = JSON.parse(manifest)
   const signed = checkManifest(envelope, version, process.env.BORK_UPDATE_KEY)
   const published = JSON.parse(gh('view', tag, '--json', 'assets')).assets
   const assets = {}
@@ -41,8 +43,9 @@ function latestRelease() {
     if (!asset || asset.size !== signed[name]?.size || asset.digest !== 'sha256:' + signed[name].sha256) {
       throw new Error('GitHub 附件与签名清单不匹配 ' + name)
     }
-    assets[name] = { size: asset.size, url: releases + '/latest/download/' + name }
+    assets[name] = { size: asset.size, url: releases + '/latest/download/' + name, mirrors: [] }
   }
+  if (mode === '--sync') await syncMirrors(temp, tag, assets, signed, manifest)
   return { version, assets }
 }
 
@@ -52,27 +55,33 @@ function rejectLinks(path) {
   return true
 }
 
+function downloadLinks(asset, file, label = file) {
+  const mirrors = asset.mirrors.map(({ name, url }) =>
+    `<a href="${url}" aria-label="${name} · ${file}">${name}</a>`)
+  return '<div><a href="' + asset.url + '">' + label + '</a><div class="mirrors">' + mirrors.join(' · ') + '</div></div>'
+}
+
 function copyPublic(site, release) {
   cpSync(join(import.meta.dirname, 'public'), site, { recursive: true, filter: rejectLinks })
   const index = join(site, 'index.html')
   const links = Object.entries(release?.assets ?? {})
     .filter(([name]) => name !== iosPackage)
-    .map(([name, asset]) => '<a href="' + asset.url + '">' + name + '</a>')
+    .map(([name, asset]) => downloadLinks(asset, name))
   const ipa = release?.assets[iosPackage]
   writeFileSync(index, readFileSync(index, 'utf8')
     .replace('<!-- download-links -->', links.join(' '))
-    .replace('<!-- ipa -->', ipa ? '<a href="' + ipa.url + '">Download unsigned IPA</a>' : 'No IPA is available yet.'))
+    .replace('<!-- ipa -->', ipa ? downloadLinks(ipa, iosPackage, 'Download unsigned IPA') : 'No IPA is available yet.'))
   const brand = join(root, 'assets/brand')
   cpSync(join(brand, 'appicon.ico'), join(site, 'appicon.ico'), { filter: rejectLinks })
 }
 
 const [mode] = process.argv.slice(2)
-if (mode && mode !== '--latest') throw new Error('用法：node site/build.mjs [--latest]')
+if (mode && !['--latest', '--sync'].includes(mode)) throw new Error('用法：node site/build.mjs [--latest|--sync]')
 mkdirSync(build, { recursive: true })
 const temp = mkdtempSync(join(build, 'homepage-'))
 try {
   const site = join(temp, 'site')
-  const release = mode ? latestRelease() : null
+  const release = mode ? await latestRelease() : null
   copyPublic(site, release)
   writeFileSync(join(site, 'release.js'), 'window.borkRelease = ' + JSON.stringify(release) + ';\n')
   rmSync(output, { recursive: true, force: true })

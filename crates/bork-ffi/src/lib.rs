@@ -64,6 +64,7 @@ pub struct Client {
 impl Client {
     #[uniffi::constructor]
     pub fn new(directory: String, system_language: String) -> Result<Arc<Self>, ClientError> {
+        bork_engine::init_logging();
         let engine = Engine::open(Path::new(&directory)).map_err(|_| ClientError::Open)?;
         engine
             .execute(Command::SystemLanguage(system_language))
