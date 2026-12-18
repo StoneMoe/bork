@@ -1,21 +1,16 @@
-import { execFileSync } from 'node:child_process'
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { checkManifest, directDownloads, iosPackage, repo } from '../scripts/release/release.mjs'
-import { syncMirrors } from './mirrors.mjs'
+import { ghRelease, syncMirrors } from './mirrors.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const build = join(root, 'build')
 const output = join(build, 'site')
 const releases = 'https://github.com/' + repo + '/releases'
 
-function gh(...args) {
-  return execFileSync('gh', ['release', ...args, '--repo', repo], { encoding: 'utf8' })
-}
-
 function latestTag() {
   // 只有查询成功且没有正式版时才显示未发布。接口错误或刚发布的版本尚不可见时保留线上站点。
-  const releases = JSON.parse(gh('list', '--limit', '1', '--exclude-drafts', '--exclude-pre-releases',
+  const releases = JSON.parse(ghRelease('list', '--limit', '1', '--exclude-drafts', '--exclude-pre-releases',
     '--json', 'tagName,isLatest,isImmutable'))
   const expected = process.env.BORK_VERSION
   if (!expected && releases.length === 0) return null
@@ -31,10 +26,10 @@ async function latestRelease() {
   const tag = latestTag()
   if (!tag) return null
   const version = tag.slice(1)
-  const manifest = gh('download', tag, '--pattern', 'bork-update.json', '--output', '-')
+  const manifest = ghRelease('download', tag, '--pattern', 'bork-update.json', '--output', '-')
   const envelope = JSON.parse(manifest)
   const signed = checkManifest(envelope, version, process.env.BORK_UPDATE_KEY)
-  const published = JSON.parse(gh('view', tag, '--json', 'assets')).assets
+  const published = JSON.parse(ghRelease('view', tag, '--json', 'assets')).assets
   const assets = {}
   for (const name of [...Object.keys(directDownloads), iosPackage]) {
     const asset = published.find(item => item.name === name)

@@ -6,6 +6,15 @@ on:
       version:
         type: string
         required: true
+    secrets:
+      R2_ACCOUNT_ID:
+        required: true
+      R2_BUCKET:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
   workflow_dispatch:
 
 concurrency:
@@ -33,16 +42,25 @@ jobs:
     permissions:
       contents: read
     steps:
-      # 排队或重跑时都读取当前站点与最新正式版。
-      - name: 检出 main 上最新的站点源码和发布脚本
+      - name: 检出触发本次部署的站点源码和发布脚本
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
             site
             assets/brand
             scripts/release
+      # 同步镜像和部署 Pages 可能分别排队。旧任务不能覆盖新提交的部署。
+      - &check_main
+        name: 确认 main 仍指向本次提交
+        shell: bash
+        run: |
+          main_sha=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::main 已更新，请从最新的 main 重新发起「部署主页」。"
+            exit 1
+          fi
       - name: 校验发布签名、同步备用下载并生成主页
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,6 +91,7 @@ jobs:
       pages: write
       id-token: write
     steps:
+      - *check_main
       - name: 将主页部署到 GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

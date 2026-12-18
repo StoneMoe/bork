@@ -181,3 +181,9 @@ jobs:
     uses: ./.github/workflows/homepage.yml
     with:
       version: ${{ needs.plan.outputs.version }}
+    # R2 密钥保存在 bork-homepage 环境。调用方仍须按名称传递，否则主页作业读到的是空值。
+    secrets:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

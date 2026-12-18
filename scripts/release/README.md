@@ -49,6 +49,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 | `bork-android` | 只在 APK 签名步骤提供 `BORK_ANDROID_KEYSTORE`、`BORK_ANDROID_PASSWORD`。 |
 | `bork-release` | 只在清单签名步骤提供 `BORK_UPDATE_PRIVATE_KEY`。 |
 | `bork-publish` | 发布作业仅使用一次运行有效的 GitHub 令牌，拥有仓库内容写权限，不接触签名私钥。 |
+| `bork-homepage` | `R2_ACCOUNT_ID` 和 `R2_BUCKET` 指定镜像存储桶。`R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY` 用于上传安装包和更新清单。两个镜像共用同一个存储桶，只停用其中一个时仍需保留上传凭据。 |
 
 配置脚本要求两个签名环境都只由所有者审批。仓库级 Actions 策略和分支规则在 GitHub 仓库设置中独立维护。
 
@@ -57,6 +58,8 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 [主页部署工作流](../../.github/workflows/homepage.yml)将网页部署到 [bork.iii.moe](https://bork.iii.moe/)。GitHub Pages 已强制使用 HTTPS，默认地址 [stonemoe.github.io/bork/](https://stonemoe.github.io/bork/) 会跳转到该域名。`github-pages` 环境只允许 `main` 分支部署。尚无正式版时只展示平台信息和安装说明。
 
 正式发布完成后，发布工作流会调用主页部署工作流。单独修改站点时，合入 `main` 后由所有者手动运行「部署主页」，或等待下次发布。推送和 PR 都不会自动部署。
+
+主页工作流固定使用触发部署时的提交。同步镜像和部署 Pages 前，工作流都会检查 `main` 是否仍指向该提交。如果 `main` 已更新，工作流会停止。请从最新的 `main` 重新发起「部署主页」。重跑旧任务仍会使用原提交。
 
 构建作业读取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个直装包和 IPA 的大小和摘要。旧版的清单和附件都没有 IPA 时，站点仍显示 iOS 安装指南，隐藏 IPA 下载按钮。Pages 只托管网页资源。
 

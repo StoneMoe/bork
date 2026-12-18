@@ -5,19 +5,28 @@ import { join } from 'node:path'
 import { describe, repo } from '../scripts/release/release.mjs'
 import sources from '../scripts/release/mirrors.json' with { type: 'json' }
 
+// 两个 CLI 各自只接收需要的凭据。本地预览还要让 gh 找到用户的登录配置。
+export function ghRelease(...args) {
+  const { PATH, HOME, APPDATA, XDG_CONFIG_HOME, GH_CONFIG_DIR, GH_TOKEN, GITHUB_TOKEN } = process.env
+  return execFileSync('gh', ['release', ...args, '--repo', repo], {
+    env: { PATH, HOME, APPDATA, XDG_CONFIG_HOME, GH_CONFIG_DIR, GH_TOKEN: GH_TOKEN || GITHUB_TOKEN },
+    encoding: 'utf8',
+    timeout: 120_000,
+  })
+}
+
 function put(path, key, ...headers) {
-  const { R2_ACCOUNT_ID, R2_BUCKET } = process.env
+  const { PATH, R2_ACCOUNT_ID, R2_BUCKET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY } = process.env
   // 公开的 Actions 日志不输出含存储桶和账户信息的命令及错误原文。
   execFileSync('aws', ['s3api', 'put-object', '--region', 'auto',
     '--endpoint-url', 'https://' + R2_ACCOUNT_ID + '.r2.cloudflarestorage.com',
     '--bucket', R2_BUCKET, '--key', key, '--body', path, ...headers],
-  { timeout: 45_000, stdio: 'pipe' })
+  { env: { PATH, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY }, timeout: 45_000, stdio: 'pipe' })
 }
 
 function uploadPackages(dir, tag, files, signed) {
   const patterns = files.flatMap(file => ['--pattern', file])
-  execFileSync('gh', ['release', 'download', tag, '--repo', repo, '--dir', dir, ...patterns],
-    { timeout: 120_000 })
+  ghRelease('download', tag, '--dir', dir, ...patterns)
   for (const file of files) {
     const path = join(dir, file)
     const { size, sha256 } = describe(path)
