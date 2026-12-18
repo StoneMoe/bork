@@ -22,13 +22,14 @@ svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width:
 
 .hero {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   min-height: clamp(580px, 44vw, 820px);
   background: linear-gradient(0deg, var(--base), transparent 15%),
     url("./valley.webp") 75% center / cover no-repeat #0a0e36;
 }
 
-header, nav, nav a, .brand, .locale, .actions, .section-head, #notes {
+header, nav, nav a, .brand, .locale, .section-head, #notes {
   display: flex;
   align-items: center;
 }
@@ -60,32 +61,77 @@ h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(52px, 5vw, 80px); l
 }
 .intro p:lang(zh) { white-space: pre-line }
 .intro p:lang(ko) { word-break: keep-all }
-.actions { gap: 22px; flex-wrap: wrap }
-.primary {
-  display: inline-flex;
+.actions { width: min(100%, 390px) }
+.downloads, .mirrors { display: flex; gap: 10px }
+.downloads { flex-direction: column }
+.mirrors:empty { display: none }
+.primary, .mirrors a {
+  display: flex;
   align-items: center;
   justify-content: center;
-  gap: 11px;
+  gap: 9px;
+  min-height: 48px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  letter-spacing: -.015em;
+  transition: background .18s, border-color .18s;
+}
+.downloads svg { flex: none; stroke-width: 2 }
+.primary {
   background: var(--apricot);
   color: #151329;
   min-height: 54px;
-  padding: 13px 25px;
-  border-radius: 14px;
+  padding-inline: 20px;
   font-weight: 700;
   font-size: 17px;
-  letter-spacing: -.015em;
-  transition: background .18s;
 }
 .primary svg { stroke-width: 2.25 }
-#guide { min-height: 42px; font-weight: 550; font-size: 15px; text-shadow: 0 1px 5px #090d2d }
-#guide svg { display: none }
-.meta { font-size: 14px; line-height: 1.5; color: #c5cbea; margin-top: 14px; font-variant-numeric: tabular-nums }
-.mirrors { color: var(--muted); font-size: 14px }
-.mirrors a { display: inline-block; padding: 6px 0; text-decoration: underline; text-underline-offset: 3px }
-.mirrors a:hover { color: var(--apricot) }
-dialog .mirrors { margin-top: 4px; text-align: center }
-dialog .mirrors:empty { display: none }
-#status { min-height: 21px; text-shadow: 0 1px 5px #090d2d }
+.primary span { text-wrap: balance }
+.primary small {
+  margin-left: auto;
+  padding-left: 14px;
+  border-left: 1px solid #15132940;
+  color: #5c382a;
+  font-weight: 600;
+  font-size: 14px;
+}
+.mirrors a {
+  flex: 1;
+  border: 1px solid #acb9ff70;
+  background: #262d57eb;
+  font-weight: 600;
+  color: #fafaff;
+}
+.mirrors svg { width: 18px; height: 18px; color: #ffcca7 }
+.meta { font-size: 14px; color: #c5cbea; font-variant-numeric: tabular-nums; text-wrap: balance }
+.actions .meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  min-height: 34px;
+  text-shadow: 0 1px 5px #090d2d;
+}
+#guide {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  color: #f4f6ff;
+  font-weight: 550;
+  text-shadow: inherit;
+  white-space: nowrap;
+}
+#guide svg { width: 16px; height: 16px }
+@media (min-width: 1100px) {
+  .actions { width: fit-content }
+  .actions .downloads { flex-direction: row }
+  .actions .mirrors a { flex: auto; padding-inline: 19px }
+  .actions .primary { padding-inline: 22px }
+  .actions .primary small { margin-left: 5px }
+  .actions .meta { justify-content: flex-start; gap: 20px }
+}
 
 .platforms { padding: clamp(26px, 2.7vw, 44px) 0 56px }
 .platforms:target h2 { color: var(--apricot) }
@@ -112,6 +158,7 @@ h2 { font-weight: 680; letter-spacing: -.035em; font-size: 24px }
 @media (hover: hover) {
   nav a:hover, .locale:hover, #notes:hover, #guide:hover, summary:hover { color: var(--apricot) }
   .primary:hover { background: #ffd2ad }
+  .mirrors a:hover { background: #383f71; border-color: var(--apricot) }
   .choice:hover { background: #1a1e3b; border-color: #676a91 }
 }
 
@@ -130,7 +177,8 @@ dialog h2 { margin-top: 12px }
 dialog .meta { margin-top: 4px }
 dialog p { margin: 20px 0 0; color: #dbe0f8 }
 dialog code { display: block; padding: 12px; font-size: 13px; margin-top: 12px; background: #090d24; border-radius: 8px; overflow-wrap: anywhere }
-dialog .primary { margin-top: 24px; width: 100%; font-size: 15px }
+dialog .primary { margin-top: 24px }
+dialog .primary, noscript .primary { font-size: 15px; min-height: 50px }
 dialog.ios {
   width: min(500px, calc(100% - 24px));
   max-height: calc(100dvh - 32px);
@@ -170,8 +218,10 @@ summary { cursor: pointer; font-weight: 650 }
 #iosMethods a:hover { text-decoration: underline }
 #iosMethods a svg { width: 15px; height: 15px }
 #iosMethods .renewal { color: #c5cbea; font-size: 13px }
-noscript details { margin: 18px 0 }
-noscript a { color: var(--apricot); text-decoration: underline }
+noscript .catalog { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); max-width: 740px }
+noscript details { margin: 18px 0; max-width: 360px }
+noscript details p { max-width: none; margin: 12px 0 }
+noscript p a { color: var(--apricot); text-decoration: underline }
 
 @media (max-width: 1320px) {
   #choices { gap: 12px }
@@ -195,9 +245,8 @@ noscript a { color: var(--apricot); text-decoration: underline }
     min-height: 540px;
   }
   .intro p { max-width: 43% }
-  .actions { gap: 14px }
   h1 { font-size: 6.2vw }
-  .primary { font-size: 16px; padding: 12px 20px }
+  .actions .primary { font-size: 16px }
 }
 @media (max-width: 740px) {
   .hero {
@@ -225,16 +274,30 @@ noscript a { color: var(--apricot); text-decoration: underline }
   h1 { font-size: clamp(42px, 11.3vw, 62px) }
   h1:where(:lang(zh), :lang(ja), :lang(ko)) { font-size: clamp(34px, 10.1vw, 56px) }
   .intro p, .intro p:lang(zh) { font-size: 15px; margin: 16px auto 23px; max-width: 24em; text-wrap: balance }
-  .actions { justify-content: center; gap: 5px }
-  .primary { min-height: 49px }
-  #guide { width: 42px; height: 44px }
-  #guide span { display: none }
-  #guide svg { display: inline-block; vertical-align: middle; width: 24px; height: 24px }
-  .meta { font-size: 13px; margin-top: 9px }
+  .actions, noscript details { margin-inline: auto }
+  .actions .meta { margin-top: 4px; justify-content: center }
+  #guide { margin-left: auto }
+  .meta { font-size: 13px }
   .platforms { padding: 18px 0 32px }
   h2 { font-size: 21px }
   .section-head { margin-bottom: 14px }
   #notes { font-size: 13px }
+}
+@media (max-width: 430px) {
+  .downloads, .mirrors { gap: 8px }
+  .mirrors a { font-size: 15px; padding: 9px 6px; gap: 6px }
+  .primary { padding-inline: 14px; gap: 7px }
+  .primary small { padding-left: 10px; font-size: 13px }
+  #guide { min-width: 40px; justify-content: center }
+  #guide span { display: none }
+  #guide svg { width: 19px; height: 19px }
+}
+@media (max-width: 365px) {
+  .actions .primary, dialog .primary, noscript .primary { padding-inline: 10px; font-size: 14px; gap: 5px }
+  .primary svg, .mirrors svg { width: 16px; height: 16px }
+  .primary small { padding-left: 7px; font-size: 12px }
+  .mirrors a { font-size: 14px }
+  #status { font-size: 12px }
 }
 @media (max-width: 520px) {
   #choices { gap: 10px }

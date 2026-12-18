@@ -63,7 +63,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 构建作业读取最新不可变发行的签名清单和附件信息，校验清单签名、版本及四个直装包和 IPA 的大小和摘要。旧版的清单和附件都没有 IPA 时，站点仍显示 iOS 安装指南，隐藏 IPA 下载按钮。Pages 只托管网页资源。
 
-四个直装平台的主按钮直接下载。iPhone 和 iPad 上的主按钮打开安装指南，用户可以先选择侧载方式，再下载未签名的 IPA。默认下载使用 [GitHub Releases 最新版附件直链](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，例如 [Windows 版 bork.exe](https://github.com/StoneMoe/bork/releases/latest/download/bork.exe)。发布时保持附件名不变。主按钮下方列出可用的备用下载来源。备用链接对应页面显示的版本，GitHub 最新版直链可能先于页面更新。
+四个直装平台的主按钮直接下载。iPhone 和 iPad 上的主按钮打开安装指南，用户可以先选择侧载方式，再下载未签名的 IPA。默认下载使用 [GitHub Releases 最新版附件直链](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，例如 [Windows 版 bork.exe](https://github.com/StoneMoe/bork/releases/latest/download/bork.exe)。发布时保持附件名不变。可用的备用来源与 GitHub 放在同一组下载按钮中。备用链接对应页面显示的版本，GitHub 最新版直链可能先于页面更新。
 
 备用下载不可用时，主页仍提供 GitHub 下载。如果主页部署失败，原站点继续提供服务。排除故障后，在 Actions 中单独运行「部署主页」，无需再次发布客户端。可使用 `node site/build.mjs` 离线预览空站。已登录 GitHub CLI 且环境中有 `BORK_UPDATE_KEY` 时，执行 `node site/build.mjs --latest` 可在本机验证线上清单和附件信息并生成 `build/site/`。
 

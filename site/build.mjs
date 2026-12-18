@@ -51,9 +51,13 @@ function rejectLinks(path) {
 }
 
 function downloadLinks(asset, file, label = file) {
+  const icon = '<svg aria-hidden="true"><use href="#down"/></svg>'
   const mirrors = asset.mirrors.map(({ name, url }) =>
-    `<a href="${url}" aria-label="${name} · ${file}">${name}</a>`)
-  return '<div><a href="' + asset.url + '">' + label + '</a><div class="mirrors">' + mirrors.join(' · ') + '</div></div>'
+    `<a href="${url}" aria-label="${name} · ${file}">${icon}${name}</a>`)
+  return `<div class="downloads">
+    <a class="primary" href="${asset.url}">${icon}<span>${label}</span><small>GitHub</small></a>
+    <div class="mirrors">${mirrors.join('')}</div>
+  </div>`
 }
 
 function copyPublic(site, release) {

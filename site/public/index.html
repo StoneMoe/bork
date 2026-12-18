@@ -8,10 +8,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
   <title>Bork — Voice chat for gaming</title>
   <link rel="icon" href="./appicon.ico">
-  <link rel="stylesheet" href="./style.css?mirrors">
+  <link rel="stylesheet" href="./style.css?downloads">
   <script defer src="./messages.js?ios"></script>
-  <script defer src="./release.js?mirrors"></script>
-  <script defer src="./site.js?mirrors"></script>
+  <script defer src="./release.js?downloads"></script>
+  <script defer src="./site.js?downloads"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -52,21 +52,26 @@
         <h1><span data-text="line1">Voice chat for</span> <em data-text="line2">game night.</em></h1>
         <p data-text="intro">Create a room and share the invite. Low latency, no sign-up, just you and your friends.</p>
         <div class="actions" hidden>
-          <a class="primary" id="primary" href="#platforms">
-            <svg aria-hidden="true"><use href="#arrow"/></svg><span>Explore platforms</span>
-          </a>
-          <button class="primary" id="iosGuide" type="button" aria-haspopup="dialog" hidden>
-            <svg aria-hidden="true"><use href="#book"/></svg><span data-text="iosTitle"></span>
-          </button>
-          <button id="guide" type="button" aria-haspopup="dialog" hidden>
-            <span data-text="install"></span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8v.2"/></svg>
-          </button>
+          <div class="downloads">
+            <a class="primary" id="primary" href="#platforms">
+              <svg aria-hidden="true"><use href="#arrow"/></svg><span>Explore platforms</span>
+              <small hidden>GitHub</small>
+            </a>
+            <button class="primary" id="iosGuide" type="button" aria-haspopup="dialog" hidden>
+              <svg aria-hidden="true"><use href="#book"/></svg><span data-text="iosTitle"></span>
+            </button>
+            <div class="mirrors" id="primaryMirrors"></div>
+          </div>
+          <div class="meta">
+            <span id="status"></span>
+            <button id="guide" type="button" aria-haspopup="dialog" hidden>
+              <svg aria-hidden="true"><use href="#book"/></svg>
+              <span data-text="install"></span>
+            </button>
+          </div>
         </div>
-        <div class="meta" id="status"></div>
-        <div class="mirrors" id="primaryMirrors"></div>
         <noscript>
-          <div class="actions"><!-- download-links --></div>
+          <div class="catalog"><!-- download-links --></div>
           <details>
             <summary>iOS installation guide</summary>
             <p>iPhone or iPad, OS 16 or later. Sign the IPA with a tool like
@@ -87,6 +92,9 @@
     </section>
   </main>
 
+  <template id="mirror">
+    <a><svg aria-hidden="true"><use href="#down"/></svg><span></span></a>
+  </template>
   <template id="choice">
     <button type="button" class="choice" aria-haspopup="dialog">
       <svg class="os" aria-hidden="true"><use/></svg>
@@ -121,8 +129,12 @@
       <p class="renewal" data-text="renewal"></p>
     </div>
     <code hidden>chmod +x bork-linux-x86_64<br>./bork-linux-x86_64</code>
-    <a class="primary" id="download" hidden><svg aria-hidden="true"><use href="#down"/></svg><span></span></a>
-    <div class="mirrors" id="guideMirrors"></div>
+    <div class="downloads">
+      <a class="primary" id="download" hidden>
+        <svg aria-hidden="true"><use href="#down"/></svg><span></span><small>GitHub</small>
+      </a>
+      <div class="mirrors" id="guideMirrors"></div>
+    </div>
   </dialog>
 </body>
 </html>

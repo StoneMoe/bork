@@ -37,7 +37,7 @@ Bork SHALL 在仓库 README 之外提供面向普通用户的主页。页面列�
 #### Scenario: 备用下载
 
 - **WHEN** 主页部署时备用来源通过当前正式版的文件校验
-- **THEN** 主页和安装指南 SHALL 在对应下载按钮下提供按版本固定的备用直链，链接只显示 Cloudflare 或橙 CDN。默认按钮仍使用 GitHub Releases。禁用 JavaScript 时也可使用备用链接，屏幕阅读器可从链接名称区分下载文件和来源。IPA 入口仍在 iOS 指南内
+- **THEN** 主页和安装指南 SHALL 将 GitHub 主按钮和可用的备用下载按钮放在同一组。每个备用按钮标明来源（Cloudflare 或橙 CDN），点击后直接下载页面显示的版本。禁用 JavaScript 时也可使用备用链接，屏幕阅读器可从链接名称区分下载文件和来源。IPA 入口仍在 iOS 指南内
 
 #### Scenario: 上传失败时复用已有安装包
 

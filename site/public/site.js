@@ -42,13 +42,14 @@ function fileInfo(item) {
   return [arch(item), size + ' MB', 'v' + release.version].join('  ·  ')
 }
 
-function renderMirrors(container, asset) {
+function renderMirrors(container, item) {
+  const asset = release?.assets[item.file]
   container.replaceChildren()
   for (const { name, url } of asset?.mirrors ?? []) {
-    const link = document.createElement('a')
+    const link = $('#mirror').content.firstElementChild.cloneNode(true)
     link.href = url
-    link.textContent = name
-    if (container.childElementCount) container.append(' · ')
+    link.querySelector('span').textContent = name
+    link.setAttribute('aria-label', name + ' · ' + item.file)
     container.append(link)
   }
 }
@@ -74,7 +75,7 @@ function showGuide(id) {
   if (asset) download.href = asset.url
   else download.removeAttribute('href')
   $('#download span').textContent = ios ? text.downloadIpa : item.file
-  renderMirrors($('#guideMirrors'), asset)
+  renderMirrors($('#guideMirrors'), item)
   dialog.showModal()
   dialog.scrollTop = 0
 }
@@ -112,11 +113,12 @@ function render() {
     $('#iosGuide').hidden = false
     $('#iosGuide').onclick = () => showGuide('ios')
     $('#status').textContent = fileInfo(platform)
-  } else if (release && platform) {
+  } else if (platform && release?.assets[platform.file]) {
     $('#primary').href = release.assets[platform.file].url
-    renderMirrors($('#primaryMirrors'), release.assets[platform.file])
+    renderMirrors($('#primaryMirrors'), platform)
     $('#primary use').setAttribute('href', '#down')
     $('#primary span').textContent = text.download.replace('{platform}', platform.name)
+    $('#primary small').hidden = false
     $('#status').textContent = fileInfo(platform)
     $('#guide').hidden = false
     $('#guide').setAttribute('aria-label', text.install)

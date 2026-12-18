@@ -4,7 +4,7 @@
 
 ## What Changes
 
-保留 GitHub 默认直链。在下载按钮下按来源列出可用的备用链接。
+保留 GitHub 默认直链。将通过校验的备用来源与默认来源放在同一组下载按钮中。
 
 ## Capabilities
 
