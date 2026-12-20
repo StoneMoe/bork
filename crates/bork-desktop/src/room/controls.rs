@@ -1,4 +1,4 @@
-use super::{files::incoming, members::slash};
+use super::{files::file_note, members::slash};
 use crate::{
     app::App,
     icons::{Icon, accessible},
@@ -48,22 +48,13 @@ impl App {
                 }
             }
         }
-        let pending = room.transfers.iter().filter(|t| incoming(t)).count();
-        let note = if pending > 0 {
-            format!("{pending} {}", lang.t("个待接收", "incoming"))
-        } else if room.transfers.iter().any(|t| !t.status.terminal()) {
-            lang.t("进行中", "In progress").to_owned()
-        } else if room.transfers.is_empty() {
-            lang.t("选择成员", "Pick a member").to_owned()
-        } else {
-            lang.t("传输记录", "Transfers").to_owned()
-        };
+        let (note, has_incoming) = file_note(&room.transfers, lang);
         let file = feature(
             ui,
             Icon::File,
             lang.t("文件分享", "Files"),
             &note,
-            pending > 0,
+            has_incoming,
             width,
         );
         self.files(&file, room);

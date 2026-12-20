@@ -167,6 +167,80 @@ fn strict_sequential_nats_can_authenticate_with_staggered_announces() {
     }
 }
 
+fn file_offers(ids: &[TransferId]) -> Network {
+    let mut net = Network::new(2);
+    net.hint(0, 1);
+    net.tick(100);
+    net.simulated_files = true;
+    for &id in ids {
+        net.file(
+            0,
+            FileCommand::Offer {
+                id,
+                peer: identity(1),
+                name: "报告.txt".into(),
+            },
+        );
+        net.tick(50);
+    }
+    net
+}
+
+fn file_statuses(room: &Room) -> Vec<FileStatus> {
+    room.transfers().map(|t| t.status).collect()
+}
+
+#[test]
+fn canceling_a_pending_or_queued_file_preserves_the_active_transfer() {
+    use FileStatus::*;
+    let ids = [1, 2, 3, 4].map(|n| TransferId([n; 16]));
+    let [pending, active, queued, next] = ids;
+    let mut net = file_offers(&ids);
+    for room in &net.rooms {
+        assert_eq!(file_statuses(room), [Offered; 4]);
+    }
+    for id in [active, queued, next] {
+        net.file(1, FileCommand::Accept(id));
+    }
+    net.tick(1);
+    assert_eq!(
+        file_statuses(&net.rooms[0]),
+        [Offered, Waiting, Queued, Queued]
+    );
+    net.file(0, FileCommand::Cancel(pending));
+    net.file(1, FileCommand::Cancel(queued));
+    net.tick(5000);
+    for room in &net.rooms {
+        assert_eq!(
+            file_statuses(room),
+            [Canceled, Completed, Canceled, Completed]
+        );
+    }
+}
+
+#[test]
+fn failed_save_and_canceled_receive_advance_the_queue_in_acceptance_order() {
+    use FileStatus::*;
+    let ids = [1, 2, 3].map(|n| TransferId([n; 16]));
+    let [failed, last, first] = ids;
+    let mut net = file_offers(&ids);
+    // 让第一个文件停在创建临时文件的步骤，后两个按与提议相反的顺序确认。
+    net.rooms[1]
+        .file_command(net.now, FileCommand::Accept(failed), &mut vec![])
+        .unwrap();
+    net.file(1, FileCommand::Accept(first));
+    net.tick(1);
+    net.file(1, FileCommand::Accept(last));
+    net.feed(1, Input::File(failed, Err(FileError::Io)));
+    net.tick(1);
+    assert_eq!(file_statuses(&net.rooms[0]), [Canceled, Queued, Waiting]);
+    net.file(1, FileCommand::Cancel(first));
+    net.tick(5000);
+    for room in &net.rooms {
+        assert_eq!(file_statuses(room)[1..], [Completed, Canceled]);
+    }
+}
+
 #[test]
 fn file_result_after_leave_has_no_effect() {
     let mut net = Network::new(2);
@@ -466,11 +540,14 @@ impl Network {
                         digest: [0; 32],
                     },
                     FileIo::Create => FileResult::Created,
+                    FileIo::Close => continue,
                     _ => unreachable!(),
                 };
                 self.feed(owner, Input::File(id, Ok(result)));
             }
         }
+        // 排队或取消只生成控制消息时，没有读写结果驱动发送。
+        self.feed(owner, Input::Tick);
     }
 }
 

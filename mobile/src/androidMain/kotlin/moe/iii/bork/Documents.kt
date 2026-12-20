@@ -15,7 +15,6 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
     private val retry = mutableMapOf<String, Copy>()
     private var report: ByteArray? = null
     var sendingTo: String? = null
-    var receiving: Pair<String, String>? = null
 
     fun saveDiagnostics() {
         // 打开系统选择器会让应用进入后台，先取得用户点击时的诊断信息。
@@ -63,13 +62,12 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         return Copy(File(dir, name), tree)
     }
 
-    fun send(uri: Uri?) {
+    fun send(uris: List<Uri>) {
         val peer = sendingTo ?: return
         sendingTo = null
-        if (uri == null) return
-        stage {
-            val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
+        if (uris.isEmpty()) return
+        stage(uris) { uri ->
+            val name = displayName(uri) ?: "file"
             val copy = temp(name)
             try {
                 importFile(uri, copy.path)
@@ -82,18 +80,20 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
     }
 
     fun receive(tree: Uri?) {
-        val (id, name) = receiving ?: return
-        receiving = null
+        val files = app.model.takeFolderSelection()
         if (tree == null) return
-        retry.remove(id)?.let {
-            save(id, it, tree)
-            return
+        val single = files.singleOrNull()
+        if (single != null) {
+            retry.remove(single.id)?.let {
+                save(single.id, it, tree)
+                return
+            }
         }
-        stage {
-            val copy = temp(name, tree)
+        stage(files) { file ->
+            val copy = temp(file.name, tree)
             try {
-                app.client.acceptFile(id, copy.path.absolutePath)
-                id to copy
+                app.client.acceptFile(file.id, copy.path.absolutePath)
+                file.id to copy
             } catch (e: Exception) {
                 copy.clean()
                 throw e
@@ -101,20 +101,26 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         }
     }
 
-    private fun stage(action: () -> Pair<String, Copy>) {
+    private fun <T> stage(items: List<T>, action: (T) -> Pair<String, Copy>) {
         val room = app.model.roomId ?: return
         scope.launch {
-            runCatching { withContext(work) { action() } }
-                .onSuccess { (id, copy) ->
-                    if (app.model.roomId != room) {
-                        withContext(work) { copy.clean() }
-                        return@onSuccess
-                    }
-                    pending[id] = copy
-                    if (copy.destination == null) app.open(Page.Files)
-                    refresh()
+            var opened = false
+            for (item in items) {
+                if (app.model.roomId != room) break
+                val (id, copy) = runCatching { withContext(work) { action(item) } }
+                    .onFailure { app.model.notifyUser("file") }
+                    .getOrNull() ?: continue
+                if (app.model.roomId != room) {
+                    withContext(work) { copy.clean() }
+                    break
                 }
-                .onFailure { app.model.notifyUser("file") }
+                pending[id] = copy
+                if (copy.destination == null && !opened) {
+                    app.open(Page.Files)
+                    opened = true
+                }
+                refresh()
+            }
         }
     }
 
@@ -137,7 +143,6 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
     fun refresh() {
         if (!app.model.inRoom) {
             sendingTo = null
-            receiving = null
             retry.values.forEach { copy -> scope.launch(work) { copy.clean() } }
             retry.clear()
         }
@@ -158,13 +163,17 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         scope.launch {
             val result = runCatching { withContext(work) { export(copy.path, tree) } }
             val current = room == app.model.roomId
-            if (current) app.model.saveResult(id, result.isSuccess)
+            if (current) app.model.saveResult(id, result.getOrNull())
             if (current && result.isFailure) retry[id] = copy
             else withContext(work) { copy.clean() }
         }
     }
 
-    private fun export(path: File, tree: Uri) {
+    private fun displayName(uri: Uri) =
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+
+    private fun export(path: File, tree: Uri): String {
         val folder = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         val uri = checkNotNull(DocumentsContract.createDocument(resolver, folder, "application/octet-stream", path.name))
         try {
@@ -176,6 +185,8 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
             runCatching { DocumentsContract.deleteDocument(resolver, uri) }
             throw e
         }
+        // 文档提供方可能为重名文件改名。查询失败不影响已写完的文档。
+        return runCatching { displayName(uri) }.getOrNull() ?: path.name
     }
 
     companion object {

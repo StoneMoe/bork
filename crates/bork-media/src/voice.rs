@@ -60,10 +60,11 @@ impl Processing {
     }
 
     pub fn process(&mut self, mic: &mut PcmFrame, reference: &PcmFrame, input_gain: u16) {
-        self.gain.apply(mic, input_gain.min(200) as f32 * 0.01);
+        // 先用原始采集信号估计回声，避免调高增益后削波或重新学习回声路径。
         if let Some(echo) = &mut self.echo {
             echo.process(mic, reference);
         }
+        self.gain.apply(mic, input_gain.min(200) as f32 * 0.01);
         if let Some(noise) = &mut self.noise {
             let input = mic.map(|v| v.clamp(-1., 1.) * 32768.);
             let mut output = SILENCE;

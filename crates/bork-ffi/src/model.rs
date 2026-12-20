@@ -1,6 +1,7 @@
 use crate::{HEXLOWER, transfer_id};
 use bork_engine::{
-    Command, FileStatus, Language, Locale, Member, RoomSnapshot, Snapshot, Theme, Transfer,
+    Command, FileError, FileStatus, Language, Locale, Member, RoomSnapshot, Snapshot, Theme,
+    Transfer,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,6 +59,7 @@ fn file(t: &Transfer) -> Value {
     let status = match t.status {
         FileStatus::Preparing => "preparing",
         FileStatus::Offered => "offered",
+        FileStatus::Queued => "queued",
         FileStatus::Accepting => "accepting",
         FileStatus::Transferring => "transferring",
         FileStatus::Waiting => "waiting",
@@ -72,10 +74,28 @@ fn file(t: &Transfer) -> Value {
         "outgoing":t.outgoing,
         "name":t.name,
         "status":status,
+        "failure":match t.status {
+            FileStatus::Failed(error) => Some(failure_code(error)),
+            _ => None,
+        },
         "size":t.size,
         "transferred":t.transferred,
         "terminal":t.status.terminal(),
     })
+}
+
+fn failure_code(error: FileError) -> &'static str {
+    match error {
+        FileError::InvalidName => "invalidName",
+        FileError::TooLarge => "tooLarge",
+        FileError::Busy => "busy",
+        FileError::Missing => "missing",
+        FileError::Disconnected => "disconnected",
+        FileError::Timeout => "timeout",
+        FileError::Integrity => "integrity",
+        FileError::Exists => "exists",
+        FileError::Io => "io",
+    }
 }
 
 #[derive(Deserialize)]
@@ -99,6 +119,7 @@ pub(super) enum Intent {
     OutputGain(u16),
     Reject(String),
     Cancel(String),
+    Dismiss(String),
 }
 
 impl Intent {
@@ -118,6 +139,7 @@ impl Intent {
             SystemLanguage(name) => return Some(Command::SystemLanguage(name)),
             Reject(id) => return Some(Command::RejectFile(transfer_id(&id)?)),
             Cancel(id) => return Some(Command::CancelFile(transfer_id(&id)?)),
+            Dismiss(id) => return Some(Command::DismissFile(transfer_id(&id)?)),
             Language(language) => {
                 prefs.language = language;
                 return Some(Command::SetPreferences(prefs));

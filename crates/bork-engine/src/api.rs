@@ -56,9 +56,11 @@ pub enum Command {
     AcceptFile {
         id: crate::TransferId,
         path: PathBuf,
+        mode: crate::SaveMode,
     },
     RejectFile(crate::TransferId),
     CancelFile(crate::TransferId),
+    DismissFile(crate::TransferId),
     StartScreen {
         source: crate::ScreenSource,
         system_audio: bool,

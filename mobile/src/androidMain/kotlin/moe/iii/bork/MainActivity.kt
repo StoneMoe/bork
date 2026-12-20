@@ -21,7 +21,7 @@ class MainActivity : ComponentActivity() {
     internal val requestAudio = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (app.ready) app.audio.result(it)
     }
-    internal val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) {
+    internal val pickFile = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         if (app.ready) app.documents.send(it)
     }
     internal val chooseOutput = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) {

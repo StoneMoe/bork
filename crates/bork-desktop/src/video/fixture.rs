@@ -13,7 +13,9 @@ fn draw(handle: windows_sys::Win32::Foundation::HWND, n: i32) {
         let dc = GetDC(handle);
         let background = CreateSolidBrush(0x0074311d);
         let marker = CreateSolidBrush(0x0010c8fe);
-        let x = 120 + n * 9 % 1480;
+        // 小屏或远程桌面会裁掉超出屏幕的 GDI 绘制。让色块在可见宽度内移动。
+        let travel = (GetSystemMetrics(SM_CXSCREEN).min(1920) - 120 - 240).max(1);
+        let x = 120 + n * 9 % travel;
         FillRect(
             dc,
             &RECT {

@@ -136,6 +136,7 @@ impl Client {
             .execute(Command::AcceptFile {
                 id,
                 path: path.into(),
+                mode: bork_engine::SaveMode::Create,
             })
             .map_err(|_| ClientError::File)
     }

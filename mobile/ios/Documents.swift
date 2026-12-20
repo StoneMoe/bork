@@ -14,6 +14,9 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
         let folder: URL?
 
         init(name: String, folder: URL?) throws {
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\") else {
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
             directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             self.path = directory.appendingPathComponent(name)
@@ -28,51 +31,74 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
 
     private unowned let host: MobileHost
     private let work = DispatchQueue(label: "moe.iii.bork.files", qos: .utility)
-    private var choice: Choice?
+    private var sendingTo: String?
     private var pending = [String: Copy]()
     private var retry = [String: URL]()
 
     init(host: MobileHost) { self.host = host }
 
     func pickSource(_ peer: String) {
-        choice = .send(peer)
+        sendingTo = peer
         showPicker(.data)
     }
 
-    func pickFolder(_ id: String, name: String) {
-        choice = .receive(id, name)
+    func pickFolder() {
+        sendingTo = nil
         showPicker(.folder)
     }
 
     private func showPicker(_ type: UTType) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: false)
+        picker.allowsMultipleSelection = type == .data
         picker.delegate = self
         host.controller.present(picker, animated: true)
     }
 
-    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { choice = nil }
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        sendingTo = nil
+        _ = host.model.takeFolderSelection()
+    }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let choice, let url = urls.first, let room = host.model.roomId else { return }
-        self.choice = nil
-        if case .receive(let id, _) = choice, let source = retry[id] {
-            guard url.startAccessingSecurityScopedResource() else { return reportError() }
-            retry.removeValue(forKey: id)
-            save(id, source: source, folder: url)
+        guard let room = host.model.roomId else { return }
+        if let peer = sendingTo {
+            sendingTo = nil
+            stageFiles(urls.map { (.send(peer), $0) }, room: room)
             return
         }
+        let files = host.model.takeFolderSelection()
+        guard let folder = urls.first else { return }
+        if files.count == 1, let id = files.first?.id, let source = retry[id] {
+            guard folder.startAccessingSecurityScopedResource() else { return reportError() }
+            retry.removeValue(forKey: id)
+            save(id, source: source, folder: folder)
+            return
+        }
+        // 每个文件单独持有目录授权，取消或保存时只释放本文件的访问权。
+        stageFiles(files.map { (.receive($0.id, $0.name), folder) }, room: room)
+    }
+
+    private func stageFiles(_ items: [(Choice, URL)], room: String) {
         work.async { [self] in
+            prepare(items, room: room)
+        }
+    }
+
+    private func prepare(_ items: [(Choice, URL)], room: String) {
+        var first = true
+        for (choice, url) in items {
+            guard DispatchQueue.main.sync(execute: { host.model.roomId == room }) else { return }
             do {
                 let (id, copy) = try stage(choice, url: url)
-                DispatchQueue.main.async { [self] in
-                    guard host.model.roomId == room else {
-                        work.async { copy.clean() }
-                        return
-                    }
+                let current = DispatchQueue.main.sync {
+                    guard host.model.roomId == room else { return false }
                     pending[id] = copy
-                    if case .send = choice { host.open(page: .files) }
+                    if first, case .send = choice { host.open(page: .files) }
                     refresh()
+                    return true
                 }
+                guard current else { copy.clean(); return }
+                first = false
             } catch { reportError() }
         }
     }
@@ -103,9 +129,10 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
         }
     }
 
-    private func transfer(from: URL, to: URL) throws {
+    @discardableResult
+    private func transfer(from: URL, to: URL) throws -> String {
         var coordination: NSError?
-        var result: Result<Void, Error>?
+        var result: Result<String, Error>?
         NSFileCoordinator().coordinate(readingItemAt: from, options: [], writingItemAt: to,
                                        options: [], error: &coordination) { source, target in
             result = Result {
@@ -114,16 +141,17 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
                     throw CocoaError(.fileReadTooLarge)
                 }
                 try FileManager.default.copyItem(at: source, to: target)
+                return target.lastPathComponent
             }
         }
         if let coordination { throw coordination }
         guard let result else { throw CocoaError(.fileWriteUnknown) }
-        try result.get()
+        return try result.get()
     }
 
     func refresh() {
         if !host.model.inRoom {
-            choice = nil
+            sendingTo = nil
             for source in retry.values {
                 work.async { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
             }
@@ -147,12 +175,11 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
         host.model.saving(id: id)
         work.async { [self] in
             defer { folder.stopAccessingSecurityScopedResource() }
-            let result = Result { try transfer(from: source, to: destination(source, in: folder)) }
+            let savedName = try? transfer(from: source, to: destination(source, in: folder))
             DispatchQueue.main.async { [self] in
-                let success = (try? result.get()) != nil
                 let current = host.model.roomId == room
-                if current { host.model.saveResult(id: id, success: success) }
-                if current && !success {
+                if current { host.model.saveResult(id: id, savedName: savedName) }
+                if current && savedName == nil {
                     retry[id] = source
                 } else {
                     work.async { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }

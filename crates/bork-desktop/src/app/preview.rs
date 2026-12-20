@@ -23,30 +23,39 @@ impl App {
         let Some(room) = std::sync::Arc::make_mut(&mut self.state).room.as_mut() else {
             return;
         };
-        for (i, peer) in room.members.iter().take(3).enumerate() {
-            let (name, status, transferred) = match i {
-                0 => ("团建计划书.pdf", FileStatus::Completed, 2036787),
-                1 => ("Preview.png", FileStatus::Transferring, 1321023),
-                _ => (
-                    "周五游戏厅 - 玩家配置信息备份与迁移.zip",
-                    FileStatus::Offered,
-                    0,
-                ),
-            };
+        let files = [
+            ("团建计划书.pdf", FileStatus::Completed, 2036787, 2036787),
+            ("Preview.png", FileStatus::Transferring, 2036787, 1321023),
+            ("周五活动安排.pdf", FileStatus::Offered, 80201, 0),
+            ("海报.png", FileStatus::Offered, 1852360, 0),
+            (
+                "周五游戏厅 - 玩家配置信息备份与迁移.zip",
+                FileStatus::Offered,
+                13678523,
+                0,
+            ),
+        ];
+        for (i, (file, peer)) in files
+            .into_iter()
+            .zip(room.members.iter().cycle())
+            .enumerate()
+        {
+            let (name, status, size, transferred) = file;
             let id = TransferId([i as u8; 16]);
             if status == FileStatus::Completed {
                 // 示例收件使用临时目录，不读取用户的下载记录。
-                self.room
-                    .file_paths
-                    .insert(id, std::env::temp_dir().join(name));
+                self.room.file_paths.insert(
+                    id,
+                    std::sync::Arc::new(std::env::temp_dir().join(name).into()),
+                );
             }
             room.transfers.push(Transfer {
                 id,
                 peer: peer.id,
-                outgoing: i == 1,
+                outgoing: status == FileStatus::Transferring,
                 name: name.into(),
                 status,
-                size: 2036787,
+                size,
                 transferred,
                 digest: [2; 32],
             });

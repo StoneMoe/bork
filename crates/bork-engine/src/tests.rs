@@ -258,14 +258,38 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
         send();
         let id = await_file(&second, FileStatus::Offered);
         assert!(!target.exists());
+        b.execute(Command::DismissFile(id)).unwrap();
+        if n > 0 {
+            std::fs::write(&target, b"old").unwrap();
+        }
         b.execute(Command::AcceptFile {
             id,
             path: target.clone(),
+            mode: SaveMode::from_dialog(&target).unwrap(),
         })
         .unwrap();
         let refreshed = b.subscribe(|| {});
         assert_eq!(await_file(&refreshed, FileStatus::Completed), id);
         assert_eq!(await_file(&first, FileStatus::Completed), id);
+        b.execute(Command::DismissFile(id)).unwrap();
+        wait(&refreshed, |s| {
+            s.room
+                .as_ref()
+                .unwrap()
+                .transfers
+                .iter()
+                .all(|t| t.id != id)
+        });
+        assert_eq!(await_file(&first, FileStatus::Completed), id);
+        a.execute(Command::DismissFile(id)).unwrap();
+        wait(&first, |s| {
+            s.room
+                .as_ref()
+                .unwrap()
+                .transfers
+                .iter()
+                .all(|t| t.id != id)
+        });
         assert_eq!(std::fs::read(target).unwrap(), contents);
         assert_eq!(refreshed.snapshot().room.as_ref().unwrap().id, peer);
         wait(&refreshed, |s| s.audio.playback_level > 0);
@@ -274,15 +298,17 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
     send();
     let id = await_file(&second, FileStatus::Offered);
     std::fs::write(&path, b"xyz").unwrap();
-    let target = dir.path().join("不应保存");
+    let target = dir.path().join("不应覆盖");
+    std::fs::write(&target, b"old").unwrap();
     b.execute(Command::AcceptFile {
         id,
         path: target.clone(),
+        mode: SaveMode::from_dialog(&target).unwrap(),
     })
     .unwrap();
     await_file(&second, FileStatus::Failed(FileError::Integrity));
     await_file(&first, FileStatus::Canceled);
-    assert!(!target.exists());
+    assert_eq!(std::fs::read(target).unwrap(), b"old");
 }
 
 #[test]

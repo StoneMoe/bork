@@ -14,6 +14,26 @@ mod windows;
 #[cfg(windows)]
 use windows::Decoder;
 
+struct Crop {
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Crop {
+    fn new(format: bork_engine::VideoFormat, meta: bork_engine::VideoMeta) -> Self {
+        // 发送端将有效画面居中，左上角对齐到偶数像素。解码器的行尾和底部填充不参与定位。
+        let offset = |border: u16| usize::from(border / 2) & !1;
+        Self {
+            left: offset(format.width - meta.width),
+            top: offset(format.height - meta.height),
+            width: meta.width.into(),
+            height: meta.height.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

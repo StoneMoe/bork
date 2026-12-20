@@ -93,18 +93,24 @@ impl Active {
                     .and_then(|name| name.to_str())
                     .ok_or(Error::File(FileError::InvalidName))?
                     .to_owned();
-                (FileCommand::Offer { id, peer, name }, Some((id, path)))
+                (
+                    FileCommand::Offer { id, peer, name },
+                    Some((id, path, crate::SaveMode::Create)),
+                )
             }
-            Command::AcceptFile { id, path } => (FileCommand::Accept(id), Some((id, path))),
+            Command::AcceptFile { id, path, mode } => {
+                (FileCommand::Accept(id), Some((id, path, mode)))
+            }
             Command::RejectFile(id) => (FileCommand::Reject(id), None),
             Command::CancelFile(id) => (FileCommand::Cancel(id), None),
+            Command::DismissFile(id) => (FileCommand::Dismiss(id), None),
             _ => unreachable!(),
         };
         self.core
             .file_command(Instant::now(), request, &mut self.actions)
             .map_err(Error::File)?;
-        if let Some((id, path)) = attachment {
-            self.files.attach(id, path);
+        if let Some((id, path, mode)) = attachment {
+            self.files.attach(id, path, mode);
         }
         self.dispatch();
         Ok(())
@@ -325,6 +331,7 @@ impl Worker {
                 .screens
                 .start(source, system_audio),
             Command::StopScreen => {
+                tracing::info!("收到停止屏幕共享的指令");
                 self.active
                     .as_mut()
                     .ok_or(Error::NotJoined)?
@@ -345,6 +352,7 @@ impl Worker {
             file @ (Command::OfferFile { .. }
             | Command::AcceptFile { .. }
             | Command::CancelFile(_)
+            | Command::DismissFile(_)
             | Command::RejectFile(_)) => self
                 .active
                 .as_mut()

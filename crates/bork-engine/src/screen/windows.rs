@@ -79,6 +79,9 @@ impl Capture {
             .name("bork-screen".into())
             .spawn(move || {
                 let result = video(&source, &control, &tx, system_audio);
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "屏幕采集或编码失败");
+                }
                 let _ = tx.blocking_send(Signal::Ended(result.err()));
             })?;
         Ok(Self { handles, events })
@@ -138,6 +141,7 @@ fn video(
         if handle.is_null() {
             return Err(failure(status));
         }
+        tracing::info!(kind = ?source.kind, width = info.width, height = info.height, "开始采集共享画面");
         let result = read_video(handle, info, control, tx, system_audio && full == 0);
         control.lock().unwrap().video = 0;
         unsafe {
@@ -179,35 +183,48 @@ fn read_video(
     if initial {
         start_audio(control, tx);
     }
+    send_frames(handle, tx)
+}
+
+fn send_frames(handle: Raw, tx: &Sender<Signal>) -> Result<bool, String> {
     let mut need_key = true;
-    loop {
+    while !tx.is_closed() {
         let mut frame = Frame::default();
         match unsafe { bork_screen_video_capture_read(handle, &mut frame) } {
             0 => {}
             1 => return Ok(false),
             2 => return Ok(true),
-            code if code as u32 == 0x80070026 => return Ok(false),
-            code => return Err(failure(code)),
-        }
-        if need_key && frame.key == 0 {
-            continue;
-        }
-        let chunk = frame.copy();
-        if tx.try_send(Signal::Frame(chunk)).is_err() {
-            if tx.is_closed() {
+            code if code as u32 == 0x80070026 => {
+                tracing::info!("共享来源已关闭");
                 return Ok(false);
             }
-            need_key = true;
+            code => return Err(failure(code)),
+        }
+        let sent = frame.try_send(tx, need_key);
+        // 超限和队列满都会丢帧。只在首次丢帧时请求关键帧。
+        // 若关键帧也超限，等编码器的下一次定期请求，避免每帧都强制编码为关键帧。
+        if !sent && !need_key {
             unsafe {
                 bork_screen_video_capture_force_key_frame(handle);
             }
-        } else {
-            need_key = false;
         }
+        need_key = !sent;
     }
+    Ok(false)
 }
 
 impl Frame {
+    fn try_send(&self, tx: &Sender<Signal>, need_key: bool) -> bool {
+        if need_key && self.key == 0 {
+            return false;
+        }
+        if self.length as usize > MAX_CHUNK {
+            tracing::warn!(bytes = self.length, "共享画面超过单帧上限，等待关键帧");
+            return false;
+        }
+        tx.try_send(Signal::Frame(self.copy())).is_ok()
+    }
+
     fn copy(&self) -> VideoChunk {
         // 指针在下一次 read 前有效。网络扇出和预览共享这一次拷贝。
         let payload = unsafe { std::slice::from_raw_parts(self.data, self.length as usize) };
@@ -222,6 +239,23 @@ impl Frame {
             },
         }
     }
+}
+
+#[test]
+fn oversized_frame_and_its_dependents_are_skipped() {
+    let (tx, mut rx) = channel(1);
+    let data = vec![1u8; MAX_CHUNK + 1];
+    let mut frame = Frame {
+        data: data.as_ptr(),
+        length: data.len() as u32,
+        ..Default::default()
+    };
+    assert!(!frame.try_send(&tx, false));
+    frame.length = 10;
+    assert!(!frame.try_send(&tx, true));
+    frame.key = 1;
+    assert!(frame.try_send(&tx, true));
+    assert!(matches!(rx.try_recv(), Ok(Signal::Frame(chunk)) if chunk.meta.key));
 }
 
 fn start_audio(control: &Control, tx: &Sender<Signal>) {

@@ -1,4 +1,5 @@
 //! 低延迟 Media Foundation 解码。COM 对象的创建、使用和释放都在观看线程完成。
+use super::Crop;
 use bork_engine::{VideoChunk, VideoFormat};
 use std::{mem::ManuallyDrop, ptr};
 use windows::{
@@ -71,13 +72,7 @@ impl Layout {
         Err(MF_E_INVALIDMEDIATYPE.into())
     }
 
-    fn read_surface(
-        &self,
-        surface: &IMF2DBuffer2,
-        out: &mut Vec<u8>,
-        width: usize,
-        height: usize,
-    ) -> Result<()> {
+    fn read_surface(&self, surface: &IMF2DBuffer2, out: &mut Vec<u8>, crop: Crop) -> Result<()> {
         // 只读映射不需要在解锁时把帧写回显存。NV12 从左上角开始，行距由本次映射决定。
         unsafe {
             let (mut scan, mut start) = (ptr::null_mut(), ptr::null_mut());
@@ -95,7 +90,7 @@ impl Layout {
                     ..*self
                 };
                 let src = std::slice::from_raw_parts(scan, len as usize);
-                layout.copy(src, out, width, height)
+                layout.copy(src, out, crop)
             } else {
                 Err(MF_E_BUFFERTOOSMALL.into())
             };
@@ -104,21 +99,32 @@ impl Layout {
         }
     }
 
-    fn copy(&self, src: &[u8], out: &mut Vec<u8>, width: usize, height: usize) -> Result<()> {
+    fn copy(&self, src: &[u8], out: &mut Vec<u8>, crop: Crop) -> Result<()> {
+        let Crop {
+            left,
+            top,
+            width,
+            height,
+        } = crop;
+        // 某些驱动将 1080 行填充到 1088 行。UV 平面在填充行之后。
         let luma = self.stride * self.lines;
-        if width > self.stride || height > self.lines || src.len() < luma + self.stride * height / 2
+        let bottom = top + height;
+        if left + width > self.stride
+            || bottom > self.lines
+            || src.len() < luma + self.stride * bottom / 2
         {
             return Err(MF_E_BUFFERTOOSMALL.into());
         }
         out.clear();
         out.reserve(width * height * 3 / 2);
-        // 某些驱动将 1080 行填充到 1088 行。UV 平面从编码高度处开始。
-        for (plane, n) in [(&src[..luma], height), (&src[luma..], height / 2)] {
+        let y = &src[self.stride * top..luma];
+        let uv = &src[luma + self.stride * (top / 2)..];
+        for (plane, n) in [(y, height), (uv, height / 2)] {
             if width == self.stride {
                 out.extend_from_slice(&plane[..width * n]);
             } else {
                 for row in plane.chunks_exact(self.stride).take(n) {
-                    out.extend_from_slice(&row[..width]);
+                    out.extend_from_slice(&row[left..left + width]);
                 }
             }
         }
@@ -271,21 +277,52 @@ impl Decoder {
         }
         unsafe {
             let bytes = sample?.ConvertToContiguousBuffer()?;
-            let width = chunk.meta.width as usize;
-            let height = chunk.meta.height as usize;
+            let crop = Crop::new(self.format, chunk.meta);
             if let Ok(surface) = bytes.cast::<IMF2DBuffer2>() {
                 return self
                     .layout
-                    .read_surface(&surface, buffer, width, height)
+                    .read_surface(&surface, buffer, crop)
                     .map(|_| true);
             }
             let mut ptr = ptr::null_mut();
             let mut len = 0;
             bytes.Lock(&mut ptr, None, Some(&mut len))?;
             let slice = std::slice::from_raw_parts(ptr, len as usize);
-            let result = self.layout.copy(slice, buffer, width, height);
+            let result = self.layout.copy(slice, buffer, crop);
             bytes.Unlock()?;
             result.map(|_| true)
         }
     }
+}
+
+#[test]
+fn centered_nv12_skips_padding_and_aligns_chroma() {
+    use bork_engine::{Profile, VideoMeta};
+    let layout = Layout {
+        stride: 12,
+        lines: 12,
+        buffer: None,
+    };
+    let format = VideoFormat {
+        profile: Profile::Baseline,
+        width: 10,
+        height: 8,
+    };
+    let meta = VideoMeta {
+        key: true,
+        timestamp: 0,
+        duration: 33333,
+        width: 4,
+        height: 2,
+    };
+    // 横纵各留 6 像素黑边。起点从 (3, 3) 向下对齐到 (2, 2)，UV 行号为 1。
+    let mut src = [0; 12 * 12 * 3 / 2];
+    src[2 * 12 + 2..][..4].fill(80);
+    src[3 * 12 + 2..][..4].fill(90);
+    src[12 * 12 + 12 + 2..][..4].copy_from_slice(&[100, 140, 110, 150]);
+    let mut out = vec![];
+    layout
+        .copy(&src, &mut out, Crop::new(format, meta))
+        .unwrap();
+    assert_eq!(out, [80, 80, 80, 80, 90, 90, 90, 90, 100, 140, 110, 150]);
 }

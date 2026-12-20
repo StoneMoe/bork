@@ -21,7 +21,7 @@ interface Host {
     fun share()
     fun saveDiagnostics()
     fun sendFile(peer: String)
-    fun saveFile(transfer: String, name: String)
+    fun pickFolder()
     fun watch(peer: String)
 }
 
@@ -89,11 +89,20 @@ data class Transfer(
     val size: Long,
     val transferred: Long,
     val terminal: Boolean,
+    val failure: String? = null,
 ) {
     val incoming get() = !outgoing && status == "offered"
+    val sizeText get() = fileSize(size)
+    val showProgress get() = (status == "transferring" || status == "waiting") && transferred < size
+    val progress get() = transferred.toFloat() / size.coerceAtLeast(1)
+    val percent get() = "${transferred * 100 / size.coerceAtLeast(1)}%"
 }
 
-enum class Export { Saving, Retry }
+private sealed interface Export {
+    data object Saving : Export
+    data object Retry : Export
+    data class Saved(val name: String) : Export
+}
 
 // 快照只在主线程替换。页面重建时宿主可直接注入新模型，不需要重新入房。
 class Model(internal val host: Host, snapshot: String, val version: String) {
@@ -109,7 +118,9 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     var denied by mutableStateOf(false)
         private set
     internal var form by mutableStateOf<Form?>(null)
-    internal val exports = mutableStateMapOf<String, Export>()
+    private val exports = mutableStateMapOf<String, Export>()
+    private var unchecked by mutableStateOf(emptySet<String>())
+    private var choosingFolderFor = emptyList<Transfer>()
     private var waitingForMic = false
     val roomId get() = state.room?.id
     val inRoom get() = roomId != null
@@ -119,12 +130,30 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     fun update(snapshot: String) {
         val previous = state
         state = Json.decodeFromString<State>(snapshot)
-        if (roomId != previous.room?.id) exports.clear()
+        if (roomId != previous.room?.id) {
+            exports.clear()
+            unchecked = emptySet()
+            choosingFolderFor = emptyList()
+        } else if (state.room?.files != previous.room?.files) {
+            if (unchecked.isNotEmpty()) unchecked = unchecked.intersect(incomingFiles.map { it.id }.toSet())
+            if (exports.isNotEmpty()) keepPendingExports(previous.room?.files.orEmpty())
+        }
         if (!inRoom || audioFailed) waitingForMic = false
         if (!inRoom && previous.room != null && state.issue == "network") notifyUser("network")
         if (inRoom) form = null
         if (waitingForMic && state.audio.capture) enableMicrophone()
         if (state !== previous) changed?.invoke()
+    }
+
+    // 引擎可以淘汰已校验的旧记录。系统导出尚未成功时，保留这行和重试所需的文件信息。
+    private fun keepPendingExports(previous: List<Transfer>) {
+        val room = state.room ?: return
+        val current = room.files.map { it.id }.toSet()
+        val pending = previous.filter { file ->
+            file.id !in current && exports[file.id]?.let { it !is Export.Saved } == true
+        }
+        if (pending.isNotEmpty()) state = state.copy(room = room.copy(files = pending + room.files))
+        exports.keys.retainAll(current + pending.map { it.id })
     }
 
     // 从仅播放切到双工时，系统授权成功可能早于音频设备启动。
@@ -145,27 +174,63 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     fun takeNotice(): String? = notice.also { notice = null }
     fun message(code: String) = state.message(code)
     fun systemLanguage(value: String) = send("systemLanguage", value)
+
+    val incomingFiles get() = state.room?.files.orEmpty().filter { it.incoming }
+    val selectedFiles get() = incomingFiles.filter { isSelected(it.id) }
+    val selectedSize get() = fileSize(selectedFiles.sumOf { it.size })
+    fun isSelected(id: String) = id !in unchecked
+    fun toggleFile(id: String) {
+        unchecked = if (isSelected(id)) unchecked + id else unchecked - id
+        changed?.invoke()
+    }
+    fun selectAllFiles(selected: Boolean) {
+        unchecked = if (selected) emptySet() else incomingFiles.map { it.id }.toSet()
+        changed?.invoke()
+    }
+
+    fun saveFile(file: Transfer) = chooseFolder(listOf(file))
+    fun saveSelected() = chooseFolder(selectedFiles)
+
+    private fun chooseFolder(files: List<Transfer>) {
+        if (files.isEmpty()) return
+        // 目录授权只覆盖点击时的文件。选择期间新到的提议留给下一次确认。
+        choosingFolderFor = files
+        host.pickFolder()
+    }
+
+    fun takeFolderSelection(): List<Transfer> {
+        val files = choosingFolderFor
+        choosingFolderFor = emptyList()
+        val current = state.room?.files.orEmpty()
+        return files.filter { it in current && (it.incoming || exports[it.id] == Export.Retry) }
+    }
+
     // 引擎校验、落盘后，文档提供方仍可能拒绝导出。保留可重试状态，直到导出成功或离房。
     fun saving(id: String) {
         exports[id] = Export.Saving
         changed?.invoke()
     }
-    fun saveResult(id: String, success: Boolean) {
-        if (success) {
-            exports.remove(id)
-            notifyUser("saved")
-        } else {
-            exports[id] = Export.Retry
-            notifyUser("saveFailed")
-        }
+    fun saveResult(id: String, savedName: String?) {
+        exports[id] = if (savedName != null) Export.Saved(savedName) else Export.Retry
+        notifyUser(if (savedName != null) "saved" else "saveFailed")
     }
     fun transferStatus(id: String): String? = state.room?.files?.find { it.id == id }?.status
     val hasSaveFailure get() = Export.Retry in exports.values
-    fun exportState(id: String) = exports[id]
-    fun transferStatusText(file: Transfer) = when (exports[file.id]) {
-        Export.Saving -> state.t("正在保存", "Saving")
-        Export.Retry -> state.t("保存失败", "Save failed")
-        null -> state.status(file.status)
+    fun canRetry(file: Transfer) = exports[file.id] == Export.Retry
+    fun fileName(file: Transfer) = (exports[file.id] as? Export.Saved)?.name ?: file.name
+
+    // 接收端引擎完成校验后，系统文档提供方可能仍在保存。此时不能移除重试入口。
+    fun canDismiss(file: Transfer) = file.terminal &&
+        (file.outgoing || file.status != "completed" || exports[file.id] is Export.Saved)
+
+    fun transferStatusText(file: Transfer) = when {
+        canRetry(file) -> state.t("保存失败", "Save failed")
+        file.terminal && !canDismiss(file) -> state.t("正在保存", "Saving")
+        file.status == "failed" -> state.fileFailure(file)
+        file.incoming -> state.t("待接收", "Incoming")
+        file.status == "transferring" && file.size == file.transferred && !file.outgoing ->
+            state.t("校验中", "Verifying")
+        else -> state.status(file.status)
     }
 
     fun send(op: String, value: String) = command(op, JsonPrimitive(value))
@@ -181,6 +246,17 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
 }
 
 internal enum class Form { Create, Join }
+
+internal fun fileSize(bytes: Long): String {
+    val (scale, unit) = when {
+        bytes >= (1L shl 30) -> (1L shl 30) to "GiB"
+        bytes >= (1L shl 20) -> (1L shl 20) to "MiB"
+        bytes >= 1024 -> 1024L to "KiB"
+        else -> return "$bytes B"
+    }
+    val tenths = bytes * 10 / scale
+    return "${tenths / 10}.${tenths % 10} $unit"
+}
 
 internal fun State.message(code: String) = when (code) {
     "invalidName" -> t("房间名称限 1 到 64 个字符", "Use 1–64 characters for the room name")
@@ -198,12 +274,25 @@ internal fun State.message(code: String) = when (code) {
 }
 
 internal fun State.status(code: String) = when (code) {
-    "offered" -> t("等待接收", "Pending")
+    "offered" -> t("等待对方确认", "Awaiting acceptance")
+    "queued" -> t("排队中", "Queued")
     "accepting", "preparing" -> t("准备中", "Preparing")
-    "transferring" -> t("传输中", "Transferring")
-    "waiting" -> t("等待确认", "Awaiting confirmation")
+    "transferring", "waiting" -> t("传输中", "Transferring")
     "completed" -> t("已完成", "Completed")
     "rejected" -> t("已拒绝", "Declined")
     "canceled" -> t("已取消", "Cancelled")
     else -> t("失败", "Failed")
+}
+
+private fun State.fileFailure(file: Transfer) = when (file.failure) {
+    "integrity" -> t("文件校验失败", "Integrity check failed")
+    "timeout" -> t("传输超时", "Transfer timed out")
+    "disconnected" -> t("连接已断开", "Disconnected")
+    "tooLarge" -> t("文件超过 1 GiB", "Exceeds 1 GiB")
+    "busy" -> t("传输繁忙", "Transfers busy")
+    "invalidName" -> t("文件名无效", "Invalid file name")
+    "exists" -> t("目标冲突，未覆盖", "Target conflict")
+    "missing" -> t("传输已失效", "Transfer expired")
+    "io" -> if (file.outgoing) t("读取失败", "Read failed") else t("保存失败", "Save failed")
+    else -> t("传输失败", "Transfer failed")
 }

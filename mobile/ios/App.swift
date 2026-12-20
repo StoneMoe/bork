@@ -146,7 +146,7 @@ final class MobileHost: NSObject, Host {
     }
 
     func sendFile(peer: String) { documents.pickSource(peer) }
-    func saveFile(transfer: String, name: String) { documents.pickFolder(transfer, name: name) }
+    func pickFolder() { documents.pickFolder() }
     func watch(peer: String) {
         let player = ScreenPlayer(host: self, peer: peer)
         player.modalPresentationStyle = .fullScreen

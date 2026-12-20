@@ -11,6 +11,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .flag_if_supported("/utf-8")
         .flag_if_supported("/EHsc")
         .file("native/windows/video_capture_windows.cc")
         .file("native/windows/audio_guids.cc")
@@ -21,6 +22,7 @@ fn main() {
         .compile("bork_loopback");
     for lib in [
         "d3d11",
+        "d3dcompiler",
         "dxgi",
         "dxguid",
         "mfplat",
@@ -30,6 +32,7 @@ fn main() {
         "ole32",
         "oleaut32",
         "runtimeobject",
+        "user32",
         "uuid",
         "mmdevapi",
     ] {

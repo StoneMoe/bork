@@ -1,13 +1,13 @@
 use super::*;
 use bork_media::{Encoder, FRAME_SAMPLES, Gain, Mixer, Processing, rms};
-use callback::{Cycle, Playback};
+use callback::{Cycle, Playback, ProcessorPort};
 use device::Running;
 
 pub(super) struct Worker {
     inbox: Arc<Mutex<Inbox>>,
     gates: Arc<Gates>,
     settings: AudioSettings,
-    frames: watch::Sender<Option<Encoded>>,
+    frames: mpsc::Sender<Encoded>,
     reports: watch::Sender<AudioStatus>,
     status: AudioStatus,
     mixer: Mixer,
@@ -25,7 +25,7 @@ impl Worker {
         inbox: Arc<Mutex<Inbox>>,
         gates: Arc<Gates>,
         settings: AudioSettings,
-        frames: watch::Sender<Option<Encoded>>,
+        frames: mpsc::Sender<Encoded>,
         reports: watch::Sender<AudioStatus>,
     ) -> Self {
         Self {
@@ -66,7 +66,7 @@ impl Worker {
                 device = self.open();
             }
             if let Some(device) = &mut device {
-                self.process_device(device, &mut encoder);
+                self.process_device(&mut device.port, &mut encoder);
                 thread::park_timeout(Duration::from_secs(1));
             } else if self.settings.suspended {
                 // 宿主暂停了音频会话，等恢复命令或离房通知。
@@ -152,12 +152,13 @@ impl Worker {
         Some(restart)
     }
 
-    fn process_device(&mut self, run: &mut Running, encoder: &mut Encoder) {
-        let Some(latest) = std::iter::from_fn(|| run.port.recorded.pop().ok()).last() else {
-            return;
-        };
-        let playback = self.process(latest, encoder);
-        let _ = run.port.render.push(playback);
+    fn process_device(&mut self, port: &mut ProcessorPort, encoder: &mut Encoder) {
+        // 只取末帧会让 20 ms 一批的设备永久缺少相邻的两个语音帧，接收端无法开始播放。
+        for cycle in std::iter::from_fn(|| port.recorded.pop().ok()).take(MAX_BATCH) {
+            if cycle.at.elapsed() < BUFFER_TIME {
+                let _ = port.render.push(self.process(cycle, encoder));
+            }
+        }
     }
 
     fn process(&mut self, cycle: Cycle, encoder: &mut Encoder) -> Playback {
@@ -207,12 +208,12 @@ impl Worker {
         self.meter(&cycle.mic);
         match encoder.encode(&cycle.mic) {
             Ok(Some(data)) => {
-                self.frames.send_replace(Some(Encoded {
+                let _ = self.frames.try_send(Encoded {
                     generation,
                     timestamp: cycle.timestamp,
                     data,
                     deadline: Instant::now() + Duration::from_millis(20),
-                }));
+                });
             }
             Ok(None) => {}
             Err(e) => self.status.error = Some(e.to_string()),
@@ -284,4 +285,44 @@ impl Worker {
 
 fn level(rms: f32) -> u8 {
     (rms * 100.).round().clamp(0., 100.) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_wake_processes_two_frames_in_both_directions() {
+        let gates = Arc::new(Gates::default());
+        let (mut callback, mut port) = callback::pair(gates.clone());
+        let mut record = callback.separate_capture();
+        let (frames, mut encoded) = mpsc::channel(MAX_BATCH);
+        let settings = AudioSettings {
+            echo: false,
+            noise: false,
+            ..Default::default()
+        };
+        let mut worker = Worker::new(
+            Default::default(),
+            gates,
+            settings,
+            frames,
+            watch::channel(Default::default()).0,
+        );
+        worker.status.capture = true;
+        worker.tone = Some(tone::Tone::new(Cue::Joined));
+        let mut encoder = Encoder::voice().unwrap();
+        let mic: bork_media::PcmFrame = std::array::from_fn(|i| 0.2 * (i as f32 * 0.04).sin());
+        record(&mic);
+        record(&mic);
+        let mut output = [0.; 2 * FRAME_SAMPLES];
+        callback.transfer(&mut output, &[]);
+        worker.process_device(&mut port, &mut encoder);
+        assert_eq!(encoded.try_recv().unwrap().timestamp, 0);
+        assert_eq!(encoded.try_recv().unwrap().timestamp, FRAME_SAMPLES as u32);
+        callback.transfer(&mut output, &[]);
+        for frame in output.as_chunks::<FRAME_SAMPLES>().0 {
+            assert!(rms(frame) > 0.);
+        }
+    }
 }

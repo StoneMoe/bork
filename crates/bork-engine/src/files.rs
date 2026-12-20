@@ -1,25 +1,65 @@
-//! 每次操作独占一个文件句柄。房间任务只移交句柄，摘要和读写在阻塞线程执行。
+//! 每次操作独占文件句柄。房间任务只移交句柄，摘要和读写在阻塞线程执行。
 use crate::{FileError, TransferId};
 use bork_core::room::{BLOCK, FileIo, FileResult, Input, MAX_FILE_BYTES};
 use sha2::{Digest, Sha256};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read, Seek, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 use tempfile::NamedTempFile;
 use tokio::{sync::Semaphore, task::JoinSet};
 
+#[derive(Default)]
+pub enum SaveMode {
+    #[default]
+    Create,
+    Replace(ExistingFile),            // 只替换用户在保存框里确认的文件。
+    KeepBoth(Arc<OnceLock<PathBuf>>), // 提交时才知道避开重名后的实际路径。
+}
+
+impl SaveMode {
+    pub fn from_dialog(path: &Path) -> Result<Self, FileError> {
+        Ok(ExistingFile::at(path)?.map_or(Self::Create, Self::Replace))
+    }
+}
+
+#[derive(PartialEq)]
+pub struct ExistingFile {
+    file: same_file::Handle,
+    modified: SystemTime,
+    len: u64,
+}
+
+impl ExistingFile {
+    /// 保存框确认覆盖后立即记录原文件。传输期间，同一路径可能被替换或原地修改。
+    pub fn at(path: &Path) -> Result<Option<Self>, FileError> {
+        let file = match same_file::Handle::from_path(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(problem(e)),
+        };
+        let info = file.as_file().metadata().map_err(problem)?;
+        Ok(Some(Self {
+            file,
+            modified: info.modified().map_err(problem)?,
+            len: info.len(),
+        }))
+    }
+}
+
 enum Handle {
-    Path(PathBuf),
+    Path(PathBuf, SaveMode),
     Source(File),
     Destination {
         path: PathBuf,
+        mode: SaveMode,
         temp: NamedTempFile,
         hash: Sha256,
     },
@@ -43,7 +83,7 @@ impl Task {
     fn run(&mut self, job: FileIo) -> Result<FileResult, FileError> {
         self.check()?;
         match (job, &mut self.handle) {
-            (FileIo::Hash, Handle::Path(path)) => {
+            (FileIo::Hash, Handle::Path(path, _)) => {
                 let mut file = File::open(path).map_err(problem)?;
                 let info = file.metadata().map_err(problem)?;
                 if !info.is_file() {
@@ -59,14 +99,15 @@ impl Task {
                     digest,
                 })
             }
-            (FileIo::Create, Handle::Path(path)) => {
-                if path.try_exists().map_err(problem)? {
+            (FileIo::Create, Handle::Path(path, mode)) => {
+                if matches!(mode, SaveMode::Create) && path.try_exists().map_err(problem)? {
                     return Err(FileError::Exists);
                 }
                 let parent = path.parent().ok_or(FileError::Io)?;
                 let temp = NamedTempFile::new_in(parent).map_err(problem)?;
                 self.handle = Handle::Destination {
                     path: path.clone(),
+                    mode: std::mem::take(mode),
                     temp,
                     hash: Sha256::new(),
                 };
@@ -102,8 +143,12 @@ impl Task {
     }
 
     fn save(&mut self, expected: [u8; 32]) -> Result<FileResult, FileError> {
-        let Handle::Destination { path, temp, hash } =
-            std::mem::replace(&mut self.handle, Handle::Closed)
+        let Handle::Destination {
+            path,
+            mode,
+            temp,
+            hash,
+        } = std::mem::replace(&mut self.handle, Handle::Closed)
         else {
             return Err(FileError::Io);
         };
@@ -111,11 +156,61 @@ impl Task {
             return Err(FileError::Integrity);
         }
         temp.as_file().sync_all().map_err(problem)?;
-        self.check()?;
-        // 选完路径后其他进程仍可能创建同名文件。只在这里提交，永不覆盖已有内容。
-        temp.persist_noclobber(path).map_err(|e| problem(e.error))?;
+        match mode {
+            SaveMode::KeepBoth(saved) => {
+                let path = self.save_unique(temp, path)?;
+                let _ = saved.set(path);
+            }
+            SaveMode::Create => {
+                self.check()?;
+                temp.persist_noclobber(path).map_err(|e| problem(e.error))?;
+            }
+            SaveMode::Replace(original) => {
+                if ExistingFile::at(&path)? != Some(original) {
+                    return Err(FileError::Exists);
+                }
+                self.check()?;
+                temp.persist(path).map_err(|e| problem(e.error))?;
+            }
+        }
         Ok(FileResult::Saved)
     }
+
+    fn save_unique(&self, mut temp: NamedTempFile, path: PathBuf) -> Result<PathBuf, FileError> {
+        // 其他成员可能同时送来同名文件。直接尝试无覆盖提交，冲突时复用已校验的临时文件。
+        let mut candidate = path.clone();
+        let mut index = 2;
+        loop {
+            self.check()?;
+            match temp.persist_noclobber(&candidate) {
+                Ok(_) => return Ok(candidate),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists || candidate.is_dir() => {
+                    temp = e.file;
+                    candidate = numbered_path(&path, index)?;
+                    index += 1;
+                }
+                Err(e) => return Err(problem(e.error)),
+            }
+        }
+    }
+}
+
+fn numbered_path(path: &Path, index: usize) -> Result<PathBuf, FileError> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or(FileError::InvalidName)?;
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let suffix = format!(" ({index}){ext}");
+    // 收到的文件名可能正好占满 255 字节。给编号留出位置，保留完整扩展名。
+    let limit = 255usize
+        .checked_sub(suffix.len())
+        .ok_or(FileError::InvalidName)?;
+    let stem = &stem[..stem.floor_char_boundary(limit)];
+    Ok(path.with_file_name(format!("{stem}{suffix}")))
 }
 
 fn problem(error: io::Error) -> FileError {
@@ -158,12 +253,12 @@ impl Files {
         }
     }
 
-    pub fn attach(&mut self, id: TransferId, path: PathBuf) {
+    pub fn attach(&mut self, id: TransferId, path: PathBuf, mode: SaveMode) {
         self.slots.insert(
             id,
             Slot {
                 canceled: Arc::default(),
-                handle: Some(Handle::Path(path)),
+                handle: Some(Handle::Path(path, mode)),
             },
         );
     }
@@ -224,11 +319,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_save_keeps_a_file_created_during_the_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.txt", "字".repeat(83)));
+        let saved = Arc::new(OnceLock::new());
+        let mut task = Task {
+            handle: Handle::Path(path.clone(), SaveMode::KeepBoth(saved.clone())),
+            canceled: Arc::default(),
+        };
+        task.run(FileIo::Create).unwrap();
+        std::fs::write(&path, b"existing").unwrap();
+        task.run(FileIo::Finalize(Sha256::digest([]).into()))
+            .unwrap();
+        let actual = saved.get().unwrap();
+        assert_eq!(
+            *actual,
+            dir.path().join(format!("{} (2).txt", "字".repeat(82)))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        assert_eq!(std::fs::metadata(actual).unwrap().len(), 0);
+    }
+
+    #[test]
     fn bad_digest_never_publishes_and_late_finish_cannot_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("空文件");
         let mut task = Task {
-            handle: Handle::Path(path.clone()),
+            handle: Handle::Path(path.clone(), SaveMode::Create),
             canceled: Arc::default(),
         };
         task.run(FileIo::Create).unwrap();
@@ -237,7 +354,7 @@ mod tests {
             Err(FileError::Integrity)
         ));
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-        task.handle = Handle::Path(path.clone());
+        task.handle = Handle::Path(path.clone(), SaveMode::Create);
         task.run(FileIo::Create).unwrap();
         std::fs::write(&path, b"existing").unwrap();
         let digest = Sha256::digest([]).into();
@@ -246,5 +363,15 @@ mod tests {
             Err(FileError::Exists)
         ));
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+
+        task.handle = Handle::Path(path.clone(), SaveMode::from_dialog(&path).unwrap());
+        task.run(FileIo::Create).unwrap();
+        std::fs::rename(&path, dir.path().join("原文件")).unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+        assert!(matches!(
+            task.run(FileIo::Finalize(digest)),
+            Err(FileError::Exists)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"replaced");
     }
 }

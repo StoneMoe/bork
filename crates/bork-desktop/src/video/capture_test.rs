@@ -89,7 +89,8 @@ fn window_through_udp() {
     let row = &pixels[y * w..(y + 1) * w];
     let x = row.iter().position(|v| *v > 165).unwrap() + 64;
     let uv = &pixels[w * h + y / 2 * w..];
-    assert!(row[16] < 75 && uv[16] > 140 && uv[17] < 135);
+    // 深蓝背景按 BT.709 有限范围换算后 Y 约为 59。亮度过低也应使测试失败。
+    assert!((48..=70).contains(&row[16]) && uv[16] > 140 && uv[17] < 135);
     assert!(row[x] > 165 && uv[x & !1] < 80 && uv[x | 1] > 140);
     drop(remote);
     let again = reader(&a, &b);

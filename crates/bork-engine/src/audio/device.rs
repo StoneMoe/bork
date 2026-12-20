@@ -1,5 +1,6 @@
 use super::callback::{self, Gates, ProcessorPort};
 use super::{AudioSettings, DeviceList};
+use bork_media::FRAME_SAMPLES;
 use maudio::{
     MaResult,
     audio::sample_rate::SampleRate,
@@ -18,6 +19,12 @@ struct Catalog {
     context: Context,
     inputs: Vec<(String, DeviceId)>,
     outputs: Vec<(String, DeviceId)>,
+}
+
+enum Streams {
+    Playback,
+    Duplex,
+    Separate,
 }
 
 fn native_context() -> MaResult<Context> {
@@ -69,18 +76,19 @@ impl Catalog {
         &self,
         settings: &AudioSettings,
         gates: Arc<Gates>,
-        capture: bool,
+        streams: Streams,
     ) -> MaResult<Running> {
         let input = self.inputs.iter().find(|(n, _)| *n == settings.input);
         let output = self.outputs.iter().find(|(n, _)| *n == settings.output);
         let (mut cb, port) = callback::pair(gates);
-        let mut device = if capture {
+        let mut microphone = None;
+        let mut device = if matches!(streams, Streams::Duplex) {
             let mut b = DeviceBuilder::duplex().new::<f32, f32>();
             b.context(&self.context)
                 .capture_channels(1)
                 .playback_channels(1)
                 .sample_rate(SampleRate::Sr48000)
-                .period_size_frames(480);
+                .period_size_frames(FRAME_SAMPLES as u32);
             if let Some((_, id)) = input {
                 b.capture_device_id(id);
             }
@@ -89,11 +97,14 @@ impl Catalog {
             }
             b.with_callback(move |_, out, mic| cb.transfer(out, mic))?
         } else {
+            if matches!(streams, Streams::Separate) {
+                microphone = Some(self.start_microphone(&mut cb, input.map(|(_, id)| id))?);
+            }
             let mut b = DeviceBuilder::playback().f32();
             b.context(&self.context)
                 .playback_channels(1)
                 .sample_rate(SampleRate::Sr48000)
-                .period_size_frames(480);
+                .period_size_frames(FRAME_SAMPLES as u32);
             if let Some((_, id)) = output {
                 b.playback_device_id(id);
             }
@@ -102,10 +113,30 @@ impl Catalog {
         device.device_start()?;
         Ok(Running {
             device,
+            microphone,
             port,
-            capture,
+            capture: !matches!(streams, Streams::Playback),
             devices: self.devices(),
         })
+    }
+
+    fn start_microphone(
+        &self,
+        cb: &mut callback::Callback,
+        input: Option<&DeviceId>,
+    ) -> MaResult<Device<f32>> {
+        let mut b = DeviceBuilder::capture().f32();
+        b.context(&self.context)
+            .capture_channels(1)
+            .sample_rate(SampleRate::Sr48000)
+            .period_size_frames(FRAME_SAMPLES as u32);
+        if let Some(id) = input {
+            b.capture_device_id(id);
+        }
+        let mut record = cb.separate_capture();
+        let mut device = b.with_callback(move |_, mic| record(mic))?;
+        device.device_start()?;
+        Ok(device)
     }
 }
 
@@ -118,6 +149,7 @@ pub fn enumerate() -> Result<DeviceList, String> {
 
 pub(super) struct Running {
     device: Device<f32>,
+    microphone: Option<Device<f32>>,
     pub port: ProcessorPort,
     pub capture: bool,
     pub devices: DeviceList,
@@ -126,16 +158,23 @@ pub(super) struct Running {
 impl Running {
     pub fn open(settings: &AudioSettings, gates: Arc<Gates>) -> MaResult<Self> {
         let catalog = Catalog::load(native_context()?)?;
+        // AAudio 回调帧数可变时，miniaudio 双工会按整个缓冲容量预取，
+        // 把几十毫秒的语音挤进一次回调。录音环为空时还会跳过播放。
+        let streams = if cfg!(target_os = "android") {
+            Streams::Separate
+        } else {
+            Streams::Duplex
+        };
         if settings.allow_capture
-            && let Ok(duplex) = catalog.start(settings, gates.clone(), true)
+            && let Ok(duplex) = catalog.start(settings, gates.clone(), streams)
         {
             return Ok(duplex);
         }
-        catalog.start(settings, gates, false)
+        catalog.start(settings, gates, Streams::Playback)
     }
 
     pub fn active(&self) -> bool {
-        self.device.is_started()
+        self.device.is_started() && self.microphone.as_ref().is_none_or(DeviceOps::is_started)
     }
 }
 
@@ -149,9 +188,9 @@ mod tests {
             .build()
             .unwrap();
         let catalog = Catalog::load(ctx).unwrap();
-        for capture in [true, false, true] {
+        for streams in [Streams::Duplex, Streams::Playback, Streams::Separate] {
             let mut run = catalog
-                .start(&AudioSettings::default(), Arc::default(), capture)
+                .start(&AudioSettings::default(), Arc::default(), streams)
                 .unwrap();
             let start = std::time::Instant::now();
             while run.port.recorded.is_empty() && start.elapsed().as_secs() < 2 {

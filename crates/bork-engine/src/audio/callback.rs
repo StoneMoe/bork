@@ -46,11 +46,18 @@ pub(super) struct ProcessorPort {
     pub render: Producer<Playback>,
 }
 
+struct Recording {
+    generation: u64,
+    at: Instant,
+    samples: PcmFrame,
+}
+
 pub(super) struct Callback {
     gates: Arc<Gates>,
     wake: thread::Thread,
     record: Producer<Cycle>,
     rendered: Consumer<Playback>,
+    microphone: Option<Consumer<Recording>>,
     at: usize,
     clock: u32,
     mic: PcmFrame,
@@ -60,14 +67,15 @@ pub(super) struct Callback {
 }
 
 pub(super) fn pair(gates: Arc<Gates>) -> (Callback, ProcessorPort) {
-    let (record, recorded) = RingBuffer::new(3);
-    let (render, rendered) = RingBuffer::new(3);
+    let (record, recorded) = RingBuffer::new(MAX_BATCH);
+    let (render, rendered) = RingBuffer::new(MAX_BATCH);
     (
         Callback {
             gates,
             wake: thread::current(),
             record,
             rendered,
+            microphone: None,
             at: 0,
             clock: 0,
             mic: SILENCE,
@@ -80,10 +88,43 @@ pub(super) fn pair(gates: Arc<Gates>) -> (Callback, ProcessorPort) {
 }
 
 impl Callback {
+    // miniaudio 默认启用固定长度回调。即使 AAudio 分块大小可变，
+    // 单声道录音也会先拼满 period_size_frames 指定的一帧才交给这里。
+    // 播放不等录音，断流时仍按时混音。
+    pub fn separate_capture(&mut self) -> impl FnMut(&[f32]) + use<> {
+        let (mut tx, rx) = RingBuffer::new(MAX_BATCH);
+        self.microphone = Some(rx);
+        let gates = self.gates.clone();
+        move |input| {
+            let generation = gates.generation();
+            if generation & 1 == 0
+                && let Ok(samples) = input.try_into()
+            {
+                let _ = tx.push(Recording {
+                    generation,
+                    at: Instant::now(),
+                    samples,
+                });
+            }
+        }
+    }
+
+    fn recorded_frame(&mut self) -> PcmFrame {
+        let Some(rx) = &mut self.microphone else {
+            return self.mic;
+        };
+        while let Ok(frame) = rx.pop() {
+            if frame.generation == self.generation && frame.at.elapsed() < BUFFER_TIME {
+                return frame.samples;
+            }
+        }
+        SILENCE
+    }
+
     fn begin(&mut self) {
         self.generation = self.gates.generation();
         while let Ok(frame) = self.rendered.pop() {
-            if frame.at.elapsed() < Duration::from_millis(30) {
+            if frame.at.elapsed() < BUFFER_TIME {
                 self.reference = frame.frame;
                 self.local_only = frame.local_only;
                 return;
@@ -98,7 +139,7 @@ impl Callback {
 
     fn complete(&mut self) {
         let cycle = Cycle {
-            mic: self.mic,
+            mic: self.recorded_frame(),
             reference: self.reference,
             timestamp: self.clock,
             generation: self.generation,

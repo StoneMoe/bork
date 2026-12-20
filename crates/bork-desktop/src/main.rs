@@ -4,6 +4,7 @@ mod icons;
 mod lobby;
 mod room;
 mod settings;
+mod startup;
 mod style;
 mod update;
 mod video;
@@ -65,12 +66,12 @@ fn open_engine() -> Result<Engine, bork_engine::Error> {
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     init_logging();
-    let engine = open_engine()?;
+    let engine = open_engine();
     let icon = eframe::icon_data::from_png_bytes(LOGO)?;
     let viewport = egui::ViewportBuilder::default()
         .with_title("Bork")
         .with_icon(icon)
-        .with_decorations(!cfg!(windows))
+        .with_decorations(!cfg!(windows) || engine.is_err())
         .with_inner_size([900.0, 620.0])
         .with_min_inner_size([800.0, 600.0]);
     let options = eframe::NativeOptions {
@@ -82,7 +83,15 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "Bork",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, engine)))),
+        Box::new(move |cc| {
+            Ok(match engine {
+                Ok(engine) => Box::new(app::App::new(cc, engine)) as Box<dyn eframe::App>,
+                Err(error) => {
+                    style::install(&cc.egui_ctx);
+                    Box::new(startup::Recovery::Failed(error))
+                }
+            })
+        }),
     )?;
     Ok(())
 }

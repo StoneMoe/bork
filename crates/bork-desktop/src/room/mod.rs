@@ -13,8 +13,13 @@ use crate::{
     style::{Text, colors},
     video::Player,
 };
-use bork_engine::{Engine, MemberState, PeerId, RoomSnapshot, Snapshot};
+use bork_engine::{Engine, MemberState, PeerId, RoomSnapshot, Snapshot, TransferId};
 use eframe::egui::{self, Align, Layout, Rect, Ui, UiBuilder, vec2};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Default)]
 pub struct RoomUi {
@@ -25,7 +30,9 @@ pub struct RoomUi {
     player: Option<Player>,
     gain: Option<controls::Gain>,
     choosing_recipient: bool, // 有传输记录时，用户可以从列表切到收件人选择页。
-    pub(crate) file_paths: std::collections::BTreeMap<bork_engine::TransferId, std::path::PathBuf>, // 本机选择的源文件或另存为路径，随传输记录移除。
+    file_error: Option<files::FileNotice>,
+    unchecked: BTreeSet<TransferId>, // 待接收文件默认选中，只记住用户取消勾选的项。
+    pub(crate) file_paths: BTreeMap<TransferId, Arc<OnceLock<PathBuf>>>, // 批量接收时由文件任务填入最终路径。
     #[cfg(feature = "screenshots")]
     pub preview_files: bool,
 }
@@ -35,6 +42,11 @@ impl RoomUi {
         let Some(room) = &state.room else { return };
         self.file_paths
             .retain(|id, _| room.transfers.iter().any(|t| t.id == *id));
+        self.unchecked.retain(|id| {
+            room.transfers
+                .iter()
+                .any(|t| t.id == *id && files::incoming(t))
+        });
         let active = owners(room);
         let selected = self
             .selected

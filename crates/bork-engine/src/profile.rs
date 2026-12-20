@@ -1,4 +1,4 @@
-use crate::{AudioSettings, Error, Invite, LocalRoom, MemberState, Shared, Snapshot};
+use crate::{AudioSettings, ConfigFile, Error, Invite, LocalRoom, MemberState, Shared, Snapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -6,8 +6,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::sync::watch;
-
-const PROFILE_FILE: &str = "preference.yml";
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Language {
@@ -100,17 +98,12 @@ pub(crate) struct Profile {
 
 impl Profile {
     fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(dir.join(PROFILE_FILE)) {
+        let bytes = match std::fs::read(dir.join(ConfigFile::Preferences.name())) {
             Ok(data) => data,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err),
         };
-        let mut profile: Self = yaml_serde::from_slice(&bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("无法解析 {PROFILE_FILE}"),
-            )
-        })?;
+        let mut profile: Self = ConfigFile::Preferences.parse(&bytes)?;
         profile.normalize_history();
         Ok(profile)
     }
@@ -129,13 +122,14 @@ impl Profile {
         self.history = history;
     }
 
-    fn save(&self, dir: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, dir: &Path) -> io::Result<()> {
         crate::config::ensure_dir(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         let data = yaml_serde::to_string(self).map_err(io::Error::other)?;
         temp.write_all(data.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(dir.join(PROFILE_FILE)).map_err(|e| e.error)?;
+        temp.persist(dir.join(ConfigFile::Preferences.name()))
+            .map_err(|e| e.error)?;
         Ok(())
     }
 

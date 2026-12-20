@@ -26,6 +26,7 @@ pub enum FileError {
 pub enum FileStatus {
     Preparing,
     Offered,
+    Queued, // 接收者已选定保存位置，正在等同一发送者的上一个文件传完。
     Accepting,
     Transferring,
     Waiting,
@@ -36,6 +37,10 @@ pub enum FileStatus {
 }
 
 impl FileStatus {
+    fn uses_data_channel(self) -> bool {
+        matches!(self, Self::Accepting | Self::Transferring | Self::Waiting)
+    }
+
     pub fn terminal(self) -> bool {
         matches!(
             self,
@@ -65,6 +70,7 @@ pub enum FileCommand {
     Accept(TransferId),
     Reject(TransferId),
     Cancel(TransferId),
+    Dismiss(TransferId), // 只移除本机已结束的记录，不撤销传输或删除文件。
 }
 
 #[derive(Debug)]
@@ -93,6 +99,7 @@ enum Control {
     Reject = 3,
     Cancel = 4,
     Ack = 5,
+    Queued = 6, // 只通知排队状态。旧客户端忽略此消息，双方仍用 Accept 启动正文传输。
 }
 
 fn valid_name(name: &str) -> bool {
@@ -159,10 +166,10 @@ impl Entry {
     }
 
     fn expired(&self, now: Instant) -> bool {
-        let timeout = if self.info.status == FileStatus::Offered {
-            600
-        } else {
-            120
+        let timeout = match self.info.status {
+            FileStatus::Queued if !self.info.outgoing => return false,
+            FileStatus::Offered => 600,
+            _ => 120,
         };
         !self.working
             && !self.info.status.terminal()
@@ -186,11 +193,14 @@ impl Room {
             return Err(FileError::Busy);
         }
         if self.files.len() >= MAX_RECORDS {
-            let n = self
-                .files
-                .iter()
-                .position(|e| e.info.status.terminal())
-                .ok_or(FileError::Busy)?;
+            let Some(n) = self.files.iter().position(|e| e.info.status.terminal()) else {
+                // 满额时结束对端的新提议，避免发送者一直等到超时。接收者没有主动拒绝。
+                if !info.outgoing {
+                    let cancel = info.control(Control::Cancel);
+                    self.queue_file(info.peer, Channel::FileControl, cancel);
+                }
+                return Err(FileError::Busy);
+            };
             self.files.remove(n);
         }
         self.files.push(Entry {
@@ -213,6 +223,18 @@ impl Room {
             FileCommand::Offer { id, peer, name } => self.offer_file(id, peer, name, out),
             FileCommand::Accept(id) => self.answer(id, true, out),
             FileCommand::Reject(id) => self.answer(id, false, out),
+            FileCommand::Dismiss(id) => {
+                // 快照生成后记录可能已被新传输淘汰。
+                if let Some(i) = self
+                    .files
+                    .iter()
+                    .position(|e| e.info.id == id && e.info.status.terminal())
+                {
+                    self.files.remove(i);
+                    out.push(Action::Changed);
+                }
+                Ok(())
+            }
             FileCommand::Cancel(id) => {
                 let index = self.transfer(id).ok_or(FileError::Missing)?;
                 self.control_file(index, Control::Cancel);
@@ -234,12 +256,6 @@ impl Room {
         }
         if !valid_name(&name) {
             return Err(FileError::InvalidName);
-        }
-        if self
-            .transfers()
-            .any(|t| t.peer == peer && t.outgoing && !t.status.terminal())
-        {
-            return Err(FileError::Busy);
         }
         let info = Transfer {
             id,
@@ -267,21 +283,42 @@ impl Room {
             self.finish_file(i, FileStatus::Rejected, out);
             return Ok(());
         }
-        if self.transfers().any(|other| {
-            other.peer == info.peer
-                && !other.outgoing
-                && other.status != FileStatus::Offered
-                && !other.status.terminal()
-        }) {
-            return Err(FileError::Busy);
+        if self.file_channel_busy(info) {
+            self.notify_file(i, Control::Queued)?;
+            self.files[i].change(self.now, FileStatus::Queued, out);
+        } else {
+            self.start_receiving(i, out);
         }
-        self.files[i].change(self.now, FileStatus::Accepting, out);
-        self.files[i].request(FileIo::Create, out);
         Ok(())
     }
 
-    fn queue_file(&mut self, i: usize, channel: Channel, data: Bytes) -> bool {
-        let id = self.files[i].info.peer;
+    fn file_channel_busy(&self, info: &Transfer) -> bool {
+        self.transfers().any(|t| {
+            t.peer == info.peer && t.outgoing == info.outgoing && t.status.uses_data_channel()
+        })
+    }
+
+    fn start_receiving(&mut self, i: usize, out: &mut Actions) {
+        self.files[i].change(self.now, FileStatus::Accepting, out);
+        self.files[i].request(FileIo::Create, out);
+    }
+
+    fn start_next_receive(&mut self, peer: PeerId, out: &mut Actions) {
+        // 接收端的排队时间只在用户确认时写入，按确认顺序接收。
+        let next = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.info.peer == peer && !e.info.outgoing && e.info.status == FileStatus::Queued
+            })
+            .min_by_key(|(_, e)| e.updated);
+        if let Some((i, _)) = next {
+            self.start_receiving(i, out);
+        }
+    }
+
+    fn queue_file(&mut self, id: PeerId, channel: Channel, data: Bytes) -> bool {
         let Some(peer) = self.peers.get_mut(&id).filter(|p| p.path().is_some()) else {
             return false;
         };
@@ -290,7 +327,8 @@ impl Room {
     }
 
     fn control_file(&mut self, i: usize, kind: Control) -> bool {
-        self.queue_file(i, Channel::FileControl, self.files[i].info.control(kind))
+        let info = &self.files[i].info;
+        self.queue_file(info.peer, Channel::FileControl, info.control(kind))
     }
 
     pub(super) fn receive_file(
@@ -335,12 +373,24 @@ impl Room {
         let t = &self.files[i].info;
         use FileStatus::*;
         match (kind, t.outgoing, t.status) {
-            (2, true, Offered) if t.size == 0 => self.files[i].change(self.now, Waiting, out),
-            (2, true, Offered) => self.read_block(i, out),
+            (2, true, Offered | Queued) => self.start_sending(i, out),
             (3, true, Offered) => self.finish_file(i, Rejected, out),
             (4, _, _) => self.finish_file(i, Canceled, out),
             (5, true, Waiting) => self.ack_block(i, out),
+            (6, true, Offered) => self.files[i].change(self.now, Queued, out),
             _ => {}
+        }
+    }
+
+    fn start_sending(&mut self, i: usize, out: &mut Actions) {
+        let info = &self.files[i].info;
+        if self.file_channel_busy(info) {
+            self.control_file(i, Control::Cancel);
+            self.finish_file(i, FileStatus::Failed(FileError::Busy), out);
+        } else if info.size == 0 {
+            self.files[i].change(self.now, FileStatus::Waiting, out);
+        } else {
+            self.read_block(i, out);
         }
     }
 
@@ -443,7 +493,7 @@ impl Room {
         let mut msg = Vec::with_capacity(16 + data.len());
         msg.extend_from_slice(&t.id.0);
         msg.extend_from_slice(&data);
-        if !self.queue_file(i, Channel::FileData, msg.into()) {
+        if !self.queue_file(t.peer, Channel::FileData, msg.into()) {
             return Err(FileError::Busy);
         }
         self.files[i].change(self.now, FileStatus::Waiting, out);
@@ -460,14 +510,17 @@ impl Room {
 
     fn finish_file(&mut self, i: usize, status: FileStatus, out: &mut Actions) {
         let e = &mut self.files[i];
-        if (e.info.outgoing || e.info.status != FileStatus::Offered)
-            && let Some(peer) = self.peers.get_mut(&e.info.peer)
-        {
+        let active = e.info.status.uses_data_channel();
+        if active && let Some(peer) = self.peers.get_mut(&e.info.peer) {
             peer.reliable.discard_file(e.info.outgoing);
         }
         e.change(self.now, status, out);
         e.working = false;
         out.push(Action::FileIo(e.info.id, FileIo::Close));
+        if active && !e.info.outgoing && status != FileStatus::Failed(FileError::Disconnected) {
+            let peer = e.info.peer;
+            self.start_next_receive(peer, out);
+        }
     }
 
     pub(super) fn end_files(&mut self, peer: PeerId, out: &mut Actions) {
@@ -481,7 +534,11 @@ impl Room {
 
     pub(super) fn expire_files(&mut self, out: &mut Actions) {
         for i in 0..self.files.len() {
-            if self.files[i].expired(self.now) {
+            let t = &self.files[i].info;
+            // 只有同一接收者的正文传输能延长发送端的排队时间。重复的排队通知不续期。
+            if t.status == FileStatus::Queued && t.outgoing && self.file_channel_busy(t) {
+                self.files[i].updated = self.now;
+            } else if self.files[i].expired(self.now) {
                 self.control_file(i, Control::Cancel);
                 self.finish_file(i, FileStatus::Failed(FileError::Timeout), out);
             }

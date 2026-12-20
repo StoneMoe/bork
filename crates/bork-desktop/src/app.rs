@@ -44,6 +44,10 @@ impl App {
             tracing::info!(backend=?render.adapter.get_info().backend, "初始化桌面渲染");
         }
         style::install(&ctx);
+        Self::from_engine(ctx, engine)
+    }
+
+    pub fn from_engine(ctx: Context, engine: Engine) -> Self {
         let state = engine.snapshot();
         style::set_theme(&ctx, state.preferences.theme);
         let wake = ctx.clone();

@@ -7,6 +7,7 @@ mod diagnostics;
 mod files;
 pub use bork_core::room::Source as DiscoverySource;
 pub use diagnostics::Diagnostics;
+pub use files::{ExistingFile, SaveMode};
 mod logging;
 pub use logging::init_logging;
 mod network;
@@ -27,7 +28,7 @@ pub use bork_core::room::{
     VideoMeta,
 };
 pub use bork_core::room::{Member, MemberState, Path as ConnectionPath};
-pub use config::{NetworkConfig, config_dir};
+pub use config::{ConfigFile, ConfigParseError, NetworkConfig, config_dir};
 pub use network::Stage;
 pub use profile::{Language, Locale, Preferences, RecentRoom, Theme, system_language};
 

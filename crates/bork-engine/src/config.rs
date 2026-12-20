@@ -72,6 +72,57 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFile {
+    Network,
+    Preferences,
+}
+
+impl ConfigFile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Network => "config.yml",
+            Self::Preferences => "preference.yml",
+        }
+    }
+
+    pub fn reset(self, dir: &Path) -> io::Result<()> {
+        match self {
+            Self::Network => {
+                default_network_file(dir)?
+                    .persist(dir.join(self.name()))
+                    .map_err(|e| e.error)?;
+                Ok(())
+            }
+            Self::Preferences => crate::profile::Profile::default().save(dir),
+        }
+    }
+
+    pub(crate) fn parse<T: serde::de::DeserializeOwned>(self, data: &[u8]) -> io::Result<T> {
+        yaml_serde::from_slice(data).map_err(|source| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                ConfigParseError { file: self, source },
+            )
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("无法解析 {}", file.name())]
+pub struct ConfigParseError {
+    pub file: ConfigFile,
+    pub source: yaml_serde::Error,
+}
+
+fn default_network_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let text = yaml_serde::to_string(&Config::default()).map_err(io::Error::other)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
 impl NetworkConfig {
     /// 开发验证只在回环接口发现同机实例。
     pub fn loopback() -> Self {
@@ -84,14 +135,10 @@ impl NetworkConfig {
     }
 
     pub fn load(dir: &Path) -> io::Result<Self> {
-        let path = dir.join("config.yml");
+        let path = dir.join(ConfigFile::Network.name());
         if !path.try_exists()? {
             ensure_dir(dir)?;
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            let text = yaml_serde::to_string(&Config::default()).map_err(io::Error::other)?;
-            temp.write_all(text.as_bytes())?;
-            temp.as_file().sync_all()?;
-            if let Err(err) = temp.persist_noclobber(&path)
+            if let Err(err) = default_network_file(dir)?.persist_noclobber(&path)
                 && err.error.kind() != io::ErrorKind::AlreadyExists
             {
                 return Err(err.error);
@@ -104,8 +151,7 @@ impl NetworkConfig {
         if data.trim().is_empty() {
             return Ok(Self::default());
         }
-        let config: Config = yaml_serde::from_str(&data)
-            .map_err(|_| invalid("无法解析 config.yml，请检查字段和格式"))?;
+        let config: Config = ConfigFile::Network.parse(data.as_bytes())?;
         config.network.validate()
     }
 

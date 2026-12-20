@@ -13,7 +13,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+// 设备可能将多个 10 ms 帧一起交付。各段只保留一次短突发，过期帧仍按时限丢弃。
+const MAX_BATCH: usize = 3;
+// 整批要等到下次设备回调才播放，过期判断给回调抖动留一帧余量。
+const BUFFER_TIME: Duration =
+    Duration::from_millis(((MAX_BATCH + 1) * bork_media::FRAME_MS) as u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -74,7 +80,6 @@ pub(crate) enum Mode {
     Generated,
 }
 
-#[derive(Clone)]
 struct Encoded {
     generation: u64,
     timestamp: u32,
@@ -87,7 +92,7 @@ type ScreenSource = Option<(PeerId, [u8; 16])>;
 #[derive(Default)]
 struct Inbox {
     cue: Option<Cue>,
-    packets: BTreeMap<(PeerId, AudioKind), [Option<AudioPacket>; 2]>,
+    packets: BTreeMap<(PeerId, AudioKind), [Option<AudioPacket>; MAX_BATCH]>,
     forget: BTreeSet<PeerId>,
     screen: ScreenSource,
     settings: Option<AudioSettings>,
@@ -99,7 +104,7 @@ pub(crate) struct Audio {
     inbox: Arc<Mutex<Inbox>>,
     gates: Arc<Gates>,
     handle: Option<thread::JoinHandle<()>>,
-    encoded: watch::Receiver<Option<Encoded>>,
+    encoded: mpsc::Receiver<Encoded>,
     status: watch::Receiver<AudioStatus>,
 }
 
@@ -117,7 +122,7 @@ impl Audio {
         let gates = Arc::new(Gates::default());
         gates.set(state.muted, state.playback_muted);
         let inbox = Arc::new(Mutex::new(Inbox::default()));
-        let (frames, encoded) = watch::channel(None);
+        let (frames, encoded) = mpsc::channel(MAX_BATCH);
         let (reports, status) = watch::channel(AudioStatus::default());
         let handle = if mode == Mode::Off {
             None
@@ -193,8 +198,8 @@ impl Audio {
             .packets
             .entry((packet.source, packet.kind))
             .or_default();
-        entry[0] = entry[1].take();
-        entry[1] = Some(packet);
+        entry.rotate_left(1);
+        entry[MAX_BATCH - 1] = Some(packet);
     }
 
     pub fn select_screen(&self, source: ScreenSource) {
@@ -220,10 +225,14 @@ impl Audio {
         }
         loop {
             tokio::select! {
-                Ok(()) = self.encoded.changed() => {
-                    let frame = self.encoded.borrow_and_update().clone();
-                    if let Some(f) = frame && f.generation == self.gates.generation() {
-                        return Change::Frame(Input::Audio { kind: AudioKind::Microphone, timestamp:f.timestamp,deadline:f.deadline,data:f.data });
+                Some(frame) = self.encoded.recv() => {
+                    if frame.generation == self.gates.generation() {
+                        return Change::Frame(Input::Audio {
+                            kind: AudioKind::Microphone,
+                            timestamp: frame.timestamp,
+                            deadline: frame.deadline,
+                            data: frame.data,
+                        });
                     }
                 }
                 Ok(()) = self.status.changed() => return Change::Status,

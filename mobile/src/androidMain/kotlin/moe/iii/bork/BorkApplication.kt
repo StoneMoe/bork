@@ -104,8 +104,7 @@ class BorkApplication : Application(), Host {
         activity?.pickFile?.launch(arrayOf("*/*"))
     }
 
-    override fun saveFile(transfer: String, name: String) {
-        documents.receiving = transfer to name
+    override fun pickFolder() {
         activity?.chooseOutput?.launch(null)
     }
 

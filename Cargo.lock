@@ -715,6 +715,7 @@ dependencies = [
  "portmapper",
  "reqwest",
  "rtrb",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

@@ -24,6 +24,7 @@
 #include <propvarutil.h>
 
 #include "video_capture_windows.h"
+#include "hdr_windows.h"
 
 #include <atomic>
 #include <cstdint>
@@ -137,8 +138,6 @@ static const GUID bork_iid_dxgi_access = {
     0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
 static const GUID bork_iid_closable = {
     0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
-static const GUID bork_iid_dxgi_output6 = {
-    0x068346e8, 0xaaec, 0x4b84, {0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1}};
 static const GUID bork_iid_codec_api = {
     0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}};
 static const GUID bork_iid_mf_shutdown = {
@@ -148,14 +147,11 @@ static const GUID bork_iid_video_processor_control = {
 
 static const GUID bork_clsid_video_processor = {
     0x88753b26, 0x5b24, 0x49bd, {0xb2, 0xe7, 0x0c, 0x44, 0x5c, 0x78, 0xc9, 0x82}};
-static const GUID bork_mf_max_luminance = {
-    0x50253128, 0xc110, 0x4de4, {0x98, 0xae, 0x46, 0xa3, 0x24, 0xfa, 0xe6, 0xda}};
 static const GUID bork_mft_adapter_luid = {
     0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
 static const GUID bork_xvp_disable_frc = {
     0x2c0afa19, 0x7a97, 0x4d5a, {0x9e, 0xe8, 0x16, 0xd4, 0xfc, 0x51, 0x8d, 0x8c}};
 
-static constexpr INT32 bork_pixel_format_fp16 = 10;
 static constexpr UINT32 bork_frame_rate = 30;
 static constexpr UINT32 bork_frame_duration_us = 1000000 / bork_frame_rate;
 static constexpr LONGLONG bork_frame_duration_hns = 10000000 / bork_frame_rate;
@@ -164,7 +160,6 @@ static constexpr UINT32 bork_min_video_bitrate = 3000000;
 static constexpr UINT32 bork_max_video_bitrate = 8000000;
 static constexpr UINT64 bork_min_video_pixels = 1280ULL * 720;
 static constexpr UINT64 bork_max_video_pixels = 2560ULL * 1440;
-static constexpr UINT32 bork_output_luminance_nits = 80;
 
 static constexpr UINT32 bork_video_bitrate(UINT32 width, UINT32 height) {
     UINT64 pixels = static_cast<UINT64>(width) * height;
@@ -373,8 +368,7 @@ private:
     HRESULT ConfigureVideoProcessorInput(BorkSizeInt32 size);
     HRESULT ConfigureVideoProcessorGeometry(BorkSizeInt32 size);
     HRESULT CreateProcessorType(
-        REFGUID subtype, BorkSizeInt32 size, bool input,
-        UINT32 max_luminance, IMFMediaType **type);
+        REFGUID subtype, BorkSizeInt32 size, bool input, IMFMediaType **type);
 
     HRESULT CreateHardwareEncoder(IMFTransform **encoder);
     HRESULT CreateEncoderTypes(UINT32 profile, IMFMediaType **input, IMFMediaType **output);
@@ -391,8 +385,9 @@ private:
     HRESULT TakeLatestFrame(BorkNativeFrame *frame);
     HRESULT OpenFrame(BorkDirect3D11CaptureFrame *frame, BorkNativeFrame *value);
     void ReleaseFrame(BorkNativeFrame *frame);
-    HRESULT RefreshVideoInput(BorkSizeInt32 size, bool recreate_frame_pool);
-    bool VideoInputChanged(const BorkNativeFrame *frame, bool *resized) const;
+    HRESULT RefreshVideoInput(BorkSizeInt32 size, bool resized);
+    bool UpdateDisplay();
+    DXGI_FORMAT CaptureFormat() const;
     bool ShouldPromote(BorkSizeInt32 size) const;
     bool ShouldEncode(INT64 time_hns);
 
@@ -409,7 +404,6 @@ private:
     HRESULT RefreshSequenceHeader();
 
     HMONITOR CurrentMonitor() const;
-    UINT32 MonitorLuminance(HMONITOR monitor) const;
     static void FitOutput(
         BorkSizeInt32 input, UINT32 max_width, UINT32 max_height,
         UINT32 *width, UINT32 *height);
@@ -438,6 +432,9 @@ private:
     EventRegistrationToken closed_token_{};
     BorkSizeInt32 input_size_{};
     HMONITOR input_monitor_ = nullptr;
+    ULONGLONG next_display_check_ = 0;
+    float sdr_white_ = 0;
+    BorkToneMapper tone_mapper_;
     int32_t source_kind_ = BORK_SCREEN_VIDEO_SOURCE_MONITOR;
     uintptr_t source_handle_ = 0;
 
@@ -571,6 +568,7 @@ HRESULT BorkScreenVideoCapture::InitializeCaptureItem(
 }
 
 HRESULT BorkScreenVideoCapture::InitializeFramePool() {
+    UpdateDisplay();
     BorkFramePoolStatics *statics = nullptr;
     HRESULT result = bork_get_activation_factory(
         L"Windows.Graphics.Capture.Direct3D11CaptureFramePool",
@@ -578,7 +576,7 @@ HRESULT BorkScreenVideoCapture::InitializeFramePool() {
         reinterpret_cast<void **>(&statics));
     if (SUCCEEDED(result)) {
         result = statics->CreateFreeThreaded(
-            winrt_device_, bork_pixel_format_fp16, 2,
+            winrt_device_, CaptureFormat(), 2,
             input_size_, &frame_pool_);
     }
     bork_release(statics);
@@ -595,8 +593,7 @@ HRESULT BorkScreenVideoCapture::InitializeFramePool() {
 }
 
 HRESULT BorkScreenVideoCapture::CreateProcessorType(
-    REFGUID subtype, BorkSizeInt32 size, bool input,
-    UINT32 max_luminance, IMFMediaType **type) {
+    REFGUID subtype, BorkSizeInt32 size, bool input, IMFMediaType **type) {
     IMFMediaType *value = nullptr;
     HRESULT result = MFCreateMediaType(&value);
     if (SUCCEEDED(result)) {
@@ -607,11 +604,9 @@ HRESULT BorkScreenVideoCapture::CreateProcessorType(
     if (SUCCEEDED(result)) result = value->SetUINT32(
         MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
     if (SUCCEEDED(result)) result = value->SetUINT32(
-        MF_MT_TRANSFER_FUNCTION, input ? MFVideoTransFunc_10 : MFVideoTransFunc_709);
+        MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     if (SUCCEEDED(result)) result = value->SetUINT32(
         MF_MT_VIDEO_NOMINAL_RANGE, input ? MFNominalRange_0_255 : MFNominalRange_16_235);
-    if (SUCCEEDED(result)) result = value->SetUINT32(
-        bork_mf_max_luminance, max_luminance);
     if (FAILED(result)) {
         bork_release(value);
         return result;
@@ -621,12 +616,12 @@ HRESULT BorkScreenVideoCapture::CreateProcessorType(
 }
 
 HRESULT BorkScreenVideoCapture::ConfigureVideoProcessorInput(BorkSizeInt32 size) {
-    HMONITOR monitor = CurrentMonitor();
-    UINT32 luminance = monitor == nullptr
-        ? bork_output_luminance_nits : MonitorLuminance(monitor);
+    if (sdr_white_ > 0) {
+        HRESULT result = tone_mapper_.Configure(device_, size.Width, size.Height, sdr_white_);
+        if (FAILED(result)) return result;
+    }
     IMFMediaType *type = nullptr;
-    HRESULT result = CreateProcessorType(
-        MFVideoFormat_A16B16G16R16F, size, true, luminance, &type);
+    HRESULT result = CreateProcessorType(MFVideoFormat_ARGB32, size, true, &type);
     if (SUCCEEDED(result) && transforms_started_) {
         result = video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
@@ -637,7 +632,6 @@ HRESULT BorkScreenVideoCapture::ConfigureVideoProcessorInput(BorkSizeInt32 size)
         result = video_processor_->ProcessMessage(
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
-    if (SUCCEEDED(result)) input_monitor_ = monitor;
     return result;
 }
 
@@ -668,9 +662,7 @@ HRESULT BorkScreenVideoCapture::InitializeVideoProcessor() {
         static_cast<INT32>(output_width_),
         static_cast<INT32>(output_height_)};
     IMFMediaType *output = nullptr;
-    result = CreateProcessorType(
-        MFVideoFormat_NV12, output_size, false,
-        bork_output_luminance_nits, &output);
+    result = CreateProcessorType(MFVideoFormat_NV12, output_size, false, &output);
     if (SUCCEEDED(result)) result = output->SetUINT32(
         MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     if (SUCCEEDED(result)) result = output->SetUINT32(
@@ -754,9 +746,7 @@ HRESULT BorkScreenVideoCapture::ConfigureVideoProcessorGeometry(BorkSizeInt32 si
         0, 0,
         static_cast<LONG>(static_cast<UINT32>(size.Width) & ~1U),
         static_cast<LONG>(static_cast<UINT32>(size.Height) & ~1U)};
-    // XVP can duplicate a horizontal strip when scaling an odd-sized FP16
-    // source. Cropping the right and bottom edges by at most one pixel avoids
-    // that driver path and also matches NV12's even dimensions.
+    // 右侧和底部最多裁去一个像素，匹配 NV12 的偶数尺寸。
     if (SUCCEEDED(result)) {
         result = video_processor_control_->SetSourceRectangle(&source);
     }
@@ -935,6 +925,8 @@ HRESULT BorkScreenVideoCapture::ConfigureEncoderCodec() {
     bork_try_set_codec_uint32(
         codec_api_, CODECAPI_AVEncCommonMeanBitRate,
         bork_video_bitrate(output_width_, output_height_));
+    // 限制静态画面切到复杂画面时的码率突增。硬件缓冲大小不能保证单帧一定不超限。
+    bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncCommonBufferSize, max_frame_bytes_);
     bork_try_set_codec_uint32(
         codec_api_, CODECAPI_AVEncMPVGOPSize, bork_frame_rate * 2);
     bork_try_set_codec_uint32(
@@ -1043,24 +1035,6 @@ HRESULT BorkScreenVideoCapture::Initialize(
     return S_OK;
 }
 
-static UINT32 bork_output_luminance(IDXGIOutput *output, HMONITOR monitor) {
-    DXGI_OUTPUT_DESC basic{};
-    if (FAILED(output->GetDesc(&basic)) || basic.Monitor != monitor) return 0;
-
-    IDXGIOutput6 *output6 = nullptr;
-    HRESULT result = output->QueryInterface(
-        bork_iid_dxgi_output6, reinterpret_cast<void **>(&output6));
-    DXGI_OUTPUT_DESC1 description{};
-    if (SUCCEEDED(result)) result = output6->GetDesc1(&description);
-    bork_release(output6);
-    if (FAILED(result)) return bork_output_luminance_nits;
-    if (description.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-        return bork_output_luminance_nits;
-    }
-    if (description.MaxLuminance < bork_output_luminance_nits) return 1000;
-    return static_cast<UINT32>(description.MaxLuminance + 0.5f);
-}
-
 HMONITOR BorkScreenVideoCapture::CurrentMonitor() const {
     if (source_kind_ == BORK_SCREEN_VIDEO_SOURCE_MONITOR) {
         return reinterpret_cast<HMONITOR>(source_handle_);
@@ -1069,27 +1043,21 @@ HMONITOR BorkScreenVideoCapture::CurrentMonitor() const {
         reinterpret_cast<HWND>(source_handle_), MONITOR_DEFAULTTONEAREST);
 }
 
-UINT32 BorkScreenVideoCapture::MonitorLuminance(HMONITOR monitor) const {
-    IDXGIFactory1 *factory = nullptr;
-    HRESULT result = CreateDXGIFactory1(
-        IID_IDXGIFactory1, reinterpret_cast<void **>(&factory));
-    if (FAILED(result)) return bork_output_luminance_nits;
+DXGI_FORMAT BorkScreenVideoCapture::CaptureFormat() const {
+    return sdr_white_ > 0 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+}
 
-    UINT32 luminance = 0;
-    for (UINT adapter_index = 0; luminance == 0; ++adapter_index) {
-        IDXGIAdapter1 *adapter = nullptr;
-        if (factory->EnumAdapters1(adapter_index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
-        for (UINT output_index = 0; luminance == 0; ++output_index) {
-            IDXGIOutput *output = nullptr;
-            HRESULT next = adapter->EnumOutputs(output_index, &output);
-            if (next == DXGI_ERROR_NOT_FOUND) break;
-            if (SUCCEEDED(next)) luminance = bork_output_luminance(output, monitor);
-            bork_release(output);
-        }
-        bork_release(adapter);
-    }
-    bork_release(factory);
-    return luminance == 0 ? bork_output_luminance_nits : luminance;
+bool BorkScreenVideoCapture::UpdateDisplay() {
+    HMONITOR monitor = CurrentMonitor();
+    // 跨屏时立即切换。用户在同一屏幕切换 HDR 或调节 SDR 亮度时，窗口尺寸不会变化。
+    ULONGLONG now = GetTickCount64();
+    if (input_monitor_ == monitor && now < next_display_check_) return false;
+    input_monitor_ = monitor;
+    next_display_check_ = now + 2000;
+    float white = bork_monitor_white(monitor);
+    if (sdr_white_ == white) return false;
+    sdr_white_ = white;
+    return true;
 }
 
 void BorkScreenVideoCapture::ReleaseFrame(BorkNativeFrame *frame) {
@@ -1124,7 +1092,7 @@ HRESULT BorkScreenVideoCapture::OpenFrame(
 
     D3D11_TEXTURE2D_DESC description{};
     value->texture->GetDesc(&description);
-    if (description.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return E_UNEXPECTED;
+    if (description.Format != CaptureFormat()) return E_UNEXPECTED;
     return S_OK;
 }
 
@@ -1147,14 +1115,11 @@ HRESULT BorkScreenVideoCapture::TakeLatestFrame(BorkNativeFrame *value) {
     return result;
 }
 
-HRESULT BorkScreenVideoCapture::RefreshVideoInput(
-    BorkSizeInt32 size, bool recreate_frame_pool) {
-    if (size.Width < 2 || size.Height < 2) return S_FALSE;
-    HRESULT result = S_OK;
-    if (recreate_frame_pool) {
-        result = frame_pool_->Recreate(
-            winrt_device_, bork_pixel_format_fp16, 2, size);
+HRESULT BorkScreenVideoCapture::RefreshVideoInput(BorkSizeInt32 size, bool resized) {
+    if (resized && ShouldPromote(size)) {
+        return static_cast<HRESULT>(BORK_SCREEN_VIDEO_READ_RECONFIGURE);
     }
+    HRESULT result = frame_pool_->Recreate(winrt_device_, CaptureFormat(), 2, size);
     if (SUCCEEDED(result)) result = ConfigureVideoProcessorInput(size);
     if (SUCCEEDED(result)) {
         input_size_ = size;
@@ -1175,13 +1140,6 @@ bool BorkScreenVideoCapture::ShouldEncode(INT64 time_hns) {
     return true;
 }
 
-bool BorkScreenVideoCapture::VideoInputChanged(
-    const BorkNativeFrame *frame, bool *resized) const {
-    *resized = frame->size.Width != input_size_.Width ||
-        frame->size.Height != input_size_.Height;
-    return *resized || CurrentMonitor() != input_monitor_;
-}
-
 HRESULT BorkScreenVideoCapture::TakeReadyFrame(
     BorkNativeFrame *frame, bool *found) {
     *found = false;
@@ -1189,15 +1147,15 @@ HRESULT BorkScreenVideoCapture::TakeReadyFrame(
     if (result == S_FALSE) return S_OK;
     if (FAILED(result)) return result;
 
-    bool resized = false;
-    if (VideoInputChanged(frame, &resized)) {
-        // A window can keep the same size while moving between SDR and HDR
-        // displays. Refresh the input type so XVP uses the new white level.
+    // 切换窗口时可能短暂拿不到有效尺寸。S_FALSE 会让读取线程结束整场共享。
+    if (frame->size.Width < 2 || frame->size.Height < 2) {
+        ReleaseFrame(frame);
+        return S_OK;
+    }
+    bool resized = frame->size.Width != input_size_.Width || frame->size.Height != input_size_.Height;
+    if (UpdateDisplay() || resized) {
         BorkSizeInt32 size = frame->size;
         ReleaseFrame(frame);
-        if (resized && ShouldPromote(size)) {
-            return static_cast<HRESULT>(BORK_SCREEN_VIDEO_READ_RECONFIGURE);
-        }
         return RefreshVideoInput(size, resized);
     }
     if (!ShouldEncode(frame->time_hns)) {
@@ -1222,9 +1180,14 @@ HRESULT BorkScreenVideoCapture::PollFrame(
 
 HRESULT BorkScreenVideoCapture::MakeInputSample(
     BorkNativeFrame *frame, IMFSample **sample) {
+    ID3D11Texture2D *texture = frame->texture;
+    if (sdr_white_ > 0) {
+        HRESULT result = tone_mapper_.Convert(device_, texture, &texture);
+        if (FAILED(result)) return result;
+    }
     IMFMediaBuffer *buffer = nullptr;
     HRESULT result = MFCreateDXGISurfaceBuffer(
-        IID_ID3D11Texture2D, frame->texture, 0, FALSE, &buffer);
+        IID_ID3D11Texture2D, texture, 0, FALSE, &buffer);
     IMFSample *value = nullptr;
     if (SUCCEEDED(result)) result = MFCreateSample(&value);
     if (SUCCEEDED(result)) result = value->AddBuffer(buffer);
@@ -1440,9 +1403,6 @@ HRESULT BorkScreenVideoCapture::CopyEncodedBytes(
             encoded_frame_.end(), sequence_header_.begin(), sequence_header_.end());
     }
     encoded_frame_.insert(encoded_frame_.end(), payload.begin(), payload.end());
-    if (encoded_frame_.empty() || encoded_frame_.size() > max_frame_bytes_) {
-        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-    }
     return S_OK;
 }
 

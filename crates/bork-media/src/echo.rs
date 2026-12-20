@@ -6,6 +6,8 @@ use std::sync::Arc;
 const PARTS: usize = 30;
 const FFT: usize = 1024;
 const BINS: usize = FFT / 2 + 1;
+const COARSE_STEP: usize = 8;
+const FINE_RANGE: usize = COARSE_STEP - 1;
 type Spectrum = [Complex32; BINS];
 const ZERO: Spectrum = [Complex32::ZERO; BINS];
 
@@ -30,9 +32,10 @@ impl Transform {
         }
     }
 
-    fn forward(&mut self, input: &PcmFrame, spectrum: &mut Spectrum) {
-        self.time[..N].copy_from_slice(input);
-        self.time[N..].fill(0.);
+    fn forward(&mut self, previous: &[f32], current: &PcmFrame, spectrum: &mut Spectrum) {
+        self.time[..N].copy_from_slice(previous);
+        self.time[N..2 * N].copy_from_slice(current);
+        self.time[2 * N..].fill(0.);
         self.forward
             .process_with_scratch(&mut self.time, spectrum, &mut self.scratch)
             .unwrap();
@@ -73,7 +76,7 @@ fn correlation(capture: &[f32], reference: &[f32], power: f32) -> f32 {
 }
 
 fn coarse(samples: &[f32], out: &mut [f32]) {
-    for (block, slot) in samples.as_chunks::<8>().0.iter().zip(out) {
+    for (block, slot) in samples.as_chunks::<COARSE_STEP>().0.iter().zip(out) {
         *slot = block.iter().sum();
     }
 }
@@ -95,48 +98,53 @@ impl Reference {
 
     fn find_delay(&self, capture: &PcmFrame, power: f32) -> usize {
         // 每 100 ms 先以 6 kHz 搜索，再以 48 kHz 在候选位置附近细调。
-        let mut reference = [0.; N * PARTS / 8];
-        let mut reduced = [0.; N / 8];
+        let mut reference = [0.; N * PARTS / COARSE_STEP];
+        let mut reduced = [0.; N / COARSE_STEP];
         coarse(&self.samples, &mut reference);
         coarse(capture, &mut reduced);
         let low_power = energy(&reduced);
         let best = reference
-            .windows(N / 8)
+            .windows(reduced.len())
             .rev()
             .enumerate()
-            .map(|(delay, frame)| (delay * 8, correlation(&reduced, frame, low_power)))
+            .map(|(delay, frame)| (delay * COARSE_STEP, correlation(&reduced, frame, low_power)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap()
             .0;
-        (best.saturating_sub(7)..=(best + 7).min(N * (PARTS - 1)))
-            .chain([self.delay])
+        // 采集和播放的时钟可能有偏差，同时在上次估计的延迟附近搜索。
+        let nearby =
+            |at: usize| at.saturating_sub(FINE_RANGE)..=(at + FINE_RANGE).min(N * (PARTS - 1));
+        nearby(best)
+            .chain(nearby(self.delay))
             .map(|d| (d, correlation(capture, self.frame(d), power)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap()
             .0
     }
 
-    fn update(&mut self, capture: &PcmFrame, output: &PcmFrame, power: f32) -> bool {
+    // 延迟连续三帧可信后返回当前相关系数，否则返回 0，暂停学习。
+    fn update(&mut self, capture: &PcmFrame, output: &PcmFrame, power: f32) -> f32 {
         self.samples.copy_within(N.., 0);
         self.samples[N * (PARTS - 1)..].copy_from_slice(output);
-        if power < 1e-8 {
+        if !power.is_finite() || power < 1e-8 {
             self.trusted = 0;
-            return false;
+            return 0.;
         }
         if self.scan == 0 {
             let delay = self.find_delay(capture, power);
-            if delay != self.delay {
-                self.delay = delay;
+            if delay.abs_diff(self.delay) > FINE_RANGE {
                 self.trusted = 0;
             }
+            self.delay = delay;
         }
         self.scan = (self.scan + 1) % 10;
-        if correlation(capture, self.frame(self.delay), power) < 0.15 {
+        let score = correlation(capture, self.frame(self.delay), power);
+        if score < 0.15 {
             self.trusted = 0;
-            return false;
+            return 0.;
         }
         self.trusted = (self.trusted + 1).min(3);
-        self.trusted == 3
+        if self.trusted == 3 { score } else { 0. }
     }
 }
 
@@ -146,7 +154,6 @@ pub(super) struct Echo {
     history: Vec<Spectrum>,
     filter: Vec<Spectrum>,
     head: usize,
-    overlap: PcmFrame,
 }
 
 impl Echo {
@@ -157,13 +164,17 @@ impl Echo {
             history: vec![ZERO; PARTS],
             filter: vec![ZERO; PARTS],
             head: 0,
-            overlap: SILENCE,
         }
     }
 
     fn estimate(&mut self, output: &PcmFrame) -> PcmFrame {
         self.head = (self.head + PARTS - 1) % PARTS;
-        self.fft.forward(output, &mut self.history[self.head]);
+        // 用 overlap-save 保留上一帧。延迟接近整帧时，当前回声几乎全来自上一帧。
+        self.fft.forward(
+            self.reference.frame(N),
+            output,
+            &mut self.history[self.head],
+        );
         let mut sum = ZERO;
         for (n, filter) in self.filter.iter().enumerate() {
             let input = &self.history[(self.head + n) % PARTS];
@@ -172,27 +183,60 @@ impl Echo {
             }
         }
         self.fft.inverse(&mut sum);
-        let prediction = std::array::from_fn(|i| self.fft.time[i] + self.overlap[i]);
-        self.overlap.copy_from_slice(&self.fft.time[N..2 * N]);
-        prediction
+        std::array::from_fn(|i| self.fft.time[N + i])
     }
 
-    fn adapt(&mut self, residual: &PcmFrame) {
-        let mut error = ZERO;
-        self.fft.forward(residual, &mut error);
+    // 刚开麦时优先按实测延迟和幅度消除直达声。分块滤波器继续学习房间反射。
+    fn seed_direct_echo(&mut self, residual: &mut PcmFrame) {
+        let delay = self.reference.delay;
+        let reference = self.reference.frame(delay);
+        let dot: f32 = residual.iter().zip(reference).map(|(x, y)| x * y).sum();
+        let gain = (dot / energy(reference).max(1e-8)).clamp(-1., 1.);
+        for (sample, played) in residual.iter_mut().zip(reference) {
+            *sample -= gain * played;
+        }
+        // 把直达声写进对应分块的冲激响应，下一帧沿用这次估计。
+        let mut impulse = SILENCE;
+        impulse[delay % N] = gain;
+        let mut response = ZERO;
+        self.fft.forward(&impulse, &SILENCE, &mut response);
+        for (bin, value) in self.filter[delay / N].iter_mut().zip(response) {
+            *bin += value;
+        }
+    }
+
+    fn normalize_error(&self, error: &mut Spectrum, weights: &[f32; PARTS], score: f32) {
         let mut power = [0_f32; BINS];
-        for part in &self.history {
+        for (n, weight) in weights.iter().enumerate() {
+            let input = &self.history[(self.head + n) % PARTS];
             for i in 0..BINS {
-                power[i] += part[i].norm_sqr();
+                power[i] += weight * input[i].norm_sqr();
             }
         }
         let floor = (power.iter().copied().fold(0., f32::max) * 0.01).max(1e-4);
+        // 双方同时说话时，采集和播放的相关性下降。此时进一步减小残差大的频段的更新幅度，
+        // 避免把本机语音学进滤波器。相关性不足的帧不会进入这里。
+        let penalty = 10. / score.powi(4);
+        for i in 0..BINS {
+            let scale = power[i].max(floor) + penalty * error[i].norm_sqr();
+            error[i] /= scale;
+        }
+    }
+
+    fn adapt(&mut self, residual: &PcmFrame, score: f32) {
+        // 误差和预测都只取当前帧。优先学习测得的延迟附近的回声，保留远处的反射。
+        let mut error = ZERO;
+        self.fft.forward(&SILENCE, residual, &mut error);
+        let weights = std::array::from_fn(|n| {
+            let distance = n.abs_diff(self.reference.delay / N) as f32;
+            1. / (1. + distance * distance)
+        });
+        self.normalize_error(&mut error, &weights, score);
         let mut filter_power = [0_f32; BINS];
         for (n, filter) in self.filter.iter_mut().enumerate() {
             let input = &self.history[(self.head + n) % PARTS];
             for i in 0..BINS {
-                let step = 0.1 / power[i].max(floor);
-                filter[i] = filter[i] * 0.9999 + input[i].conj() * error[i] * step;
+                filter[i] = filter[i] * 0.9999 + input[i].conj() * error[i] * weights[n];
                 filter_power[i] += filter[i].norm_sqr();
             }
         }
@@ -207,16 +251,23 @@ impl Echo {
 
     pub fn process(&mut self, capture: &mut PcmFrame, output: &PcmFrame) {
         let power = energy(capture);
-        let trusted = self.reference.update(capture, output, power);
+        let score = self.reference.update(capture, output, power);
         let predicted = self.estimate(output);
-        if !trusted || capture.iter().any(|v| v.abs() >= 0.99) {
+        if capture.iter().any(|v| v.abs() >= 0.99) {
             return;
         }
-        let residual = std::array::from_fn(|i| capture[i] - predicted[i]);
+        let mut residual = std::array::from_fn(|i| capture[i] - predicted[i]);
+        // 只在回声与参考信号高度相关、已有预测还很弱时估计直达声。
+        if score >= 0.8 && energy(&predicted) < power * 0.04 {
+            self.seed_direct_echo(&mut residual);
+        }
         if energy(&residual) < power * 0.95 {
             *capture = residual;
         }
-        self.adapt(&residual);
+        // 说话停顿或重新估计延迟时，仍可用已有的滤波器消除回声，只暂停更新。
+        if score > 0. {
+            self.adapt(&residual, score);
+        }
     }
 }
 
@@ -226,29 +277,37 @@ mod tests {
 
     #[test]
     fn removes_delayed_echo_without_suppressing_unrelated_speech() {
-        let mut echo = Echo::new();
         let mut seed = 21_u32;
         let mut noise = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed as i32) as f32 * 1e-10
         };
-        let reference = (0..420 * N).map(|_| noise()).collect::<Vec<_>>();
-        let mut ratio = 0.;
-        let delay = 7 * N + 113;
-        for i in 8..420 {
-            let start = i * N;
-            let output = reference[start..start + N].try_into().unwrap();
-            let mut capture = std::array::from_fn(|j| reference[start - delay + j] * 0.4);
-            let before = energy(&capture);
-            echo.process(&mut capture, output);
-            if i >= 400 {
-                ratio += energy(&capture) / before / 20.;
+        let reference = (0..100 * N).map(|_| noise()).collect::<Vec<_>>();
+        // 第二个延迟只差一个采样就满 80 ms，反射声还会跨到下一个分块。
+        for delay in [7 * N + 113, 8 * N - 1] {
+            let mut echo = Echo::new();
+            let mut ratio = 0.;
+            for i in 9..100 {
+                let start = i * N;
+                let output = reference[start..start + N].try_into().unwrap();
+                let mut capture = std::array::from_fn(|j| {
+                    let at = start - delay + j;
+                    reference[at] * 0.4 - reference[at - 165] * 0.2
+                });
+                let before = energy(&capture);
+                echo.process(&mut capture, output);
+                if i >= 80 {
+                    ratio += energy(&capture) / before / 20.;
+                }
             }
+            assert!(
+                ratio < 0.02,
+                "延迟 {delay} 个采样，残余回声功率占比 {ratio}"
+            );
+            let mut capture = std::array::from_fn(|_| noise());
+            let original = capture;
+            echo.process(&mut capture, &SILENCE);
+            assert_eq!(capture, original);
         }
-        assert!(ratio < 0.2, "残余回声功率占比 {ratio}");
-        let mut capture = std::array::from_fn(|_| noise());
-        let original = capture;
-        echo.process(&mut capture, &SILENCE);
-        assert_eq!(capture, original);
     }
 }
