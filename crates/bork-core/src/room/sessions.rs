@@ -138,7 +138,11 @@ impl Room {
         if pending && !link.accepts(path) {
             return;
         }
-        match link.control(path, data, self.now, &mut self.outbound) {
+        let result = link.control(path, data, self.now, &mut self.outbound);
+        if result.is_some() && !pending {
+            self.streams.observe_screen_path(id, link, self.now);
+        }
+        match result {
             Some(Outcome::Leave) if !pending => self.forget(id, out),
             Some(Outcome::Confirmed) => self.confirmed(id, pending, before, out),
             _ => {}
@@ -162,7 +166,7 @@ impl Room {
         if pending || before.is_none() {
             peer.reliable.queue(Channel::Member, self.state.encode());
             peer.reliable
-                .queue(Channel::Screen, video::state(self.streams.screen));
+                .queue(Channel::Screen, self.streams.state_for(id));
             self.next_reliable = Some(self.now);
         }
         if pending || before != path {
@@ -214,6 +218,7 @@ impl Room {
         for peer in self.peers.values_mut() {
             peer.neighbors.remove(&id);
             peer.forward_to.retain(|target| target != &id);
+            peer.viewing.forward.retain(|target| target != &id);
         }
         self.disconnected(id, out);
     }

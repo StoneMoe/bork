@@ -6,6 +6,7 @@ final class CallAudio: NSObject {
     private let session = AVAudioSession.sharedInstance()
     private var foreground = false
     private var active = false
+    private var captureAllowed = false
     private var requestOnEnter = false
 
     init(host: MobileHost) {
@@ -35,7 +36,7 @@ final class CallAudio: NSObject {
 
     func resume() {
         foreground = true
-        guard host.model.inRoom, !active else { return }
+        guard host.model.inRoom, !active || granted != captureAllowed else { return }
         if granted { host.model.permissionDenied(value: false) }
         activate(capture: granted)
         if requestOnEnter {
@@ -49,9 +50,18 @@ final class CallAudio: NSObject {
         requestOnEnter = false
     }
 
+    func background(_ enabled: Bool) {
+        guard host.model.inRoom, foreground else { return }
+        if enabled && !active {
+            host.model.notifyUser(code: "audio")
+            return
+        }
+        host.model.backgroundChanged(enabled: enabled)
+    }
+
     func pause() {
         foreground = false
-        suspendAudio()
+        if !host.model.keepCall { suspendAudio() }
     }
 
     private func suspendAudio() {
@@ -65,14 +75,21 @@ final class CallAudio: NSObject {
     private func activate(capture: Bool) {
         do {
             if capture {
-                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                        options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
             } else {
-                try session.setCategory(.playback)
+                try session.setCategory(.playback, options: [.mixWithOthers])
             }
+            // 蓝牙和共享路由可以使用其他采样率或周期，转换由设备层处理。
+            try? session.setPreferredSampleRate(48_000)
+            try? session.setPreferredIOBufferDuration(0.010)
             try session.setActive(true)
+            captureAllowed = capture
             active = true
             host.setAudio(true, capture: capture)
         } catch {
+            suspendAudio()
+            host.model.backgroundChanged(enabled: false)
             host.model.notifyUser(code: "audio")
         }
     }
@@ -94,17 +111,22 @@ final class CallAudio: NSObject {
 
     private func permission(_ allowed: Bool) {
         host.model.permissionDenied(value: !allowed)
-        guard active && allowed else { return }
+        guard foreground, host.model.inRoom, active, allowed else { return }
         activate(capture: true)
-        host.model.enableMicrophone()
+        if active { host.model.enableMicrophone() }
     }
 
     @objc private func interrupted(_ notification: Notification) {
         guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+        let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        let canResume = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
         DispatchQueue.main.async { [self] in
             if raw == AVAudioSession.InterruptionType.began.rawValue {
                 suspendAudio()
-            } else if foreground { resume() }
+            } else if canResume, host.model.inRoom, foreground || host.model.keepCall {
+                // 中断已经使采集静音。即使系统允许恢复，也只恢复设备。
+                activate(capture: granted)
+            }
         }
     }
 

@@ -13,6 +13,8 @@ struct PathCheck {
     path: Path,
     since: Instant,
     ping: Option<(u64, Instant)>,
+    upload_ping: Option<(u64, Instant)>, // 仅用于已确认的主路径，不影响握手和故障切换的检查。
+    min_rtt: Option<(Duration, Instant)>,
     rebinding: bool, // 只响应通过本会话认证的新源 Ping，不定时向该地址发包。
 }
 
@@ -22,6 +24,8 @@ impl PathCheck {
             path,
             since: now,
             ping: None,
+            upload_ping: None,
+            min_rtt: None,
             rebinding: false,
         }
     }
@@ -42,12 +46,20 @@ impl PathCheck {
     }
 
     fn confirm(&mut self, seq: u64, now: Instant) -> Option<Duration> {
-        let (expected, sent) = self.ping?;
-        if expected != seq {
-            return None;
+        let (_, sent) = self.ping.take_if(|(expected, _)| *expected == seq)?;
+        Some(self.measure(sent, now))
+    }
+
+    fn measure(&mut self, sent: Instant, now: Instant) -> Duration {
+        let rtt = (now - sent).max(Duration::from_millis(1));
+        // 即使远端地址不变，运营商也可能切换路径。过时的基线不能一直压低速率。
+        if self
+            .min_rtt
+            .is_none_or(|(best, at)| rtt <= best || now - at >= Duration::from_secs(10))
+        {
+            self.min_rtt = Some((rtt, now));
         }
-        self.ping = None;
-        Some((now - sent).max(Duration::from_millis(1)))
+        rtt
     }
 }
 
@@ -55,6 +67,11 @@ pub(super) struct Outbound {
     pub path: Path,
     pub packet: Bytes,
     pub low: bool,
+}
+
+pub struct UploadProbe {
+    pub packet: Option<Bytes>, // 前一个 Ping 已超出通常往返时间时，先退让，仍等原来的 Pong。
+    pub extra_rtt: Duration,
 }
 
 impl Outbound {
@@ -193,6 +210,34 @@ impl Link {
         }
     }
 
+    pub fn extra_rtt(&self) -> Option<Duration> {
+        Some(self.rtt?.saturating_sub(self.primary.min_rtt?.0))
+    }
+
+    pub fn upload_probe(&mut self, now: Instant) -> Option<UploadProbe> {
+        let (best, _) = self.primary.min_rtt?;
+        // 短时丢失一个采样不应阻塞整秒。允许下一轮重测，但不替换常规心跳。
+        if let Some((_, sent)) = self.primary.upload_ping
+            && now - sent < best + Duration::from_millis(120)
+        {
+            let extra_rtt = (now - sent).saturating_sub(best);
+            return (extra_rtt > Duration::from_millis(20)).then_some(UploadProbe {
+                packet: None,
+                extra_rtt,
+            });
+        }
+        let extra_rtt = self.extra_rtt()?;
+        let Exchange::Ready(session) = &mut self.exchange else {
+            return None;
+        };
+        let (seq, packet) = session.ping()?;
+        self.primary.upload_ping = Some((seq, now));
+        Some(UploadProbe {
+            packet: Some(packet.into()),
+            extra_rtt,
+        })
+    }
+
     pub fn control(
         &mut self,
         path: Path,
@@ -245,6 +290,17 @@ impl Link {
     }
 
     fn confirm(&mut self, path: Path, seq: u64, now: Instant) -> Option<Outcome> {
+        if self.path() == path
+            && let Some((_, sent)) = self
+                .primary
+                .upload_ping
+                .take_if(|(expected, _)| *expected == seq)
+        {
+            self.rtt = Some(self.primary.measure(sent, now));
+            self.last_rx = now;
+            // 发送反馈比界面所需的刷新频率高。下一次正常发布快照时再展示。
+            return Some(Outcome::Ignore);
+        }
         let rtt = if self.path() == path {
             self.primary.confirm(seq, now)?
         } else {

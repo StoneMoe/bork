@@ -18,6 +18,7 @@ use chacha20::ChaCha20Rng;
 use rand_core::SeedableRng;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use discovery::{Candidate, Hint, Source, public_endpoint};
@@ -26,6 +27,7 @@ pub use file::{
     BLOCK, FileCommand, FileError, FileIo, FileResult, FileStatus, MAX_FILE_BYTES, Transfer,
     TransferId,
 };
+pub use link::UploadProbe;
 use link::{Link, Outbound, PING_INTERVAL};
 use reliable::{Channel, Reliable};
 pub use streams::{AudioKind, AudioPacket};
@@ -110,6 +112,8 @@ pub enum Input<'a> {
         deadline: Instant,
     },
     Screen(Option<VideoFormat>),
+    PauseScreen,
+    Watch(Option<PeerId>),
     Video(VideoChunk),
     File(TransferId, Result<FileResult, FileError>),
     Tick,
@@ -122,6 +126,11 @@ pub enum Action {
         to: SocketAddr,
         packet: Bytes,
         delivery: Delivery,
+    },
+    SendVideo {
+        targets: Arc<[SocketAddr]>,
+        packet: Bytes,
+        deadline: Instant,
     },
     Changed,
     RequestKeyFrame,
@@ -154,6 +163,7 @@ struct Peer {
     pending: Option<Link>,
     member: MemberState,
     screen: Option<Screen>,
+    viewing: video::Viewing,
     neighbors: BTreeSet<PeerId>,
     expires: Option<Instant>,
     forward_to: Vec<PeerId>,
@@ -183,6 +193,7 @@ impl Peer {
         self.reliable = Reliable::default();
         self.member = MemberState::default();
         self.screen = None;
+        self.viewing = video::Viewing::default();
         self.forward_to.clear();
         self.neighbors.clear();
         self.expires = None;
@@ -257,6 +268,12 @@ impl Room {
         })
     }
 
+    /// 用已有 Ping 格式测量下一跳的额外往返延迟，同一路径只保留一个发送采样。
+    pub fn upload_probe(&mut self, now: Instant, to: SocketAddr) -> Option<UploadProbe> {
+        let peer = self.peers.values_mut().find(|p| p.direct() == Some(to))?;
+        peer.active.as_mut()?.upload_probe(now)
+    }
+
     pub fn hints(&self) -> &BTreeMap<SocketAddr, Candidate> {
         &self.hints
     }
@@ -279,6 +296,8 @@ impl Room {
                 deadline,
             } => self.send_audio(kind, timestamp, data, deadline, out),
             Input::Screen(format) => self.set_screen(format, out),
+            Input::PauseScreen => self.pause_screen(out),
+            Input::Watch(owner) => self.watch(owner),
             Input::Video(frame) => self.send_video(frame, out),
             Input::File(id, result) => self.file_result(id, result, out),
             Input::Tick => self.tick(out),
@@ -290,6 +309,7 @@ impl Room {
         }
         if self.fanout_dirty {
             self.publish_fanout();
+            self.refresh_viewers(out);
         }
         if self.next_reliable.is_some_and(|when| now >= when) {
             self.poll_reliable(out);
@@ -307,6 +327,7 @@ impl Room {
             self.expire(out);
             self.expire_files(out);
             self.streams.video.expire(self.now);
+            self.resume_screen(out);
             for peer in self.peers.values_mut() {
                 for link in peer.active.iter_mut().chain(&mut peer.pending) {
                     link.ping(self.now, &mut self.outbound);

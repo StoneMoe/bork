@@ -62,13 +62,13 @@ impl Player {
 #[derive(Default)]
 struct Stream {
     decoder: Option<Decoder>,
-    expected: Option<u32>,
+    expected: Option<([u8; 16], u32)>,
 }
 
 impl Stream {
     fn decode(&mut self, packet: EncodedVideo, frame: &mut Picture) -> Result<bool, String> {
         let meta = packet.chunk.meta;
-        if self.expected != Some(packet.unit) {
+        if self.expected != Some((packet.screen.stream, packet.unit)) {
             self.decoder = None;
         }
         if self.decoder.is_none() && meta.key {
@@ -77,7 +77,7 @@ impl Stream {
         let Some(decoder) = &mut self.decoder else {
             return Ok(false);
         };
-        self.expected = Some(packet.unit.wrapping_add(1));
+        self.expected = Some((packet.screen.stream, packet.unit.wrapping_add(1)));
         let ready = decoder
             .decode(&packet.chunk, &mut frame.pixels)
             .map_err(|e| e.to_string())?;

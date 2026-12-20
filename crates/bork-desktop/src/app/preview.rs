@@ -62,7 +62,7 @@ impl App {
         }
     }
 
-    pub(super) fn preview(mut self) -> Self {
+    pub(super) fn preview(mut self, ctx: &Context) -> Self {
         let Ok(scene) = std::env::var("BORK_PREVIEW") else {
             return self;
         };
@@ -96,9 +96,12 @@ impl App {
             engine.execute(Command::Leave).unwrap();
         }
         if scene.contains("room") || scene.contains("alone") {
-            engine
-                .execute(Command::Create("周五游戏厅".into()))
-                .unwrap();
+            let name = if scene.contains("invite-long") {
+                "🎮".repeat(64)
+            } else {
+                "周五游戏厅".into()
+            };
+            engine.execute(Command::Create(name)).unwrap();
         }
         if scene.contains("room") {
             for (i, name) in ["阿橙", "Maya", "Noah", "北岛"].iter().enumerate() {
@@ -150,6 +153,9 @@ impl App {
             let mut settings = Settings::new(&engine.snapshot());
             settings.preview(&scene);
             self.settings = Some(settings);
+        }
+        if scene.contains("invite") {
+            self.open_invite(ctx);
         }
         if std::env::var_os("BORK_PREVIEW_PATH").is_some() {
             self.preview.at = Some(

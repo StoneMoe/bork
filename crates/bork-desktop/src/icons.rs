@@ -16,6 +16,7 @@ pub enum Icon {
     Maximize,
     Restore,
     Copy,
+    Invite,
     Check,
     Cross,
     Settings,
@@ -44,7 +45,7 @@ impl Icon {
             Self::Minimize | Self::Maximize | Self::Restore | Self::CloseWindow | Self::Close => {
                 1.5
             }
-            Self::Add | Self::Join | Self::History | Self::File | Self::Share => 1.6,
+            Self::Add | Self::Join | Self::History | Self::File | Self::Share | Self::Invite => 1.6,
             Self::Check => 2.4,
             Self::Cross => 2.2,
             _ => 1.7,
@@ -116,6 +117,20 @@ impl Icon {
                     (14.5, 4.5),
                     (16., 5.),
                     (16.5, 6.5),
+                ]);
+            }
+            Invite => {
+                line(&[(7.5, 7.5), (12., 3.), (16.5, 7.5)]);
+                line(&[(12., 3.), (12., 15.)]);
+                line(&[
+                    (5., 11.),
+                    (5., 19.),
+                    (5.5, 20.5),
+                    (7., 21.),
+                    (17., 21.),
+                    (18.5, 20.5),
+                    (19., 19.),
+                    (19., 11.),
                 ]);
             }
             Check => line(&[(5., 12.5), (9.5, 17.), (19., 7.5)]),

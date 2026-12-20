@@ -15,7 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun ColumnScope.RoomView(model: Model, room: Room) = with(model.state) {
+internal fun ColumnScope.RoomView(model: Model, room: Room, invite: () -> Unit) = with(model.state) {
     LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(vertical = 12.dp)) {
         item {
@@ -27,7 +27,7 @@ internal fun ColumnScope.RoomView(model: Model, room: Room) = with(model.state) 
         }
         items(room.members, key = { it.id }) { Person(model, it) }
         if (room.members.isEmpty()) item {
-            TextButton(model.host::share, Modifier.fillMaxWidth()) {
+            TextButton(invite, Modifier.fillMaxWidth()) {
                 Symbol(Glyph.Share)
                 Spacer(Modifier.width(8.dp))
                 Text(t("邀请朋友加入", "Invite friends"))

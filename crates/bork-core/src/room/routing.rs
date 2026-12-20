@@ -213,10 +213,13 @@ impl Room {
     fn receive_reliable(&mut self, id: PeerId, body: Bytes, out: &mut Actions) {
         let peer = self.peers.get_mut(&id).unwrap();
         let awaiting_screen =
-            self.streams.screen.is_some() && peer.reliable.pending(Channel::Screen);
+            self.streams.viewers.contains_key(&id) && peer.reliable.pending(Channel::Screen);
         let result = peer.reliable.receive(body, self.now);
         // 等待对方确认共享参数时不会向它发送画面。初始或中途加入的成员可能已错过关键帧。
-        if awaiting_screen && !peer.reliable.pending(Channel::Screen) {
+        if awaiting_screen
+            && !peer.reliable.pending(Channel::Screen)
+            && self.streams.screen.is_some_and(|s| !s.paused)
+        {
             out.push(Action::RequestKeyFrame);
         }
         self.next_reliable.get_or_insert(self.now);

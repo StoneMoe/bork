@@ -29,6 +29,8 @@ impl App {
                     lang.t("停止分享", "Stop sharing"),
                     if room.share.starting {
                         lang.t("正在启动…", "Starting…")
+                    } else if room.share.screen.is_some_and(|s| s.paused) {
+                        lang.t("等待网络恢复", "Auto-paused")
                     } else {
                         lang.t("正在分享画面", "Sharing now")
                     },

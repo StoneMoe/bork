@@ -25,6 +25,13 @@ pub struct Diagnostics {
     pub prediction_rounds: u64,
     pub prediction_packets: u64,
     pub audio_underruns: u64,
+    pub audio_dropped: u64,
+    pub audio_limited: u64,
+    pub audio_missing_capture: u64,
+    pub audio_dtx: u64,
+    pub audio_send_expired: u64,
+    pub video_send_expired: u64,
+    pub playout: bork_media::PlayoutStats,
     pub connections: Vec<String>,
 }
 
@@ -55,7 +62,7 @@ impl Diagnostics {
             return "Offline".into();
         };
         let mut text = format!(
-            "UDP {listen}\nLocal {:?}\nSTUN enabled={} {:?}\nMapping enabled={} address={:?} gateway={:?}\nTracker enabled={} {:?}\nDiscovery errors {:?}\nDropped {}\nPredicted packets {}\nAudio underruns {}\nStage {:?}\nPort predictions {}",
+            "UDP {listen}\nLocal {:?}\nSTUN enabled={} {:?}\nMapping enabled={} address={:?} gateway={:?}\nTracker enabled={} {:?}\nDiscovery errors {:?}\nDropped {}\nPredicted packets {}\nStage {:?}\nPort predictions {}",
             self.local,
             self.stun_enabled,
             self.stun,
@@ -67,10 +74,10 @@ impl Diagnostics {
             self.failures,
             self.dropped,
             self.prediction_packets,
-            self.audio_underruns,
             self.stage,
             self.prediction_rounds
         );
+        let _ = write!(text, "\n{}", self.media_report());
         // 多目标观测只能说明映射是否不同，无法据此判断 NAT 过滤策略。
         let v4: BTreeSet<_> = self.stun.values().filter(|addr| addr.is_ipv4()).collect();
         let exits: BTreeSet<_> = v4.iter().map(|addr| addr.ip()).collect();
@@ -98,5 +105,19 @@ impl Diagnostics {
             let _ = write!(text, "\nPeer {peer}");
         }
         text
+    }
+
+    pub(crate) fn media_report(&self) -> String {
+        format!(
+            "Audio underruns={} capture_missing={} queue_drops={} peak_limited={} dtx_suppressed={}\nUDP expired_audio={} expired_video={}\nPlayout (concealment includes silence) {:?}",
+            self.audio_underruns,
+            self.audio_missing_capture,
+            self.audio_dropped,
+            self.audio_limited,
+            self.audio_dtx,
+            self.audio_send_expired,
+            self.video_send_expired,
+            self.playout
+        )
     }
 }

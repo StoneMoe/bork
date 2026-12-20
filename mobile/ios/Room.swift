@@ -16,7 +16,7 @@ struct RoomView: View {
                 member(nil)
                 ForEach(room.members, id: \.id) { peer in member(peer) }
                 if room.members.isEmpty {
-                    Button(action: app.host.share) {
+                    Button(action: app.host.showInvite) {
                         Label(app.t("邀请朋友加入", "Invite friends"), systemImage: "person.badge.plus")
                     }
                 }

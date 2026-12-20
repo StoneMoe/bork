@@ -1,6 +1,9 @@
 [bindings.kotlin]
 package_name = "moe.iii.bork.bindings"
 cdylib_name = "bork_ffi"
+android = true
+# Android 8 没有 Reference.reachabilityFence，所有 Client 调用都需要兼容。
+java_8_compatible = true
 
 [bindings.swift]
 module_name = "BorkEngine"

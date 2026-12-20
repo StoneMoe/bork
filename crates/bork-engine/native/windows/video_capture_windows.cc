@@ -161,8 +161,12 @@ static constexpr UINT32 bork_max_video_bitrate = 8000000;
 static constexpr UINT64 bork_min_video_pixels = 1280ULL * 720;
 static constexpr UINT64 bork_max_video_pixels = 2560ULL * 1440;
 
-static constexpr UINT32 bork_video_bitrate(UINT32 width, UINT32 height) {
+static constexpr UINT32 bork_video_bitrate(UINT32 width, UINT32 height, UINT32 max_width) {
     UINT64 pixels = static_cast<UINT64>(width) * height;
+    // 只有降档到小画布时才降低码率下限。保留正常共享小窗口时的文字清晰度。
+    if (max_width <= 320) return 96000;
+    if (max_width <= 640) return 750000;
+    if (max_width <= 960) return 1600000;
     if (pixels <= bork_min_video_pixels) return bork_min_video_bitrate;
     if (pixels >= bork_max_video_pixels) return bork_max_video_bitrate;
     return bork_min_video_bitrate + static_cast<UINT32>(
@@ -171,8 +175,8 @@ static constexpr UINT32 bork_video_bitrate(UINT32 width, UINT32 height) {
         (bork_max_video_pixels - bork_min_video_pixels));
 }
 
-static_assert(bork_video_bitrate(1280, 720) == 3000000);
-static_assert(bork_video_bitrate(2560, 1440) == 8000000);
+static_assert(bork_video_bitrate(1280, 720, 1280) == 3000000);
+static_assert(bork_video_bitrate(2560, 1440, 2560) == 8000000);
 
 static constexpr bool bork_screen_promotion_worthwhile(
     UINT32 current, UINT32 expanded) {
@@ -848,7 +852,7 @@ HRESULT BorkScreenVideoCapture::CreateEncoderTypes(
             output_type, MFVideoFormat_H264, output_width_, output_height_);
     }
     if (SUCCEEDED(result)) result = output_type->SetUINT32(
-        MF_MT_AVG_BITRATE, bork_video_bitrate(output_width_, output_height_));
+        MF_MT_AVG_BITRATE, bork_video_bitrate(output_width_, output_height_, max_output_width_));
     if (SUCCEEDED(result)) result = output_type->SetUINT32(MF_MT_MPEG2_PROFILE, profile);
     if (SUCCEEDED(result)) result = output_type->SetUINT32(MF_MT_MPEG2_LEVEL, eAVEncH264VLevel5);
     if (FAILED(result)) {
@@ -924,7 +928,7 @@ HRESULT BorkScreenVideoCapture::ConfigureEncoderCodec() {
         eAVEncCommonRateControlMode_CBR);
     bork_try_set_codec_uint32(
         codec_api_, CODECAPI_AVEncCommonMeanBitRate,
-        bork_video_bitrate(output_width_, output_height_));
+        bork_video_bitrate(output_width_, output_height_, max_output_width_));
     // 限制静态画面切到复杂画面时的码率突增。硬件缓冲大小不能保证单帧一定不超限。
     bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncCommonBufferSize, max_frame_bytes_);
     bork_try_set_codec_uint32(

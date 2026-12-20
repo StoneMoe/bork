@@ -1,4 +1,4 @@
-use bork_media::{PcmFrame, SAMPLE_RATE};
+use bork_media::{SAMPLE_RATE, StereoFrame};
 use std::f32::consts::TAU;
 
 const DURATION: usize = SAMPLE_RATE * 140 / 1000;
@@ -42,20 +42,23 @@ impl Tone {
     }
 
     // 静音时仅允许手动开关的提示音通过设备回调。先清空本帧中的房间语音和系统声。
-    pub fn mix(&mut self, frame: &mut PcmFrame, muted: bool) -> bool {
+    pub fn mix(&mut self, frame: &mut StereoFrame, muted: bool) -> bool {
         if muted {
-            frame.fill(0.);
+            frame.fill([0.; 2]);
             if matches!(self.cue, Cue::Joined | Cue::Left) {
                 self.elapsed = DURATION;
                 return false;
             }
         }
         let step = TAU * self.frequency() / SAMPLE_RATE as f32;
-        for sample in frame.iter_mut().take(DURATION - self.elapsed) {
+        for pair in frame.iter_mut().take(DURATION - self.elapsed) {
             let attack = self.elapsed as f32 / ATTACK as f32;
             let release = (DURATION - self.elapsed) as f32 / RELEASE as f32;
             let level = 0.15 * attack.min(release).min(1.);
-            *sample += (self.phase.sin() - *sample) * level;
+            let value = self.phase.sin();
+            for sample in pair {
+                *sample += (value - *sample) * level;
+            }
             self.phase += step;
             self.elapsed += 1;
         }
@@ -66,17 +69,17 @@ impl Tone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bork_media::{FRAME_SAMPLES, SILENCE};
+    use bork_media::{FRAME_SAMPLES, STEREO_SILENCE};
 
     #[test]
     fn muted_output_contains_only_the_manual_cue() {
-        let mut frame = [0.8; FRAME_SAMPLES];
-        let mut reference = SILENCE;
+        let mut frame = [[0.8, -0.3]; FRAME_SAMPLES];
+        let mut reference = STEREO_SILENCE;
         assert!(Tone::new(Cue::Muted).mix(&mut frame, true));
         Tone::new(Cue::Muted).mix(&mut reference, true);
-        assert_ne!(frame, SILENCE);
+        assert_ne!(frame, STEREO_SILENCE);
         assert_eq!(frame, reference);
         assert!(!Tone::new(Cue::Joined).mix(&mut frame, true));
-        assert_eq!(frame, SILENCE);
+        assert_eq!(frame, STEREO_SILENCE);
     }
 }

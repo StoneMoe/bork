@@ -52,6 +52,7 @@ fn member(state: &Snapshot, m: &Member) -> Value {
         "direct":m.path.direct(),
         "latency":m.rtt.map(|r|r.as_millis().max(1)),
         "screen":m.screen.map(|s|HEXLOWER.encode(&s.stream)),
+        "screenPaused":m.screen.is_some_and(|s|s.paused),
     })
 }
 

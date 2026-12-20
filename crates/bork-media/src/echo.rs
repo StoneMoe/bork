@@ -122,10 +122,13 @@ impl Reference {
             .0
     }
 
-    // 延迟连续三帧可信后返回当前相关系数，否则返回 0，暂停学习。
-    fn update(&mut self, capture: &PcmFrame, output: &PcmFrame, power: f32) -> f32 {
+    fn push(&mut self, output: &PcmFrame) {
         self.samples.copy_within(N.., 0);
         self.samples[N * (PARTS - 1)..].copy_from_slice(output);
+    }
+
+    // 延迟连续三帧可信后返回当前相关系数，否则返回 0，暂停学习。
+    fn update(&mut self, capture: &PcmFrame, power: f32) -> f32 {
         if !power.is_finite() || power < 1e-8 {
             self.trusted = 0;
             return 0.;
@@ -167,7 +170,8 @@ impl Echo {
         }
     }
 
-    fn estimate(&mut self, output: &PcmFrame) -> PcmFrame {
+    fn remember(&mut self, output: &PcmFrame) {
+        self.reference.push(output);
         self.head = (self.head + PARTS - 1) % PARTS;
         // 用 overlap-save 保留上一帧。延迟接近整帧时，当前回声几乎全来自上一帧。
         self.fft.forward(
@@ -175,6 +179,15 @@ impl Echo {
             output,
             &mut self.history[self.head],
         );
+    }
+
+    pub fn playback_only(&mut self, output: &PcmFrame) {
+        self.remember(output);
+        self.reference.trusted = 0;
+        self.reference.scan = 0;
+    }
+
+    fn estimate(&mut self) -> PcmFrame {
         let mut sum = ZERO;
         for (n, filter) in self.filter.iter().enumerate() {
             let input = &self.history[(self.head + n) % PARTS];
@@ -187,11 +200,17 @@ impl Echo {
     }
 
     // 刚开麦时优先按实测延迟和幅度消除直达声。分块滤波器继续学习房间反射。
-    fn seed_direct_echo(&mut self, residual: &mut PcmFrame) {
+    fn seed_direct_echo(&mut self, residual: &mut PcmFrame, capture_power: f32) {
         let delay = self.reference.delay;
         let reference = self.reference.frame(delay);
+        let played_power = energy(reference);
+        // 双方说出相似音节也会高度相关。弱参考无法用这个直达声模型解释更强的采集信号，
+        // 此时只让自适应滤波器逐步学习，避免一次错误更新影响后面的整段通话。
+        if played_power <= capture_power {
+            return;
+        }
         let dot: f32 = residual.iter().zip(reference).map(|(x, y)| x * y).sum();
-        let gain = (dot / energy(reference).max(1e-8)).clamp(-1., 1.);
+        let gain = (dot / played_power).clamp(-1., 1.);
         for (sample, played) in residual.iter_mut().zip(reference) {
             *sample -= gain * played;
         }
@@ -251,15 +270,16 @@ impl Echo {
 
     pub fn process(&mut self, capture: &mut PcmFrame, output: &PcmFrame) {
         let power = energy(capture);
-        let score = self.reference.update(capture, output, power);
-        let predicted = self.estimate(output);
+        self.remember(output);
+        let score = self.reference.update(capture, power);
+        let predicted = self.estimate();
         if capture.iter().any(|v| v.abs() >= 0.99) {
             return;
         }
         let mut residual = std::array::from_fn(|i| capture[i] - predicted[i]);
         // 只在回声与参考信号高度相关、已有预测还很弱时估计直达声。
         if score >= 0.8 && energy(&predicted) < power * 0.04 {
-            self.seed_direct_echo(&mut residual);
+            self.seed_direct_echo(&mut residual, power);
         }
         if energy(&residual) < power * 0.95 {
             *capture = residual;
@@ -274,6 +294,19 @@ impl Echo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_louder_near_voice_does_not_seed_a_new_echo_path() {
+        let mut echo = Echo::new();
+        let near = std::array::from_fn(|i| 0.2 * (i as f32 * 0.041).sin());
+        let played = near.map(|v| v * 0.5);
+        // 相关性持续到达学习门槛时，也不应突然减去半个近端信号。
+        for _ in 0..3 {
+            let mut capture = near;
+            echo.process(&mut capture, &played);
+            assert_eq!(capture, near);
+        }
+    }
 
     #[test]
     fn removes_delayed_echo_without_suppressing_unrelated_speech() {

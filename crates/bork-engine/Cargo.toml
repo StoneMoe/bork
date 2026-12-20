@@ -16,6 +16,7 @@ hkdf = "0.13"
 getrandom = { version = "0.4", features = ["std"] }
 if-addrs = "0.16"
 portmapper = { version = "0.20", default-features = false }
+qrcodegen = "1.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }

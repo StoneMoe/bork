@@ -94,13 +94,16 @@ final class MobileHost: NSObject, Host {
     }
 
     private func receive(_ change: Change) {
-        let previous = model.inRoom
+        let previous = model.roomId
         model.update(snapshot: change.snapshot)
+        (controller.presentedViewController as? ScreenPlayer)?.updatePause()
         documents.refresh()
         if let warning = change.warning { model.notifyUser(code: warning) }
-        guard previous != model.inRoom else { return }
+        guard previous != model.roomId else { return }
+        app.invitation = nil
         app.path = NavigationPath()
-        if model.inRoom { audio.enter() } else { audio.leave() }
+        if previous != nil { audio.leave() }
+        if model.inRoom { audio.enter() }
     }
 
     func dispatch(request: String) {
@@ -117,21 +120,19 @@ final class MobileHost: NSObject, Host {
         }
     }
 
+    func backgroundCall(enabled: Bool) { audio.background(enabled) }
     func microphone() { audio.requestMicrophone() }
 
     func permissions() {
         if let settings = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(settings) }
     }
 
-    func share() {
-        guard let link = client.shareInvite() else { return }
-        let panel = UIActivityViewController(activityItems: [link], applicationActivities: nil)
-        if let popover = panel.popoverPresentationController {
-            popover.sourceView = controller.view
-            let bounds = controller.view.bounds.inset(by: controller.view.safeAreaInsets)
-            popover.sourceRect = CGRect(x: bounds.minX + 16, y: bounds.minY, width: 44, height: 44)
+    func showInvite() {
+        guard let room = model.state.room, let link = client.shareInvite() else {
+            return model.notifyUser(code: "unavailable")
         }
-        controller.present(panel, animated: true)
+        app.invitation = RoomInvitation(id: room.id, name: room.name, link: link,
+                                        pixels: client.inviteQr(link: link))
     }
 
     func saveDiagnostics() {

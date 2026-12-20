@@ -60,6 +60,14 @@ private fun Voice(model: Model) = with(model.state) {
             }
         }
     }
+    if (model.inRoom) {
+        Panel {
+            Setting(t("本次通话在后台继续", "Keep this call in the background"),
+                t("切到游戏后保持当前麦克风状态。离房后自动关闭。",
+                    "Keep the current microphone state when switching apps. Resets when you leave."),
+                model.keepCall, model.host::backgroundCall)
+        }
+    }
     Panel {
         Setting(t("回声消除", "Echo cancellation"),
             t("减少扬声器声音被麦克风再次收录的可能性", "Reduce speaker audio picked up by the microphone"),

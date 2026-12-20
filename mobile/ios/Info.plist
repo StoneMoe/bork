@@ -15,7 +15,9 @@
     <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
     <key>UILaunchScreen</key><dict/>
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+    <key>UIBackgroundModes</key><array><string>audio</string></array>
     <key>NSMicrophoneUsageDescription</key><string>Use the microphone to speak in a Bork room.</string>
+    <key>NSCameraUsageDescription</key><string>Scan a Bork invite QR code to join a room.</string>
     <key>NSLocalNetworkUsageDescription</key><string>Find and connect to room members on the same network.</string>
     <key>NSBonjourServices</key><array><string>_bork._udp</string></array>
     <key>UISupportedInterfaceOrientations</key>

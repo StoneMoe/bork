@@ -109,11 +109,15 @@ pub(super) fn decode(mut input: &[u8]) -> Option<Topology> {
 
 pub(super) fn encode_assignment(ids: &[PeerId]) -> Bytes {
     let mut bytes = Vec::with_capacity(4 + 16 * ids.len());
+    put_assignment(&mut bytes, ids);
+    bytes.into()
+}
+
+pub(super) fn put_assignment(bytes: &mut Vec<u8>, ids: &[PeerId]) {
     bytes.put_u32(ids.len() as u32);
     for id in ids {
         bytes.extend_from_slice(id.as_bytes());
     }
-    bytes.into()
 }
 
 pub(super) fn decode_assignment(mut input: &[u8], local: PeerId) -> Option<Vec<PeerId>> {
@@ -153,6 +157,13 @@ pub(super) fn fanout(
             None => {}
         }
     }
+    // 小房间先减少一跳的排队和绕路。只通过桥接可达的成员保留上面的分配。
+    if direct.len() + plan.values().map(Vec::len).sum::<usize>() < 8 {
+        for (id, _) in direct {
+            plan.entry(id).or_default();
+        }
+        return plan;
+    }
     // 覆盖人数相同时从自己的下一个 PeerID 开始选。全互连房间的转发负载因此分布在所有成员上。
     let start = direct.partition_point(|(id, _)| *id < local);
     direct.rotate_left(start);
@@ -186,6 +197,43 @@ pub(super) fn fanout(
     let selected = plan.keys().copied().collect::<BTreeSet<_>>();
     for targets in plan.values_mut() {
         targets.retain(|id| !selected.contains(id));
+    }
+    plan
+}
+
+pub(super) fn screen_fanout(
+    peers: &BTreeMap<PeerId, Peer>,
+    stream: [u8; 16],
+    now: Instant,
+) -> BTreeMap<PeerId, Vec<PeerId>> {
+    let mut plan: BTreeMap<PeerId, Vec<PeerId>> = BTreeMap::new();
+    let mut direct = Vec::new();
+    for (&id, peer) in peers {
+        if peer.viewing.stream != stream {
+            continue;
+        }
+        match peer.path() {
+            Some(Path::Direct(_)) => direct.push(id),
+            Some(Path::Bridge { via, .. }) => plan.entry(via).or_default().push(id),
+            None => {}
+        }
+    }
+    // 视频单路带宽大，避免让同一人给几十个观看者转发。全互连时两跳各发约 √N 份。
+    let limit = direct.len().isqrt();
+    for id in direct {
+        if plan.contains_key(&id) {
+            continue;
+        }
+        let relay = plan.iter_mut().find(|(via, targets)| {
+            limit >= 2
+                && targets.len() < limit
+                && peers.get(via).is_some_and(|peer| peer.claims(id, now))
+        });
+        if let Some((_, targets)) = relay {
+            targets.push(id);
+        } else {
+            plan.entry(id).or_default();
+        }
     }
     plan
 }

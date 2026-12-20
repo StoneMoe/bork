@@ -20,12 +20,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun Lobby(model: Model) {
+internal fun Lobby(app: BorkApplication) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(horizontal = 8.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        val form = model.form
-        if (form == null) Choices(model) else Entry(model, form)
+        val form = app.model.form
+        if (form == null) Choices(app.model) else Entry(app, form)
         Spacer(Modifier.height(48.dp))
     }
 }
@@ -69,7 +69,8 @@ private fun Choices(model: Model) = with(model.state) {
 }
 
 @Composable
-private fun Entry(model: Model, form: Form) = with(model.state) {
+private fun Entry(app: BorkApplication, form: Form) = with(app.model.state) {
+    val model = app.model
     val create = form == Form.Create
     val title = if (create) t("创建房间", "Create room") else t("加入房间", "Join room")
     val focus = remember { FocusRequester() }
@@ -77,8 +78,12 @@ private fun Entry(model: Model, form: Form) = with(model.state) {
     val submit = { model.send(if (create) "create" else "join", value) }
     Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
     Spacer(Modifier.height(18.dp))
+    if (!create) {
+        ScanButton(app)
+        Spacer(Modifier.height(14.dp))
+    }
     OutlinedTextField(value, { value = it }, Modifier.fillMaxWidth().focusRequester(focus),
-        label = { Text(if (create) t("房间名称", "Room name") else t("邀请链接", "Invite link")) },
+        label = { Text(if (create) t("房间名称", "Room name") else t("粘贴邀请链接或邀请码", "Paste an invite link or code")) },
         placeholder = { if (!create) Text("bork://join/…") },
         singleLine = create, minLines = if (create) 1 else 3, maxLines = if (create) 1 else 5,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, autoCorrectEnabled = false),
@@ -87,5 +92,5 @@ private fun Entry(model: Model, form: Form) = with(model.state) {
     Button(submit, Modifier.fillMaxWidth().heightIn(min = 50.dp), enabled = value.isNotBlank(),
         shape = RoundedCornerShape(12.dp)) { Text(title) }
     TextButton({ model.form = null }) { Text(t("返回", "Back")) }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    if (create) LaunchedEffect(Unit) { focus.requestFocus() }
 }

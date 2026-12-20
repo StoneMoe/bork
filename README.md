@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
   <img src="assets/brand/appicon.png" alt="Bork" width="240">
 </p>
 
-Bork is a lightweight, low-latency peer-to-peer voice chat app for gaming. Rooms use invite links, require no accounts, and work offline on a LAN.
+Bork is a lightweight, low-latency peer-to-peer voice chat app for gaming. Join with an invite link or scan a room QR code in Bork on your phone. No account is needed, and calls work offline on a LAN.
 
 ## Architecture
 

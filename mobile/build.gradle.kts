@@ -72,6 +72,7 @@ kotlin {
                     implementation(compose.foundation)
                     implementation("org.jetbrains.compose.material3:material3:1.9.0")
                     implementation("androidx.activity:activity-compose:1.11.0")
+                    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
                     implementation("net.java.dev.jna:jna:5.18.1@aar")
                     // 平台证书验证器的 Java 类和 Cargo 中的 JNI 调用必须同版。
                     val lock = file("../Cargo.lock").readText()

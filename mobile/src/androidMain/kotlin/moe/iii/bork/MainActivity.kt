@@ -88,11 +88,11 @@ private fun Navigation(app: BorkApplication) {
     Box {
         val home = app.page == Page.Home && app.video == null
         Box(if (home) Modifier else Modifier.clearAndSetSemantics {}) {
-            BorkPage(app.model, Page.Home, front = home)
+            BorkPage(app, Page.Home, front = home)
         }
         if (app.page != Page.Home) {
             Box(Modifier.graphicsLayer { translationX = progress * size.width }) {
-                BorkPage(app.model, app.page)
+                BorkPage(app, app.page)
             }
         }
         app.video?.let { peer ->

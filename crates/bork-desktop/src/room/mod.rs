@@ -50,7 +50,7 @@ impl RoomUi {
         let active = owners(room);
         let selected = self
             .selected
-            .filter(|id| active.contains(id))
+            .and_then(|(owner, _)| active.iter().find(|(id, _)| *id == owner).copied())
             .or_else(|| active.first().copied());
         if self.selected == selected {
             return;

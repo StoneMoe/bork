@@ -8,6 +8,7 @@ final class BorkAppModel: ObservableObject {
     var model: Model { host.model }
     var state: BorkUI.State { model.state }
     @Published var path = NavigationPath()
+    @Published var invitation: RoomInvitation?
     @Published var showingUpdate = false
     @Published var notice: String?
     @Published var report: DiagnosticReport?
@@ -62,6 +63,9 @@ struct BorkRoot: View {
             case .failure: app.model.notifyUser(code: "diagnosticsFailed")
             }
         }
+        .sheet(item: $app.invitation) { invitation in
+            InviteSheet(app: app, invitation: invitation)
+        }
         .sheet(isPresented: $app.showingUpdate) {
             if let version = app.model.updateInfo?.version {
                 VersionSheet(app: app, version: version)
@@ -97,8 +101,8 @@ struct BorkRoot: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         if app.state.room != nil {
             ToolbarItem(placement: .navigationBarLeading) {
-                Button(action: app.host.share) {
-                    Label(app.t("分享邀请", "Share invite"), systemImage: "square.and.arrow.up")
+                Button(action: app.host.showInvite) {
+                    Label(app.t("分享房间邀请", "Share room invite"), systemImage: "square.and.arrow.up")
                 }
             }
         }
@@ -191,11 +195,23 @@ private struct EntryView: View {
     @ObservedObject var app: BorkAppModel
     let entry: Entry
     @SwiftUI.State private var draft = ""
+    @SwiftUI.State private var scanning = false
     @FocusState private var focused: Bool
 
     var body: some View {
         let title = entry == .create ? app.t("创建房间", "Create room") : app.t("加入房间", "Join room")
         Form {
+            if entry == .join {
+                Button {
+                    focused = false
+                    scanning = true
+                } label: {
+                    Label(app.t("扫码加入", "Scan QR code"), systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                }
+                .glassButton().controlSize(.large)
+                .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+            }
             Section(entry == .create ? app.t("房间名称", "Room name") : app.t("邀请链接", "Invite link")) {
                 TextField(entry == .create ? app.t("输入房间名称", "Enter a room name") : "bork://join/…",
                           text: $draft, axis: entry == .create ? .horizontal : .vertical)
@@ -207,7 +223,10 @@ private struct EntryView: View {
                 .disabled(empty).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-        .onAppear { focused = true }
+        .onAppear { focused = entry == .create }
+        .sheet(isPresented: $scanning) {
+            InviteScanner(app: app)
+        }
     }
 
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }

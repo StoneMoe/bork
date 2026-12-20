@@ -8,13 +8,11 @@ use crate::{
 };
 use bork_engine::{Command, Engine, Error, Event, Locale, RoomError, Snapshot, Subscription};
 use eframe::egui::{self, Align, Context, Layout, RichText, Ui, UiBuilder, ViewportCommand, vec2};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod interaction_test;
+mod invite;
 #[cfg(feature = "screenshots")]
 mod preview;
 mod warnings;
@@ -30,7 +28,7 @@ pub struct App {
     settings: Option<Settings>,
     focused: bool,
     native_fullscreen: bool,
-    invite_copied: Option<Instant>,
+    invite: Option<invite::InviteDialog>,
     notices: Vec<Warning>,
     dismissed: Vec<Warning>,
     #[cfg(feature = "screenshots")]
@@ -64,12 +62,12 @@ impl App {
             room: RoomUi::default(),
             updates: Updates::new(&ctx),
             settings: None,
-            invite_copied: None,
+            invite: None,
             #[cfg(feature = "screenshots")]
             preview: preview::Preview::default(),
         };
         #[cfg(feature = "screenshots")]
-        let app = app.preview();
+        let app = app.preview(&ctx);
         app
     }
 
@@ -122,9 +120,11 @@ impl App {
         if next.preferences.theme != self.state.preferences.theme {
             style::set_theme(ctx, next.preferences.theme);
         }
-        if next.room.is_none() && self.state.room.is_some() {
+        if let Some(old) = &self.state.room
+            && next.room.as_ref().is_none_or(|room| room.id != old.id)
+        {
             self.room = RoomUi::default();
-            self.invite_copied = None;
+            self.invite = None;
         }
         self.state = next;
         #[cfg(feature = "screenshots")]
@@ -136,41 +136,6 @@ impl App {
         }
         self.focused = focused;
         self.room.sync(&self.engine, &self.state, ctx);
-    }
-
-    fn invite(&mut self, ui: &mut Ui) {
-        let lang = self.lang();
-        let success = self
-            .invite_copied
-            .is_some_and(|until| until > Instant::now());
-        let response = if success {
-            Icon::Check.sized(
-                ui,
-                lang.t("邀请已复制", "Invite copied"),
-                colors(ui).green,
-                30.,
-                19.,
-            )
-        } else {
-            Icon::Copy.sized(
-                ui,
-                lang.t("复制房间邀请", "Copy room invite"),
-                colors(ui).faint,
-                30.,
-                19.,
-            )
-        };
-        if response.clicked() {
-            match self.engine.share_invite() {
-                Ok(link) => {
-                    ui.ctx().copy_text(link);
-                    let delay = Duration::from_secs(2);
-                    self.invite_copied = Some(Instant::now() + delay);
-                    ui.ctx().request_repaint_after(delay);
-                }
-                Err(e) => self.warn(self.error(&e)),
-            }
-        }
     }
 
     fn header(&mut self, ui: &mut Ui) {
@@ -241,7 +206,18 @@ impl App {
                 ui.add(egui::Label::new(label).selectable(false).truncate());
             });
             ui.add_space(3.);
-            self.invite(ui);
+            if Icon::Invite
+                .sized(
+                    ui,
+                    lang.t("分享房间邀请", "Share room invite"),
+                    p.muted,
+                    30.,
+                    19.,
+                )
+                .clicked()
+            {
+                self.open_invite(ui.ctx());
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if cfg!(windows) {
@@ -314,6 +290,7 @@ impl eframe::App for App {
                 .send_viewport_cmd(ViewportCommand::Fullscreen(self.native_fullscreen));
             ui.ctx().request_repaint();
         }
+        self.show_invite(ui.ctx());
         self.show_settings(ui.ctx());
         self.updates
             .installing(ui.ctx(), self.lang(), self.state.room.is_some());

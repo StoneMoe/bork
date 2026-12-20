@@ -1,6 +1,7 @@
 package moe.iii.bork
 
 import android.Manifest.permission.RECORD_AUDIO
+import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
@@ -11,17 +12,17 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 
-// 只在房间前台持有音频焦点。系统打断或应用进入后台后，恢复时先收听。
+// 默认退到后台即暂停。本次通话可以启用前台服务，系统中断仍优先。
 internal class CallAudio(private val app: BorkApplication) {
     private val manager = app.getSystemService(AudioManager::class.java)
-    private val permission get() = app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED
+    val permission get() = app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED
     private val main = Handler(Looper.getMainLooper())
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         .setOnAudioFocusChangeListener({ change ->
-            if (foreground && app.model.inRoom) {
+            if ((foreground || app.model.keepCall) && app.model.inRoom) {
                 when (change) {
                     AudioManager.AUDIOFOCUS_GAIN -> if (!active) activate()
                     AudioManager.AUDIOFOCUS_LOSS -> stop()
@@ -31,12 +32,15 @@ internal class CallAudio(private val app: BorkApplication) {
         }, main).build()
     private var foreground = false
     private var active = false
+    private var captureAllowed = false
     private var shouldAsk = false
     private var wifi: WifiManager.MulticastLock? = null
     private val restart = Runnable {
-        if (active) app.audioSession(true, permission)
+        if (active) activate()
     }
-    private fun deviceIds() = manager.getDevices(AudioManager.GET_DEVICES_ALL).map { it.id }.toSet()
+    private fun deviceIds() = manager.getDevices(
+        AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS
+    ).map { it.id }.toSet()
     private var devices = emptySet<Int>()
     private val routes = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(devices: Array<out AudioDeviceInfo>) = changed()
@@ -68,12 +72,43 @@ internal class CallAudio(private val app: BorkApplication) {
     fun resume() {
         foreground = true
         if (permission) app.model.permissionDenied(false)
-        if (app.model.inRoom && !active) start()
+        if (!app.model.inRoom) return
+        if (!active) start()
+        else if (permission != captureAllowed) {
+            if (app.model.keepCall) background(true)
+            activate()
+        }
     }
 
     fun pause() {
         foreground = false
-        if (app.model.inRoom) stop()
+        if (app.model.inRoom && !app.model.keepCall) stop()
+    }
+
+    private val service get() = Intent(app, CallService::class.java)
+
+    fun background(enabled: Boolean) {
+        if (!enabled) {
+            app.model.backgroundChanged(false)
+            if (foreground) app.stopService(service) else stop()
+            return
+        }
+        if (!foreground || !active || !app.model.inRoom) {
+            app.model.notifyUser("audio")
+            return
+        }
+        // Android 要求在前台启动麦克风服务。用户在后台时不尝试补启动。
+        app.model.backgroundChanged(true)
+        try {
+            app.startForegroundService(service)
+        } catch (_: RuntimeException) {
+            backgroundFailed()
+        }
+    }
+
+    fun backgroundFailed() {
+        background(false)
+        app.model.notifyUser("audio")
     }
 
     private fun start() {
@@ -91,7 +126,8 @@ internal class CallAudio(private val app: BorkApplication) {
 
     private fun activate() {
         active = true
-        app.audioSession(true, permission)
+        captureAllowed = permission
+        app.audioSession(true, captureAllowed)
     }
 
     fun requestMicrophone() {
@@ -109,8 +145,9 @@ internal class CallAudio(private val app: BorkApplication) {
 
     fun result(granted: Boolean) {
         app.model.permissionDenied(!granted)
-        if (!active || !granted) return
-        app.audioSession(true, true)
+        if (!foreground || !app.model.inRoom || !active || !granted) return
+        if (app.model.keepCall) background(true)
+        activate()
         app.model.enableMicrophone()
     }
 
@@ -121,6 +158,8 @@ internal class CallAudio(private val app: BorkApplication) {
     }
 
     private fun stop() {
+        if (app.model.keepCall) app.model.backgroundChanged(false)
+        app.stopService(service)
         main.removeCallbacks(restart)
         manager.unregisterAudioDeviceCallback(routes)
         if (active) suspendAudio()

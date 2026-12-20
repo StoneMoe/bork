@@ -1,8 +1,15 @@
 use crate::{Error, PeerId, Screen, VideoChunk, VideoFormat};
 use bork_core::room::{AudioKind, Input};
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 
+#[cfg(windows)]
+mod quality;
+#[cfg(windows)]
+pub(crate) use quality::{Feedback, budget_for};
 #[cfg(windows)]
 mod sources;
 #[cfg(windows)]
@@ -48,21 +55,34 @@ pub struct EncodedVideo {
     pub chunk: VideoChunk,
 }
 
+// 大关键帧之后的小帧可能在同一次唤醒中到达。容量覆盖发送端 750 ms 内的 30 fps 突发。
+// 队列只存压缩数据，解码持续落后时按实际等待时间丢弃，播放器在序号中断后等待关键帧。
+const VIDEO_BURST: usize = 24;
+const DECODE_WAIT: Duration = Duration::from_millis(150);
+
 /// UI 可销毁并重新挂接。关闭阅读端只取消预览与对应系统声音。
 pub struct VideoReader {
-    frames: mpsc::Receiver<EncodedVideo>,
+    frames: mpsc::Receiver<(Instant, EncodedVideo)>,
     _lease: oneshot::Sender<()>,
 }
 
 impl VideoReader {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodedVideo, mpsc::RecvTimeoutError> {
-        self.frames.recv_timeout(timeout)
+        let start = Instant::now();
+        loop {
+            let (queued, frame) = self
+                .frames
+                .recv_timeout(timeout.saturating_sub(start.elapsed()))?;
+            if queued.elapsed() < DECODE_WAIT {
+                return Ok(frame);
+            }
+        }
     }
 }
 
 struct Viewer {
     peer: PeerId,
-    sender: mpsc::SyncSender<EncodedVideo>,
+    sender: mpsc::SyncSender<(Instant, EncodedVideo)>,
     lease: oneshot::Receiver<()>,
     key_needed: bool,
     stream: [u8; 16],
@@ -125,14 +145,19 @@ impl Screens {
         };
     }
 
-    pub fn ready(&mut self, screen: Option<Screen>) {
+    pub fn sync_screen(&mut self, screen: Option<Screen>) {
+        if self.status.screen == screen {
+            return;
+        }
+        if self.status.screen.map(|s| s.stream) != screen.map(|s| s.stream) {
+            self.unit = 0;
+        }
         self.status.starting = false;
         self.status.screen = screen;
-        self.unit = 0;
     }
 
     pub fn watch(&mut self, peer: PeerId, screen: Screen, local: bool) -> VideoReader {
-        let (sender, frames) = mpsc::sync_channel(4);
+        let (sender, frames) = mpsc::sync_channel(VIDEO_BURST);
         let (lease, rx) = oneshot::channel();
         self.viewer = Some(Viewer {
             peer,
@@ -150,6 +175,11 @@ impl Screens {
         }
     }
 
+    #[cfg(windows)]
+    pub fn adjust(&self, feedback: Feedback) -> bool {
+        self.capture.as_ref().is_some_and(|c| c.adjust(feedback))
+    }
+
     pub fn request_key(&self) {
         #[cfg(windows)]
         if let Some(capture) = &self.capture {
@@ -159,6 +189,13 @@ impl Screens {
 
     pub fn selected(&self) -> Option<(PeerId, [u8; 16])> {
         self.viewer.as_ref().map(|v| (v.peer, v.stream))
+    }
+
+    pub fn follow(&mut self, screen: Screen) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.stream = screen.stream;
+            viewer.key_needed = true;
+        }
     }
 
     pub fn detach(&mut self) {
@@ -186,11 +223,14 @@ impl Screens {
         // 解码端落后时不能让网络线程等待。丢掉压缩数据后必须从新关键帧恢复。
         viewer.key_needed = viewer
             .sender
-            .try_send(EncodedVideo {
-                screen,
-                unit,
-                chunk,
-            })
+            .try_send((
+                Instant::now(),
+                EncodedVideo {
+                    screen,
+                    unit,
+                    chunk,
+                },
+            ))
             .is_err();
     }
 
@@ -198,7 +238,7 @@ impl Screens {
         #[cfg(windows)]
         let capture = async {
             if let Some(capture) = &mut self.capture {
-                return capture.events.recv().await.unwrap_or(Signal::Ended(None));
+                return capture.next().await;
             }
             std::future::pending().await
         };
@@ -248,5 +288,43 @@ impl Screens {
             Signal::Detached => self.detach(),
         }
         None
+    }
+}
+
+#[test]
+fn a_burst_after_a_large_key_frame_does_not_break_the_reference_chain() {
+    let mut screens = Screens::default();
+    let peer = PeerId::from_bytes([1; 16]).unwrap();
+    let screen = Screen {
+        stream: [2; 16],
+        paused: false,
+        format: VideoFormat {
+            profile: crate::Profile::Baseline,
+            width: 2560,
+            height: 1440,
+        },
+    };
+    let reader = screens.watch(peer, screen, false);
+    // 发送关键帧约用了半秒。解码器刚开始读，就同时收到了后面的预测帧。
+    for unit in 1..=16 {
+        let meta = crate::VideoMeta {
+            key: unit == 1,
+            timestamp: u64::from(unit) * 33_333,
+            duration: 33_333,
+            width: screen.format.width,
+            height: screen.format.height,
+        };
+        screens.deliver(
+            peer,
+            screen,
+            unit,
+            VideoChunk {
+                meta,
+                data: bytes::Bytes::from_static(b"video"),
+            },
+        );
+    }
+    for unit in 1..=16 {
+        assert_eq!(reader.recv_timeout(Duration::ZERO).unwrap().unit, unit);
     }
 }

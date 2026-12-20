@@ -4,8 +4,16 @@ use crate::{
     icons::{Icon, accessible},
     style,
 };
-use bork_engine::{PeerId, RoomSnapshot};
+use bork_engine::{PeerId, RoomSnapshot, Screen};
 use eframe::egui::{self, Color32, Rect, Sense, Ui, vec2};
+
+fn shared_screen(room: &RoomSnapshot, owner: PeerId) -> Option<Screen> {
+    if owner == room.id {
+        room.share.screen
+    } else {
+        room.members.iter().find(|m| m.id == owner)?.screen
+    }
+}
 
 impl App {
     pub(super) fn viewer(&mut self, ui: &mut Ui, frame: &eframe::Frame, room: &RoomSnapshot) {
@@ -19,13 +27,7 @@ impl App {
             let aspect = self
                 .room
                 .selected
-                .and_then(|(id, _)| {
-                    if id == room.id {
-                        room.share.screen
-                    } else {
-                        room.members.iter().find(|m| m.id == id)?.screen
-                    }
-                })
+                .and_then(|(id, _)| shared_screen(room, id))
                 .map_or(16. / 9., |s| s.format.width as f32 / s.format.height as f32);
             let height = (380. / aspect).min(rect.height() - 132.);
             let size = vec2(height * aspect, height);
@@ -81,6 +83,14 @@ impl App {
                 "无法解码画面，语音通话仍可用",
                 "Cannot decode video. Voice remains connected.",
             )),
+        };
+        let message = if shared_screen(room, owner).is_some_and(|s| s.paused) {
+            Some(lang.t(
+                "带宽不足，分享将在网络恢复后继续",
+                "Sharing paused. It will resume automatically.",
+            ))
+        } else {
+            message
         };
         if let Some(text) = message {
             let note = style::truncated(

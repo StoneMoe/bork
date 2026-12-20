@@ -1,7 +1,7 @@
 use super::{Pressed, PttError};
 use ashpd::desktop::{
     Session,
-    global_shortcuts::{GlobalShortcuts, NewShortcut},
+    global_shortcuts::{Activated, GlobalShortcuts, NewShortcut},
 };
 use futures_util::StreamExt;
 use tokio::sync::watch;
@@ -48,9 +48,9 @@ async fn listen_session(
     trigger: &str,
     tx: &watch::Sender<Pressed>,
 ) -> Result<(), PttError> {
-    let mut pressed = portal.receive_activated().await.map_err(|_| UNAVAILABLE)?;
-    let mut released = portal
-        .receive_deactivated()
+    // 两条订阅同时就绪时 select 无法还原先后顺序，可能把松开处理成最后一次按下。
+    let mut events = portal
+        .receive_all_signals()
         .await
         .map_err(|_| UNAVAILABLE)?;
     let mut closed = session.receive_closed().await.map_err(|_| UNAVAILABLE)?;
@@ -58,18 +58,21 @@ async fn listen_session(
     // 新旧会话可能短暂共用一条 D-Bus 连接。ashpd 用对象路径序列化 Session。
     let path = serde_json::to_value(session).map_err(|_| UNAVAILABLE)?;
     loop {
-        let (down, valid) = tokio::select! {
+        let signal = tokio::select! {
             _ = closed.next() => return Err(UNAVAILABLE),
-            event = pressed.next() => {
-                let event = event.ok_or(UNAVAILABLE)?;
-                (true, event.shortcut_id() == SHORTCUT && event.session_handle().as_str() == path)
-            }
-            event = released.next() => {
-                let event = event.ok_or(UNAVAILABLE)?;
-                (false, event.shortcut_id() == SHORTCUT && event.session_handle().as_str() == path)
-            }
+            signal = events.next() => signal.ok_or(UNAVAILABLE)?,
         };
-        if valid {
+        let down = match signal.header().member().map(|m| m.as_str()) {
+            Some("Activated") => true,
+            Some("Deactivated") => false,
+            _ => continue,
+        };
+        // 两个信号的参数相同，均为会话路径、快捷键 ID、时间戳和选项。
+        let event = signal
+            .body()
+            .deserialize::<Activated>()
+            .map_err(|_| UNAVAILABLE)?;
+        if event.shortcut_id() == SHORTCUT && event.session_handle().as_str() == path {
             let _ = tx.send_replace(Ok(down));
         }
     }

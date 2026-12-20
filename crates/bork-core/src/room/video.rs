@@ -38,27 +38,50 @@ impl VideoFormat {
 pub struct Screen {
     pub stream: [u8; 16],
     pub format: VideoFormat,
+    pub paused: bool, // 上行持续拥塞时保留共享和观看选择，暂停发送画面和系统声音。
 }
 
-pub(super) fn state(screen: Option<Screen>) -> Bytes {
-    let Some(Screen { stream, format }) = screen else {
-        return Bytes::from_static(&[0; 21]);
-    };
-    let mut out = Vec::with_capacity(21);
-    out.put_u8(format.profile as u8);
-    out.put_u16(format.width);
-    out.put_u16(format.height);
-    out.extend_from_slice(&stream);
+#[derive(Default)]
+pub(super) struct Viewing {
+    pub stream: [u8; 16],     // 对方想从本机收看的共享。全零表示不看。
+    pub forward: Vec<PeerId>, // 对方要求本机转发其画面和系统声音的目标。
+}
+
+// 共享状态、观看需求和转发分配共用一份全量快照，可靠通道合并更新时不会丢掉其中一项。
+pub(super) fn state(screen: Option<Screen>, watching: [u8; 16], targets: &[PeerId]) -> Bytes {
+    let mut out = Vec::with_capacity(42 + targets.len() * 16);
+    if let Some(Screen {
+        stream,
+        format,
+        paused,
+    }) = screen
+    {
+        out.put_u8(format.profile as u8);
+        out.put_u16(format.width);
+        out.put_u16(format.height);
+        out.extend_from_slice(&stream);
+        out.put_u8(u8::from(paused));
+    } else {
+        out.extend_from_slice(&[0; 22]);
+    }
+    out.extend_from_slice(&watching);
+    topology::put_assignment(&mut out, targets);
     out.into()
 }
 
-pub(super) fn parse(mut body: &[u8]) -> Result<Option<Screen>, ()> {
-    if body == [0; 21] {
+pub(super) fn parse_state(body: &[u8], local: PeerId) -> Option<(Option<Screen>, Viewing)> {
+    let (base, rest) = body.split_first_chunk::<22>()?;
+    let screen = parse_screen(base).ok()?;
+    let (&stream, assignment) = rest.split_first_chunk::<16>()?;
+    let forward = topology::decode_assignment(assignment, local)?;
+    Some((screen, Viewing { stream, forward }))
+}
+
+fn parse_screen(raw: &[u8; 22]) -> Result<Option<Screen>, ()> {
+    if raw == &[0; 22] {
         return Ok(None);
     }
-    if body.len() != 21 {
-        return Err(());
-    }
+    let mut body = &raw[..21];
     let profile = match body.get_u8() {
         1 => Profile::Baseline,
         2 => Profile::Main,
@@ -69,12 +92,13 @@ pub(super) fn parse(mut body: &[u8]) -> Result<Option<Screen>, ()> {
         width: body.get_u16(),
         height: body.get_u16(),
     };
-    if !format.valid() || body == [0; 16] {
+    if !format.valid() || body == [0; 16] || raw[21] > 1 {
         return Err(());
     }
     Ok(Some(Screen {
         stream: body.try_into().unwrap(),
         format,
+        paused: raw[21] != 0,
     }))
 }
 

@@ -17,8 +17,8 @@ interface Host {
     fun open(page: Page)
     fun back()
     fun microphone()
+    fun backgroundCall(enabled: Boolean)
     fun permissions()
-    fun share()
     fun saveDiagnostics()
     fun sendFile(peer: String)
     fun pickFolder()
@@ -77,6 +77,7 @@ data class Member(
     val direct: Boolean,
     val latency: Long?,
     val screen: String?,
+    val screenPaused: Boolean,
 )
 
 @Serializable
@@ -115,6 +116,8 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     var state by mutableStateOf(Json.decodeFromString<State>(snapshot))
         private set
     internal var notice by mutableStateOf<String?>(null)
+    var keepCall by mutableStateOf(false)
+        private set
     var denied by mutableStateOf(false)
         private set
     internal var form by mutableStateOf<Form?>(null)
@@ -127,10 +130,17 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     val audioFailed get() = state.issue == "audio"
     val isChinese get() = state.chinese
 
+    fun screenPauseMessage(peer: String): String? {
+        if (state.room?.members?.find { it.id == peer }?.screenPaused != true) return null
+        return state.t("带宽不足，分享将在网络恢复后继续", "Sharing paused. It will resume automatically.")
+    }
+
     fun update(snapshot: String) {
         val previous = state
         state = Json.decodeFromString<State>(snapshot)
         if (roomId != previous.room?.id) {
+            keepCall = false
+            waitingForMic = false
             exports.clear()
             unchecked = emptySet()
             choosingFolderFor = emptyList()
@@ -156,7 +166,13 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
         exports.keys.retainAll(current + pending.map { it.id })
     }
 
-    // 从仅播放切到双工时，系统授权成功可能早于音频设备启动。
+    // 本次通话的选择只保留在内存中，系统拒绝后由宿主撤销。
+    fun backgroundChanged(enabled: Boolean) {
+        keepCall = inRoom && enabled
+        changed?.invoke()
+    }
+
+    // 从仅播放切到录音时，系统授权成功可能早于音频设备启动。
     fun enableMicrophone() {
         waitingForMic = inRoom && !state.audio.capture
         if (inRoom && state.audio.capture) set("mute", false)

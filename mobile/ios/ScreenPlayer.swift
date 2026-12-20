@@ -24,6 +24,7 @@ final class ScreenPlayer: UIViewController {
     private unowned let host: MobileHost
     private let peer: String
     private var playback: Task<Void, Never>?
+    private let pauseMessage = UILabel()
 
     init(host: MobileHost, peer: String) {
         self.host = host
@@ -42,12 +43,28 @@ final class ScreenPlayer: UIViewController {
         close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
         close.translatesAutoresizingMaskIntoConstraints = false
         display.addSubview(close)
+        pauseMessage.textAlignment = .center
+        pauseMessage.numberOfLines = 0
+        pauseMessage.textColor = .white
+        pauseMessage.backgroundColor = UIColor.black.withAlphaComponent(0.7)
+        pauseMessage.translatesAutoresizingMaskIntoConstraints = false
+        display.addSubview(pauseMessage)
+        updatePause()
         NSLayoutConstraint.activate([
+            pauseMessage.centerXAnchor.constraint(equalTo: display.centerXAnchor),
+            pauseMessage.centerYAnchor.constraint(equalTo: display.centerYAnchor),
+            pauseMessage.widthAnchor.constraint(equalTo: display.widthAnchor),
+            pauseMessage.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
             close.topAnchor.constraint(equalTo: display.safeAreaLayoutGuide.topAnchor, constant: 8),
             close.leadingAnchor.constraint(equalTo: display.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             close.widthAnchor.constraint(equalToConstant: 44), close.heightAnchor.constraint(equalToConstant: 44),
         ])
         view = display
+    }
+
+    func updatePause() {
+        pauseMessage.text = host.model.screenPauseMessage(peer: peer)
+        pauseMessage.isHidden = pauseMessage.text == nil
     }
 
     override func viewDidAppear(_ animated: Bool) {

@@ -65,6 +65,16 @@ struct SettingsView: View {
                 Button(app.t("在系统设置中允许录音", "Allow recording in Settings"), action: app.host.permissions)
             }
         }
+        if app.model.inRoom {
+            Section {
+                Toggle(app.t("本次通话在后台继续", "Keep this call in the background"),
+                       isOn: Binding(get: { app.model.keepCall },
+                                     set: { app.host.backgroundCall(enabled: $0) }))
+            } footer: {
+                Text(app.t("切到游戏后保持当前麦克风状态。离房后自动关闭。",
+                           "Keep the current microphone state when switching apps. Resets when you leave."))
+            }
+        }
         Section(app.t("语音处理", "Voice processing")) {
             toggle("echo", audio.echo, app.t("回声消除", "Echo cancellation"),
                    app.t("减少麦克风收录的扬声器声音。", "Reduce speaker audio picked up by the microphone."))

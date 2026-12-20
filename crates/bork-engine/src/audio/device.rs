@@ -1,6 +1,6 @@
 use super::callback::{self, Gates, ProcessorPort};
 use super::{AudioSettings, DeviceList};
-use bork_media::FRAME_SAMPLES;
+use bork_media::{FRAME_SAMPLES, SAMPLE_RATE};
 use maudio::{
     MaResult,
     audio::sample_rate::SampleRate,
@@ -19,12 +19,6 @@ struct Catalog {
     context: Context,
     inputs: Vec<(String, DeviceId)>,
     outputs: Vec<(String, DeviceId)>,
-}
-
-enum Streams {
-    Playback,
-    Duplex,
-    Separate,
 }
 
 fn native_context() -> MaResult<Context> {
@@ -72,69 +66,70 @@ impl Catalog {
         }
     }
 
-    fn start(
-        &self,
-        settings: &AudioSettings,
-        gates: Arc<Gates>,
-        streams: Streams,
-    ) -> MaResult<Running> {
-        let input = self.inputs.iter().find(|(n, _)| *n == settings.input);
-        let output = self.outputs.iter().find(|(n, _)| *n == settings.output);
-        let (mut cb, port) = callback::pair(gates);
-        let mut microphone = None;
-        let mut device = if matches!(streams, Streams::Duplex) {
-            let mut b = DeviceBuilder::duplex().new::<f32, f32>();
-            b.context(&self.context)
-                .capture_channels(1)
-                .playback_channels(1)
-                .sample_rate(SampleRate::Sr48000)
-                .period_size_frames(FRAME_SAMPLES as u32);
-            if let Some((_, id)) = input {
-                b.capture_device_id(id);
-            }
-            if let Some((_, id)) = output {
-                b.playback_device_id(id);
-            }
-            b.with_callback(move |_, out, mic| cb.transfer(out, mic))?
-        } else {
-            if matches!(streams, Streams::Separate) {
-                microphone = Some(self.start_microphone(&mut cb, input.map(|(_, id)| id))?);
-            }
-            let mut b = DeviceBuilder::playback().f32();
-            b.context(&self.context)
-                .playback_channels(1)
-                .sample_rate(SampleRate::Sr48000)
-                .period_size_frames(FRAME_SAMPLES as u32);
-            if let Some((_, id)) = output {
-                b.playback_device_id(id);
-            }
-            b.with_callback(move |_, out| cb.transfer(out, &[]))?
-        };
+    fn start(&self, settings: &AudioSettings, gates: Arc<Gates>) -> MaResult<Running> {
+        let (mut cb, capture, port) = callback::pair(gates);
+        // 双工设备可能等录音缓冲填满才交付播放。分开启动，录音失败也保留收听。
+        let microphone = self.microphone(settings, capture);
+        // maudio 0.1.16 的 fixed_callback_size(true) 设置 noFixedSizedCallback。
+        // 由 Bork 统一拼帧，避免设备库额外缓存半帧，也让静音在每次设备回调生效。
+        let mut b = DeviceBuilder::playback().f32();
+        b.context(&self.context)
+            .playback_channels(2)
+            .sample_rate(SampleRate::try_from(SAMPLE_RATE as u32)?)
+            .fixed_callback_size(true)
+            .period_size_frames(FRAME_SAMPLES as u32);
+        if let Some((_, id)) = self.outputs.iter().find(|(n, _)| *n == settings.output) {
+            b.playback_device_id(id);
+        }
+        let mut device = b.with_callback(move |_, out| cb.transfer(out.as_chunks_mut::<2>().0))?;
         device.device_start()?;
         Ok(Running {
             device,
             microphone,
             port,
-            capture: !matches!(streams, Streams::Playback),
             devices: self.devices(),
         })
     }
 
+    fn microphone(
+        &self,
+        settings: &AudioSettings,
+        capture: callback::Capture,
+    ) -> Option<Device<f32>> {
+        if !settings.allow_capture {
+            return None;
+        }
+        // 只有选择“跟随系统”才允许用默认输入，不能把别的麦克风送进房间。
+        let input = if settings.input.is_empty() {
+            None
+        } else {
+            Some(
+                &self
+                    .inputs
+                    .iter()
+                    .find(|(name, _)| name == &settings.input)?
+                    .1,
+            )
+        };
+        self.start_microphone(capture, input).ok()
+    }
+
     fn start_microphone(
         &self,
-        cb: &mut callback::Callback,
+        capture: callback::Capture,
         input: Option<&DeviceId>,
     ) -> MaResult<Device<f32>> {
         let mut b = DeviceBuilder::capture().f32();
         b.context(&self.context)
             .capture_channels(1)
-            .sample_rate(SampleRate::Sr48000)
+            .sample_rate(SampleRate::try_from(SAMPLE_RATE as u32)?)
+            .fixed_callback_size(true)
             .period_size_frames(FRAME_SAMPLES as u32);
         if let Some(id) = input {
             b.capture_device_id(id);
         }
-        let mut record = cb.separate_capture();
-        let mut device = b.with_callback(move |_, mic| record(mic))?;
+        let mut record = capture;
+        let mut device = b.with_callback(move |_, mic| record.transfer(mic))?;
         device.device_start()?;
         Ok(device)
     }
@@ -151,30 +146,20 @@ pub(super) struct Running {
     device: Device<f32>,
     microphone: Option<Device<f32>>,
     pub port: ProcessorPort,
-    pub capture: bool,
     pub devices: DeviceList,
 }
 
 impl Running {
     pub fn open(settings: &AudioSettings, gates: Arc<Gates>) -> MaResult<Self> {
-        let catalog = Catalog::load(native_context()?)?;
-        // AAudio 回调帧数可变时，miniaudio 双工会按整个缓冲容量预取，
-        // 把几十毫秒的语音挤进一次回调。录音环为空时还会跳过播放。
-        let streams = if cfg!(target_os = "android") {
-            Streams::Separate
-        } else {
-            Streams::Duplex
-        };
-        if settings.allow_capture
-            && let Ok(duplex) = catalog.start(settings, gates.clone(), streams)
-        {
-            return Ok(duplex);
-        }
-        catalog.start(settings, gates, Streams::Playback)
+        Catalog::load(native_context()?)?.start(settings, gates)
     }
 
     pub fn active(&self) -> bool {
-        self.device.is_started() && self.microphone.as_ref().is_none_or(DeviceOps::is_started)
+        self.device.is_started()
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.microphone.as_ref().is_some_and(DeviceOps::is_started)
     }
 }
 
@@ -188,16 +173,24 @@ mod tests {
             .build()
             .unwrap();
         let catalog = Catalog::load(ctx).unwrap();
-        for streams in [Streams::Duplex, Streams::Playback, Streams::Separate] {
-            let mut run = catalog
-                .start(&AudioSettings::default(), Arc::default(), streams)
-                .unwrap();
+        for (allow_capture, input, expected) in [
+            (true, "", true),
+            (false, "", false),
+            (true, "missing", false),
+        ] {
+            let settings = AudioSettings {
+                allow_capture,
+                input: input.into(),
+                ..Default::default()
+            };
+            let mut run = catalog.start(&settings, Arc::default()).unwrap();
+            assert_eq!(run.capturing(), expected);
             let start = std::time::Instant::now();
-            while run.port.recorded.is_empty() && start.elapsed().as_secs() < 2 {
+            while run.port.played.is_empty() && start.elapsed().as_secs() < 2 {
                 std::thread::park_timeout(std::time::Duration::from_millis(10));
             }
             assert!(run.active());
-            assert!(run.port.recorded.pop().is_ok());
+            assert!(run.port.played.pop().is_ok());
         }
     }
 }

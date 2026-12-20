@@ -348,6 +348,30 @@ fn voice_follows_bridge_once_and_survives_replay_and_forgery() {
 }
 
 #[test]
+fn upload_feedback_backs_off_before_a_late_reply_and_ignores_stale_samples() {
+    let mut net = Network::new(2);
+    net.hint(0, 1);
+    net.tick(100);
+    let first = net.rooms[0].upload_probe(net.now, endpoint(1)).unwrap();
+    assert_eq!(first.extra_rtt, Duration::ZERO);
+    let late = first.packet.unwrap();
+    net.tick(30);
+    let delayed = net.rooms[0].upload_probe(net.now, endpoint(1)).unwrap();
+    assert!(delayed.packet.is_none());
+    assert!(delayed.extra_rtt >= Duration::from_millis(20));
+    net.tick(120);
+    let retry = net.rooms[0].upload_probe(net.now, endpoint(1)).unwrap();
+    let before = net.member(0, 1).rtt;
+    net.queue.push_back((0, 1, late));
+    net.flush();
+    assert_eq!(net.member(0, 1).rtt, before);
+    net.tick(6);
+    net.queue.push_back((0, 1, retry.packet.unwrap()));
+    net.flush();
+    assert_eq!(net.member(0, 1).rtt, Some(Duration::from_millis(6)));
+}
+
+#[test]
 fn screen_ack_requests_a_fresh_keyframe() {
     let mut net = Network::new(2);
     net.hint(0, 1);
@@ -360,8 +384,9 @@ fn screen_ack_requests_a_fresh_keyframe() {
             .iter()
             .any(|(_, e)| matches!(e, Action::Video { .. }))
     );
+    net.feed(1, Input::Watch(Some(identity(0))));
     assert!(
-        events
+        net.flush()
             .iter()
             .any(|(id, e)| *id == 0 && matches!(e, Action::RequestKeyFrame))
     );
@@ -380,6 +405,8 @@ fn screen_uses_distinct_nonces_and_recovers_on_next_keyframe() {
     net.feed(0, share());
     net.feed(0, Input::Member(MemberState::new("", true, false).unwrap()));
     net.tick(100);
+    net.feed(1, Input::Watch(Some(identity(0))));
+    net.flush();
     net.feed(0, sound(AudioKind::Microphone, net.now));
     net.feed(0, sound(AudioKind::System, net.now));
     net.feed(0, frame(true));
@@ -453,6 +480,15 @@ impl Network {
                     }
                     self.queue
                         .push_back((from, usize::from(to.port() - 3000), packet));
+                }
+                Action::SendVideo {
+                    targets, packet, ..
+                } => {
+                    assert!(packet.len() <= 1200);
+                    for to in targets.iter() {
+                        self.queue
+                            .push_back((from, usize::from(to.port() - 3000), packet.clone()));
+                    }
                 }
                 Action::FileIo(id, job) if self.simulated_files => {
                     let reply = match job {
@@ -567,6 +603,10 @@ fn group_load() {
         }
         net.feed(0, share());
         net.tick(100);
+        for viewer in 1..n {
+            net.feed(viewer, Input::Watch(Some(identity(0))));
+        }
+        net.tick(100);
         net.simulated_files = true;
         let id = TransferId([4; 16]);
         net.file(
@@ -589,13 +629,17 @@ fn group_load() {
                     Input::Audio {
                         kind: AudioKind::Microphone,
                         timestamp: 480 * tick,
-                        data: Bytes::from(vec![1; 32]),
+                        data: Bytes::from(vec![1; 50]),
                         deadline: net.now + Duration::from_millis(20),
                     },
                 );
             }
             if tick % 3 == 0 {
-                net.feed(0, frame(tick == 0));
+                let Input::Video(mut chunk) = frame(tick == 0) else {
+                    unreachable!()
+                };
+                chunk.data = Bytes::from(vec![42; if tick == 0 { MAX_CHUNK } else { 33_333 }]);
+                net.feed(0, Input::Video(chunk));
             }
             for (_, action) in net.flush() {
                 match action {
@@ -771,4 +815,95 @@ fn first_eligible_bridge_exchange_rechecks_known_direct_addresses() {
     for i in [0, 2] {
         assert_eq!(net.member(i, 2 - i).path, Path::Direct(endpoint(2 - i)));
     }
+}
+
+#[test]
+fn sharing_only_reaches_viewers_across_a_bridge_and_stops_on_unwatch() {
+    let mut net = Network::new(3);
+    net.hint(0, 1);
+    net.hint(2, 1);
+    net.tick(3500);
+    net.feed(0, share());
+    net.tick(100);
+    net.feed(0, frame(true));
+    net.feed(0, sound(AudioKind::System, net.now));
+    assert!(net.queue.is_empty());
+    net.feed(2, Input::Watch(Some(identity(0))));
+    net.tick(100);
+    net.feed(0, frame(true));
+    net.feed(0, sound(AudioKind::System, net.now));
+    assert!(
+        matches!(&net.flush()[..], [(2, Action::Video { .. }), (2, Action::Audio(p))] if p.kind == AudioKind::System)
+    );
+    net.feed(2, Input::Watch(None));
+    net.tick(100);
+    net.feed(0, frame(true));
+    net.feed(0, sound(AudioKind::System, net.now));
+    assert!(net.queue.is_empty());
+    net.feed(0, sound(AudioKind::Microphone, net.now));
+    assert_eq!(net.flush().len(), 2);
+}
+
+#[test]
+fn congestion_keeps_the_viewer_but_stopping_cancels_resume() {
+    let mut net = Network::new(2);
+    net.hint(0, 1);
+    net.tick(1200);
+    net.feed(0, share());
+    net.tick(100);
+    assert_eq!(net.rooms[0].stable_screen_targets(), 0);
+    net.feed(1, Input::Watch(Some(identity(0))));
+    net.tick(100);
+    assert_eq!(net.rooms[0].stable_screen_targets(), 1);
+    let original = net.member(1, 0).screen.unwrap();
+    net.feed(0, frame(true));
+    assert!(matches!(&net.flush()[..], [(1, Action::Video { .. })]));
+
+    net.feed(0, Input::PauseScreen);
+    net.tick(100);
+    assert!(net.member(1, 0).screen.unwrap().paused);
+    assert_eq!(net.rooms[0].stable_screen_targets(), 0);
+    net.feed(0, frame(true));
+    net.feed(0, sound(AudioKind::System, net.now));
+    assert!(net.queue.is_empty());
+    net.feed(0, sound(AudioKind::Microphone, net.now));
+    assert!(matches!(&net.flush()[..], [(1, Action::Audio(p))] if p.kind == AudioKind::Microphone));
+
+    net.tick(6000);
+    assert_eq!(net.member(1, 0).screen, Some(original));
+    net.feed(0, frame(false));
+    assert!(net.flush().is_empty());
+    net.feed(0, frame(true));
+    net.feed(0, sound(AudioKind::System, net.now));
+    assert!(
+        matches!(&net.flush()[..], [(1, Action::Video { .. }), (1, Action::Audio(p))] if p.kind == AudioKind::System)
+    );
+
+    net.feed(0, Input::PauseScreen);
+    net.tick(100);
+    // 暂停期间窗口放大并重建编码器，仍需等网络恢复。
+    net.feed(0, share());
+    net.tick(100);
+    assert!(net.member(1, 0).screen.unwrap().paused);
+    net.feed(0, Input::Screen(None));
+    net.tick(16000);
+    assert!(net.member(1, 0).screen.is_none());
+}
+
+#[test]
+fn small_mesh_sends_voice_directly_and_only_selected_video() {
+    let mut net = Network::new(3);
+    net.hint(0, 1);
+    net.hint(0, 2);
+    net.hint(1, 2);
+    net.tick(3500);
+    net.feed(0, share());
+    net.tick(100);
+    net.feed(2, Input::Watch(Some(identity(0))));
+    net.flush();
+    net.feed(0, sound(AudioKind::Microphone, net.now));
+    assert_eq!(net.queue.len(), 2);
+    assert_eq!(net.flush().len(), 2);
+    net.feed(0, frame(true));
+    assert!(matches!(&net.flush()[..], [(2, Action::Video { .. })]));
 }

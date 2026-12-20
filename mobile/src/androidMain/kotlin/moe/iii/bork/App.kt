@@ -43,7 +43,10 @@ internal fun Model.darkMode() = when (state.theme) {
 }
 
 @Composable
-internal fun BorkPage(model: Model, page: Page, front: Boolean = true) {
+internal fun BorkPage(app: BorkApplication, page: Page, front: Boolean = true) {
+    val model = app.model
+    var inviting by remember(model.roomId) { mutableStateOf(false) }
+    val invite = { inviting = true }
     val dark = model.darkMode()
     val colors = if (dark) night else day
     val gradient = if (dark) listOf(Color(0xFF07080A), Color(0xFF101216))
@@ -53,15 +56,16 @@ internal fun BorkPage(model: Model, page: Page, front: Boolean = true) {
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(gradient)).safeDrawingPadding()) {
                 Column(Modifier.align(Alignment.TopCenter).widthIn(max = 580.dp)
                     .fillMaxSize().padding(horizontal = 16.dp)) {
-                    Header(model, page)
+                    Header(model, page, invite)
                     when (page) {
-                        Page.Home -> model.state.room?.let { RoomView(model, it) } ?: Lobby(model)
+                        Page.Home -> model.state.room?.let { RoomView(model, it, invite) } ?: Lobby(app)
                         Page.Settings -> Settings(model)
                         Page.Files -> Files(model)
                     }
                 }
                 if (front) {
                     Notice(model, Modifier.align(Alignment.BottomCenter))
+                    if (inviting) InviteSheet(app) { inviting = false }
                     if (model.showingUpdate) UpdateSheet(model)
                 }
             }
@@ -83,7 +87,7 @@ private fun Notice(model: Model, modifier: Modifier) {
 }
 
 @Composable
-private fun Header(model: Model, page: Page) = with(model.state) {
+private fun Header(model: Model, page: Page, invite: () -> Unit) = with(model.state) {
     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {
         if (page != Page.Home) {
             Action(Glyph.Back, t("返回", "Back"), onClick = model.host::back)
@@ -95,7 +99,7 @@ private fun Header(model: Model, page: Page) = with(model.state) {
             fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp)
         Spacer(Modifier.weight(1f))
         if (room != null) {
-            Action(Glyph.Share, t("分享邀请", "Share invite"), onClick = model.host::share)
+            Action(Glyph.Share, t("邀请朋友加入", "Invite friends"), onClick = invite)
             val incoming = room.files.count { it.incoming }
             BadgedBox(badge = { if (incoming > 0) Badge { Text(incoming.toString()) } }) {
                 Action(Glyph.Files, t("文件传输", "File transfers")) { model.host.open(Page.Files) }

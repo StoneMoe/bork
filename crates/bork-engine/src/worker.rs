@@ -64,9 +64,14 @@ impl Active {
         }
     }
 
+    fn describe_media(&self, report: &mut crate::Diagnostics) {
+        self.audio.describe(report);
+        (report.audio_send_expired, report.video_send_expired) = self.net.endpoint.expired_media();
+    }
+
     fn describe(&self, report: &mut crate::Diagnostics) {
         self.net.describe(report);
-        report.audio_underruns = self.audio.underruns();
+        self.describe_media(report);
         report.remote = self.core.hints().clone();
         report.prediction_rounds = self.core.prediction_rounds();
         let mut connected = false;
@@ -125,6 +130,13 @@ impl Active {
                     packet,
                     delivery,
                 } => self.net.endpoint.enqueue(to, packet, delivery),
+                Action::SendVideo {
+                    targets,
+                    packet,
+                    deadline,
+                } => {
+                    self.net.endpoint.enqueue_video(targets, packet, deadline);
+                }
                 Action::Changed => changed = true,
                 Action::RequestKeyFrame => self.screens.request_key(),
                 Action::Forget(id) => {
@@ -141,40 +153,103 @@ impl Active {
                 } => self.screens.deliver(source, screen, unit, chunk),
             }
         }
+        self.net.endpoint.probe_upload(&mut self.core);
         self.net.endpoint.flush();
-        if changed
-            && let Some((peer, stream)) = self.screens.selected()
-            && self.core.screen_of(peer).map(|s| s.stream) != Some(stream)
-        {
-            self.screens.detach();
-            self.audio.select_screen(None);
+        if changed {
+            self.screens.sync_screen(self.core.screen());
+            self.sync_viewer();
         }
         changed
+    }
+
+    fn sync_viewer(&mut self) {
+        let Some((peer, current)) = self.screens.selected() else {
+            return;
+        };
+        match self.core.screen_of(peer) {
+            Some(screen) if screen.stream == current => return,
+            Some(screen) => self.screens.follow(screen),
+            None => self.screens.detach(),
+        }
+        self.select_stream();
+    }
+
+    fn select_stream(&mut self) {
+        let remote = self
+            .screens
+            .selected()
+            .filter(|(peer, _)| *peer != self.local.peer_id());
+        self.audio.select_screen(remote);
+        self.apply(Input::Watch(remote.map(|(id, _)| id)));
     }
 
     fn watch(&mut self, peer: crate::PeerId) -> Result<crate::VideoReader, Error> {
         let screen = self.core.screen_of(peer).ok_or(Error::ScreenUnavailable)?;
         let local = peer == self.local.peer_id();
-        self.audio
-            .select_screen((!local).then_some((peer, screen.stream)));
-        Ok(self.screens.watch(peer, screen, local))
+        let reader = self.screens.watch(peer, screen, local);
+        self.select_stream();
+        Ok(reader)
+    }
+
+    #[cfg(windows)]
+    fn adjust_share(&mut self) -> bool {
+        use crate::screen::Feedback;
+        let Some(screen) = self.core.screen().filter(|s| !s.paused) else {
+            return false;
+        };
+        let endpoint = &mut self.net.endpoint;
+        let feedback = match endpoint.delayed_video_budget(screen.stream) {
+            Some((budget, saturated)) => Feedback::Backlog {
+                budget,
+                saturated,
+                audio: self.screens.status.system_audio,
+            },
+            None => endpoint
+                .stable_video_budget(self.core.stable_screen_targets())
+                .map_or(Feedback::Hold, Feedback::Stable),
+        };
+        if self.screens.adjust(feedback) {
+            tracing::warn!("最低画质下上行仍拥塞，暂停发送画面和系统声音");
+            endpoint.clear_screen(screen.stream);
+            return self.apply(Input::PauseScreen);
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn reconfigure_share(&mut self, next: Option<crate::VideoFormat>) {
+        let Some(old) = self.core.screen() else {
+            return;
+        };
+        self.net.endpoint.clear_screen(old.stream);
+        let copies = self.core.stable_screen_targets();
+        if copies > 0
+            && next.is_some_and(|f| f.width > old.format.width || f.height > old.format.height)
+        {
+            let size = (u32::from(old.format.width), u32::from(old.format.height));
+            self.net
+                .endpoint
+                .start_video_step(crate::screen::budget_for(size) * copies);
+        }
     }
 
     fn screen_event(&mut self, event: Signal) -> bool {
         if matches!(event, Signal::Detached) {
             self.audio.select_screen(None);
+            self.apply(Input::Watch(None));
         }
         let Some(input) = self.screens.receive(self.local.peer_id(), event) else {
             return true;
         };
+        // 在交给本机预览后再决定是否暂停发送，避免预览缺少一张参考帧。
+        #[cfg(windows)]
+        match &input {
+            Input::Video(_) if self.adjust_share() => return true,
+            Input::Screen(next) => self.reconfigure_share(*next),
+            _ => {}
+        }
         let reconfigure = matches!(input, Input::Screen(_));
-        if reconfigure && let Some(old) = self.core.screen() {
-            self.net.endpoint.clear_screen(old.stream);
-        }
         let changed = self.apply(input);
-        if reconfigure {
-            self.screens.ready(self.core.screen());
-        }
         // 启动采集失败时，核心中的画面可能一直为空，界面仍需结束等待并显示错误。
         changed || reconfigure
     }
@@ -185,12 +260,12 @@ impl Active {
         tokio::select! {
             biased;
             _ = sleep_until(deadline.into()) => Ok(self.apply(Input::Tick)),
-            result = self.files.next() => Ok(self.apply(result)),
             audio = self.audio.next() => match audio {
                 audio::Change::Frame(input) => Ok(self.apply(input)),
                 audio::Change::Status => Ok(true),
             },
             event = self.screens.next() => Ok(self.screen_event(event)),
+            result = self.files.next() => Ok(self.apply(result)),
             result = self.net.wait(&mut buf) => match result? {
                 Incoming::Packet(from, n) => Ok(self.apply(Input::Packet { from, data: &buf[..n] })),
                 Incoming::Discovery(input) => {
@@ -199,7 +274,10 @@ impl Active {
                     Ok(changed || before != self.core.hints().is_empty())
                 }
                 Incoming::Status => Ok(true),
-                Incoming::Sent => Ok(false),
+                Incoming::Sent => {
+                    self.net.endpoint.probe_upload(&mut self.core);
+                    Ok(false)
+                }
             }
         }
     }
@@ -213,13 +291,16 @@ impl Active {
         self.apply(Input::Leave);
         let endpoint = &mut self.net.endpoint;
         let _ = timeout(Duration::from_secs(1), async {
-            while endpoint.pending() && endpoint.socket.writable().await.is_ok() {
+            while endpoint.pending() && endpoint.writable().await.is_ok() {
                 endpoint.flush();
             }
         })
         .await;
         if let Some(handle) = audio {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+            let mut report = crate::Diagnostics::default();
+            self.describe_media(&mut report);
+            tracing::info!("本次通话统计 {}", report.media_report());
         }
     }
 }

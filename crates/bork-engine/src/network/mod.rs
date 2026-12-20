@@ -328,7 +328,7 @@ impl Network {
         let endpoint = &mut self.endpoint;
         tokio::select! {
             msg = endpoint.socket.recv_from(buf) => self.received(msg, buf),
-            ready = endpoint.socket.writable(), if endpoint.pending() => {
+            ready = endpoint.writable(), if endpoint.pending() => {
                 ready?;
                 endpoint.flush();
                 Ok(Incoming::Sent)

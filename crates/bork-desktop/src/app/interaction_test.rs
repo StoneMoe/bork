@@ -8,6 +8,7 @@ struct Window {
     ctx: Context,
     app: App,
     time: f64,
+    copied: Option<String>,
 }
 
 impl Window {
@@ -16,7 +17,12 @@ impl Window {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let engine = Engine::new(NetworkConfig::loopback()).unwrap();
         let app = App::new(&cc, engine);
-        let mut window = Self { ctx, app, time: 0. };
+        let mut window = Self {
+            ctx,
+            app,
+            time: 0.,
+            copied: None,
+        };
         window.idle();
         window
     }
@@ -41,6 +47,11 @@ impl Window {
             self.app.ui(ui, &mut frame);
         });
         out.textures_delta.clear();
+        for command in out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text);
+            }
+        }
     }
 
     fn idle(&mut self) {
@@ -101,6 +112,24 @@ fn compose_name_then_enter_and_leave() {
         w.app.state.room.as_ref().expect("点击最近房间").name,
         "房间"
     );
+}
+
+#[test]
+fn invite_qr_copies_only_on_request_and_escape_keeps_the_room() {
+    let mut w = Window::new();
+    w.app.execute(Command::Create("周五游戏厅".into()));
+    w.idle();
+    let id = w.app.state.room.as_ref().unwrap().id;
+    let link = w.app.engine.share_invite().unwrap();
+    w.app.open_invite(&w.ctx);
+    w.idle();
+    assert!(w.app.invite.is_some());
+    assert!(w.copied.is_none());
+    w.click(450., 480.);
+    assert!(w.copied == Some(link));
+    w.key(Key::Escape);
+    assert!(w.app.invite.is_none());
+    assert_eq!(w.app.state.room.as_ref().unwrap().id, id);
 }
 
 #[test]

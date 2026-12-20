@@ -113,6 +113,14 @@ impl Client {
         self.engine.share_invite().ok()
     }
 
+    pub fn invite_qr(&self, link: String) -> Vec<u8> {
+        bork_engine::invite_qr(&link)
+    }
+
+    pub fn invite_name(&self, link: String) -> Option<String> {
+        bork_engine::invite_name(&link)
+    }
+
     pub fn diagnostics(&self) -> Result<String, ClientError> {
         self.engine
             .diagnostics()
@@ -217,6 +225,8 @@ pub struct Frame {
     pub key: bool,
     pub width: u16,
     pub height: u16,
+    pub coded_width: u16, // 共享窗口缩放或居中时，解码器需要的画布可能大于显示区域。
+    pub coded_height: u16,
     pub timestamp_us: u64,
     pub data: Vec<u8>, // H.264 Annex B，直接交给平台解码器。
 }
@@ -237,6 +247,8 @@ impl VideoStream {
             key: meta.key,
             width: meta.width,
             height: meta.height,
+            coded_width: frame.screen.format.width,
+            coded_height: frame.screen.format.height,
             timestamp_us: meta.timestamp,
             data: frame.chunk.data.into(),
         }))

@@ -1,4 +1,5 @@
 mod callback;
+#[cfg_attr(target_os = "ios", path = "ios.rs")]
 mod device;
 mod processing;
 mod tone;
@@ -16,16 +17,21 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 // 设备可能将多个 10 ms 帧一起交付。各段只保留一次短突发，过期帧仍按时限丢弃。
-const MAX_BATCH: usize = 3;
+const MAX_BATCH: usize = 4;
+const MAX_RECEIVED: usize = 8;
 // 整批要等到下次设备回调才播放，过期判断给回调抖动留一帧余量。
 const BUFFER_TIME: Duration =
     Duration::from_millis(((MAX_BATCH + 1) * bork_media::FRAME_MS) as u64);
+// 分两次取一帧的驱动还会交替出现 10 ms 和 20 ms 的回调间隔。
+// 只给已混好的播放帧多留一个周期，不增加队列容量，也不延长收包时限。
+const PLAYBACK_TIME: Duration =
+    Duration::from_millis(((MAX_BATCH + 2) * bork_media::FRAME_MS) as u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
     #[serde(skip)]
-    pub allow_capture: bool, // 平台授予录音权限后才能开启双工设备。
+    pub allow_capture: bool, // 平台授予录音权限后才能开启麦克风。
     #[serde(skip)]
     pub suspended: bool, // 系统中断或宿主暂时失去音频会话。
     pub input: String, // 空名称表示跟随系统默认设备。
@@ -92,7 +98,12 @@ type ScreenSource = Option<(PeerId, [u8; 16])>;
 #[derive(Default)]
 struct Inbox {
     cue: Option<Cue>,
-    packets: BTreeMap<(PeerId, AudioKind), [Option<AudioPacket>; MAX_BATCH]>,
+    packets: BTreeMap<(PeerId, AudioKind), std::collections::VecDeque<AudioPacket>>,
+    playout: bork_media::PlayoutStats,
+    limited: u64,
+    missing_capture: u64,
+    dtx: u64,
+    dropped: u64,
     forget: BTreeSet<PeerId>,
     screen: ScreenSource,
     settings: Option<AudioSettings>,
@@ -152,10 +163,15 @@ impl Audio {
     pub fn status(&self) -> AudioStatus {
         self.status.borrow().clone()
     }
-    pub fn underruns(&self) -> u64 {
-        self.gates
-            .underruns
-            .load(std::sync::atomic::Ordering::Relaxed)
+    pub fn describe(&self, report: &mut crate::Diagnostics) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let inbox = self.inbox.lock().unwrap();
+        report.audio_underruns = self.gates.underruns.load(Relaxed);
+        report.audio_dropped = inbox.dropped + self.gates.dropped.load(Relaxed);
+        report.audio_limited = inbox.limited;
+        report.audio_missing_capture = inbox.missing_capture;
+        report.audio_dtx = inbox.dtx;
+        report.playout = inbox.playout;
     }
 
     pub fn set_muted(&self, state: &MemberState) {
@@ -198,8 +214,12 @@ impl Audio {
             .packets
             .entry((packet.source, packet.kind))
             .or_default();
-        entry.rotate_left(1);
-        entry[MAX_BATCH - 1] = Some(packet);
+        let full = entry.len() == MAX_RECEIVED;
+        if full {
+            entry.pop_front();
+        }
+        entry.push_back(packet);
+        inbox.dropped += u64::from(full);
     }
 
     pub fn select_screen(&self, source: ScreenSource) {
@@ -227,6 +247,10 @@ impl Audio {
             tokio::select! {
                 Some(frame) = self.encoded.recv() => {
                     if frame.generation == self.gates.generation() {
+                        if Instant::now() >= frame.deadline {
+                            self.gates.drop_frame();
+                            continue;
+                        }
                         return Change::Frame(Input::Audio {
                             kind: AudioKind::Microphone,
                             timestamp: frame.timestamp,

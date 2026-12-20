@@ -57,17 +57,17 @@ class BorkApplication : Application(), Host {
     }
 
     private fun receive(snapshot: String) {
-        val previous = model.inRoom
+        val previous = model.roomId
         model.update(snapshot)
         documents.refresh()
-        if (previous == model.inRoom) return
+        if (previous == model.roomId) return
         back()
-        if (model.inRoom) {
-            audio.enter()
-        } else {
+        // 快照可能合并掉中间的离房状态。上次的后台授权和音频服务只属于上个房间。
+        if (previous != null) {
             video = null
             audio.leave()
         }
+        if (model.inRoom) audio.enter()
     }
 
     override fun dispatch(request: String) {
@@ -86,13 +86,13 @@ class BorkApplication : Application(), Host {
 
     override fun open(page: Page) { this.page = page }
     override fun back() { page = Page.Home }
+    override fun backgroundCall(enabled: Boolean) = audio.background(enabled)
     override fun microphone() = audio.requestMicrophone()
     override fun permissions() {
         activity?.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     }
 
-    override fun share() {
-        val link = client.shareInvite() ?: return
+    fun shareInvite(link: String) {
         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
         activity?.startActivity(Intent.createChooser(send, null))
     }

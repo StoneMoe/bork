@@ -11,8 +11,11 @@
 #include <string.h>
 
 #define BORK_SCREEN_AUDIO_SAMPLE_RATE 48000
-#define BORK_SCREEN_AUDIO_CHANNELS 1
+#define BORK_SCREEN_AUDIO_CHANNELS 2
 #define BORK_SCREEN_AUDIO_FRAME_SAMPLES 480
+
+// WASAPI 的长度和偏移都以采样帧计。一次移动同一时刻的左右声道。
+typedef float bork_stereo_sample[BORK_SCREEN_AUDIO_CHANNELS];
 
 // 保持进程回环激活结构与 Windows SDK 的二进制布局一致。
 typedef enum bork_process_loopback_mode {
@@ -51,7 +54,7 @@ typedef struct bork_screen_audio_capture {
     HANDLE stop_requested;
     IAudioClient *audio_client;
     IAudioCaptureClient *capture_client;
-    float *carry;
+    bork_stereo_sample *carry;
     UINT32 carry_capacity;
     UINT32 carry_offset;
     UINT32 carry_count;
@@ -156,6 +159,7 @@ static HRESULT bork_activate_process_loopback(IAudioClient **audio_client) {
     static const WCHAR process_loopback_device[] = L"VAD\\Process_Loopback";
     bork_audio_client_activation_params activation = {0};
     activation.activation_type = BORK_AUDIO_CLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    // 同时排除通话、正在观看的共享和本机提示音。激活失败时只共享画面，不能回退到整机回环。
     activation.process_loopback_params.target_process_id = GetCurrentProcessId();
     activation.process_loopback_params.process_loopback_mode =
         BORK_PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
@@ -284,7 +288,7 @@ static HRESULT bork_allocate_capture_buffer(bork_screen_audio_capture *capture) 
     if (capture->carry_capacity == 0) {
         return E_UNEXPECTED;
     }
-    capture->carry = calloc(capture->carry_capacity, sizeof(float));
+    capture->carry = calloc(capture->carry_capacity, sizeof(*capture->carry));
     if (capture->carry == NULL) {
         return E_OUTOFMEMORY;
     }
@@ -348,7 +352,7 @@ bork_screen_audio_capture *bork_screen_audio_capture_start(int32_t *result_out) 
 
 static void bork_copy_carry(
     bork_screen_audio_capture *capture,
-    float *output,
+    bork_stereo_sample *output,
     UINT32 *written,
     UINT32 frame_count) {
     UINT32 count = frame_count - *written;
@@ -358,7 +362,7 @@ static void bork_copy_carry(
     memcpy(
         output + *written,
         capture->carry + capture->carry_offset,
-        count * sizeof(float));
+        count * sizeof(*capture->carry));
     capture->carry_offset += count;
     capture->carry_count -= count;
     *written += count;
@@ -391,9 +395,9 @@ static HRESULT bork_read_packet_into_carry(bork_screen_audio_capture *capture) {
         return result;
     }
     if ((buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) {
-        memset(capture->carry, 0, packet_frames * sizeof(float));
+        memset(capture->carry, 0, packet_frames * sizeof(*capture->carry));
     } else {
-        memcpy(capture->carry, data, packet_frames * sizeof(float));
+        memcpy(capture->carry, data, packet_frames * sizeof(*capture->carry));
     }
     capture->carry_offset = 0;
     capture->carry_count = packet_frames;
@@ -429,7 +433,7 @@ static HRESULT bork_fill_carry(bork_screen_audio_capture *capture) {
 }
 
 int32_t bork_screen_audio_capture_read(
-    bork_screen_audio_capture *capture, float *output, uint32_t frame_count) {
+    bork_screen_audio_capture *capture, bork_stereo_sample *output, uint32_t frame_count) {
     if (capture == NULL || output == NULL || frame_count != BORK_SCREEN_AUDIO_FRAME_SAMPLES) {
         return (int32_t)E_INVALIDARG;
     }

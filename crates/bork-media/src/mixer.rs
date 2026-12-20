@@ -1,17 +1,16 @@
-use super::{FRAME_SAMPLES, PcmFrame, SAMPLE_RATE, SILENCE, rms};
+use super::{
+    FRAME_SAMPLES, PcmFrame, PlayoutStats, SILENCE, STEREO_SILENCE, StereoFrame,
+    playout::{MAX_AGE, Playout},
+    rms,
+};
 use bork_core::{
     protocol::PeerId,
     room::{AudioKind, AudioPacket},
 };
-use opus::{Channels, Decoder};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
-
-const STEP: u32 = FRAME_SAMPLES as u32;
-const MAX_AGE: Duration = Duration::from_millis(100);
-const MAX_JITTER: u32 = 16 * STEP;
 
 struct Normalizer {
     gain: f32,
@@ -58,12 +57,8 @@ impl Normalizer {
 
 struct Stream {
     id: [u8; 16],
-    frames: VecDeque<AudioPacket>,
-    decoder: Decoder,
-    expected: Option<u32>,
-    newest: Option<(u64, u32)>,
+    playout: Playout,
     last_seen: Instant,
-    losses: u8,
     speaking: u8,
     normalizer: Normalizer,
 }
@@ -72,142 +67,46 @@ impl Stream {
     fn new(packet: &AudioPacket) -> Result<Self, opus::Error> {
         Ok(Self {
             id: packet.stream,
-            frames: VecDeque::with_capacity(16),
-            decoder: Decoder::new(SAMPLE_RATE as u32, Channels::Mono)?,
-            expected: None,
-            newest: None,
+            playout: Playout::new(packet.kind)?,
             last_seen: packet.received,
-            losses: 0,
             speaking: 0,
             normalizer: Normalizer::new(),
         })
     }
 
-    fn reset(&mut self) {
-        self.frames.clear();
-        self.expected = None;
-        self.newest = None;
-        self.losses = 0;
-        self.normalizer = Normalizer::new();
-        let _ = self.decoder.reset_state();
-    }
-
-    fn discontinuous(&self, packet: &AudioPacket) -> bool {
-        let Some((sequence, time)) = self.newest else {
-            return false;
-        };
-        if packet.sequence <= sequence {
-            return false;
-        }
-        let delta = packet.timestamp.wrapping_sub(time);
-        let late = self
-            .expected
-            .is_some_and(|at| packet.timestamp.wrapping_sub(at) > MAX_JITTER);
-        delta == 0 || delta > MAX_JITTER || !delta.is_multiple_of(STEP) || late
-    }
-
-    fn enqueue(&mut self, packet: AudioPacket) {
-        if self.id != packet.stream || self.discontinuous(&packet) {
-            self.reset();
+    fn enqueue(&mut self, packet: AudioPacket, stats: &mut PlayoutStats) {
+        if self.id != packet.stream {
+            self.playout.clear();
             self.id = packet.stream;
-        }
-        let t = packet.timestamp;
-        if let Some(next) = self.expected
-            && (t.wrapping_sub(next) as i32) < 0
-        {
-            return;
-        }
-        if let Some((seq, latest)) = self.newest
-            && packet.sequence < seq
-            && latest.wrapping_sub(t) > MAX_JITTER
-        {
-            return;
-        }
-        let at = self
-            .frames
-            .partition_point(|p| (p.timestamp.wrapping_sub(t) as i32) < 0);
-        if self.frames.get(at).is_some_and(|p| p.timestamp == t) {
-            return;
-        }
-        if self.newest.is_none_or(|(seq, _)| packet.sequence > seq) {
-            self.newest = Some((packet.sequence, t));
+            self.normalizer = Normalizer::new();
+            self.speaking = 0;
         }
         self.last_seen = self.last_seen.max(packet.received);
-        self.frames.insert(at, packet);
-        if self.frames.len() > 16 {
-            self.frames.pop_front();
-            self.expected = None;
-        }
+        self.playout.enqueue(packet, stats);
     }
 
-    fn start(&mut self) -> Option<u32> {
-        while self.frames.len() >= 2 {
-            let first = self.frames[0].timestamp;
-            if self.frames[1].timestamp == first.wrapping_add(STEP) {
-                return Some(first);
-            }
-            self.frames.pop_front();
-        }
-        None
-    }
-
-    fn decode(&mut self, now: Instant, pcm: &mut PcmFrame) -> Option<bool> {
-        if self
-            .frames
-            .front()
-            .is_some_and(|p| now.saturating_duration_since(p.received) >= MAX_AGE)
-        {
-            self.frames
-                .retain(|p| now.saturating_duration_since(p.received) < MAX_AGE);
-            self.expected = None;
-            let _ = self.decoder.reset_state();
-        }
-        let time = self.expected.or_else(|| self.start())?;
-        let next = time.wrapping_add(STEP);
-        self.expected = Some(next);
-        let present = self.frames.front().is_some_and(|p| p.timestamp == time);
-        let size = if present {
-            self.losses = 0;
-            self.decoder
-                .decode_float(&self.frames.pop_front()?.data, pcm, false)
-        } else {
-            self.losses += 1;
-            if self.losses > 10 {
-                self.reset();
-                return None;
-            }
-            let fec = self.frames.front().filter(|p| p.timestamp == next);
-            self.decoder
-                .decode_float(fec.map_or(&[], |p| &p.data), pcm, fec.is_some())
-        };
-        if size.ok() != Some(FRAME_SAMPLES) {
-            self.reset();
-            return None;
-        }
-        Some(present)
-    }
-
-    fn mix(&mut self, now: Instant, voice: bool, normalize: bool, output: &mut PcmFrame) -> bool {
+    fn mix_voice(
+        &mut self,
+        now: Instant,
+        normalize: bool,
+        output: &mut PcmFrame,
+        stats: &mut PlayoutStats,
+    ) -> Option<Instant> {
         self.speaking = self.speaking.saturating_sub(1);
         let mut pcm = SILENCE;
-        let Some(received) = self.decode(now, &mut pcm) else {
-            return false;
-        };
+        let (received, deadline) = self
+            .playout
+            .decode(now, pcm.as_chunks_mut::<1>().0, stats)?;
         let level = rms(&pcm);
-        if voice {
-            if received && level > 0.01 {
-                self.speaking = 30;
-            }
-            self.normalizer
-                .apply(&mut pcm, if received { level } else { 0. }, normalize);
+        if received && level > 0.01 {
+            self.speaking = 30;
         }
-        if level <= 0.0001 {
-            return false;
-        }
+        self.normalizer
+            .apply(&mut pcm, if received { level } else { 0. }, normalize);
         for (dest, sample) in output.iter_mut().zip(pcm) {
             *dest += sample;
         }
-        true
+        Some(deadline)
     }
 }
 
@@ -215,6 +114,7 @@ impl Stream {
 pub struct Mixer {
     streams: BTreeMap<(PeerId, AudioKind), Stream>,
     screen: Option<(PeerId, [u8; 16])>,
+    stats: PlayoutStats,
 }
 
 impl Mixer {
@@ -235,6 +135,7 @@ impl Mixer {
             return Ok(());
         }
         if now.saturating_duration_since(packet.received) >= MAX_AGE {
+            self.stats.expired += 1;
             return Ok(());
         }
         let stream = match self.streams.entry((packet.source, packet.kind)) {
@@ -243,28 +144,48 @@ impl Mixer {
                 entry.insert(Stream::new(&packet)?)
             }
         };
-        stream.enqueue(packet);
+        stream.enqueue(packet, &mut self.stats);
         Ok(())
     }
 
-    pub fn mix(&mut self, now: Instant, normalize: bool) -> PcmFrame {
-        let mut output = SILENCE;
-        let mut active = 0;
+    /// 叠加各路声音，提示音和播放增益也加入后，由 Gain::playback 统一限幅。
+    pub fn mix(&mut self, now: Instant, normalize: bool) -> StereoFrame {
+        self.mix_with_deadline(now, normalize).0
+    }
+
+    /// 已混合的声音沿用最早收包的播放时限，设备排队不会重新起算。
+    pub fn mix_with_deadline(&mut self, now: Instant, normalize: bool) -> (StereoFrame, Instant) {
+        let mut voices = SILENCE;
+        let mut output = STEREO_SILENCE;
+        let mut deadline = now + MAX_AGE;
         self.streams.retain(|(_, kind), stream| {
             if now.saturating_duration_since(stream.last_seen) >= Duration::from_secs(1) {
                 return false;
             }
-            if stream.mix(now, *kind == AudioKind::Microphone, normalize, &mut output) {
-                active += 1;
+            let until = match kind {
+                AudioKind::Microphone => {
+                    stream.mix_voice(now, normalize, &mut voices, &mut self.stats)
+                }
+                // 只解码正在观看的一路共享，直接写入立体声输出。
+                AudioKind::System => stream
+                    .playout
+                    .decode(now, &mut output, &mut self.stats)
+                    .map(|(_, until)| until),
+            };
+            if let Some(until) = until {
+                deadline = deadline.min(until);
             }
             true
         });
-        if active > 1 {
-            for sample in &mut output {
-                *sample /= active as f32;
-            }
+        for ([left, right], voice) in output.iter_mut().zip(voices) {
+            *left += voice;
+            *right += voice;
         }
-        output
+        (output, deadline)
+    }
+
+    pub fn stats(&self) -> PlayoutStats {
+        self.stats
     }
 
     pub fn speaking(&self) -> impl Iterator<Item = PeerId> + '_ {
