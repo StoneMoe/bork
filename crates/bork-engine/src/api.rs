@@ -78,6 +78,7 @@ pub struct RoomSnapshot {
     pub members: Vec<Member>,
     pub transfers: Vec<crate::Transfer>,
     pub share: crate::ShareStatus,
+    pub watching: Option<(PeerId, [u8; 16])>, // 引擎仍在向播放器交付的共享。
 }
 
 #[derive(Default, Clone, Debug)]

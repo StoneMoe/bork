@@ -62,6 +62,7 @@ impl Active {
             members,
             transfers: self.core.transfers().cloned().collect(),
             share: self.screens.status.clone(),
+            watching: self.screens.selected(),
             stage: self.net.stage(connected, !self.core.hints().is_empty()),
             via_tunnel: self.net.via_tunnel,
         }
@@ -695,7 +696,9 @@ impl Worker {
                     .as_mut()
                     .ok_or(Error::NotJoined)
                     .and_then(|a| a.watch(id));
-                if result.is_err() {
+                if result.is_ok() {
+                    self.publish();
+                } else {
                     tracing::warn!(peer = %id, "无法观看共享画面");
                 }
                 let _ = reply.send(result);

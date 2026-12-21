@@ -59,6 +59,7 @@ impl RoomUi {
         // 同一分享者换编码或分辨率时，原阅读端会跟随新流。保留它和已经通告的解码能力。
         if let (Some((old, _)), Some((owner, _))) = (self.selected, selected)
             && old == owner
+            && room.watching == selected
             && self.player.is_some()
         {
             self.selected = selected;

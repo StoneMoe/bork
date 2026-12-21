@@ -73,6 +73,34 @@ fn still_window_replays_keyframe_and_closes_without_more_frames() {
 }
 
 #[test]
+#[ignore = "需要交互式 Windows 会话和 WGC"]
+fn restore_after_same_owner_restarts_share() {
+    let engine = Engine::new(NetworkConfig::loopback()).unwrap();
+    engine.execute(Command::Create("恢复预览".into())).unwrap();
+    let (source, _window) = super::fixture::test_window(false);
+    let mut ui = crate::room::RoomUi::default();
+    let ctx = eframe::egui::Context::default();
+    for _ in 0..2 {
+        engine
+            .execute(Command::StartScreen {
+                source: source.clone(),
+                system_audio: false,
+            })
+            .unwrap();
+        wait(&engine, |room| room.share.screen.is_some());
+        ui.sync(&engine, &engine.snapshot(), &ctx);
+        let state = engine.snapshot();
+        let room = state.room.as_ref().unwrap();
+        assert_eq!(
+            room.watching,
+            Some((room.id, room.share.screen.unwrap().stream))
+        );
+        // 模拟最小化期间跳过停播快照。
+        engine.execute(Command::StopScreen).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "需要交互式 Windows 会话、WGC 和硬件 H.264 编码器"]
 fn window_through_udp() {
     let (device, queue) = super::tests::graphics();
