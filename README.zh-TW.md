@@ -6,6 +6,8 @@
 
 Bork 是一款輕量、低延遲的點對點遊戲語音應用程式。透過邀請連結加入房間，也可在手機上的 Bork 掃描房間 QR Code。無須註冊帳號，在同一個區域網路內可離線通話。
 
+Bork 優先傳輸語音，力求讓通話維持低延遲、穩定、清晰，同時減少 CPU、GPU 和記憶體用量，為遊戲保留資源。
+
 ## 架構
 
 - [bork-core](crates/bork-core/) 處理邀請、房間狀態和[連線協定](openspec/specs/session-protocol/spec.md)。主程式提供時鐘和 I/O。

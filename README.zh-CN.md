@@ -6,6 +6,8 @@
 
 Bork 是一款轻量、低延迟的点对点游戏语音应用。用邀请链接加入房间，也可在手机上的 Bork 里扫描房间二维码。无需账号，同一局域网内可离线通话。
 
+Bork 优先传输语音，力求让通话保持低延迟、稳定、清晰，同时减少 CPU、GPU 和内存占用，给游戏留出资源。
+
 ## 架构
 
 - [bork-core](crates/bork-core/) 处理邀请、房间状态和[会话协议](openspec/specs/session-protocol/spec.md)。宿主提供时钟和 I/O。
