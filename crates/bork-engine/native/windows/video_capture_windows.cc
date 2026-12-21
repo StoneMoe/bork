@@ -480,7 +480,7 @@ private:
     bool UpdateDisplay();
     DXGI_FORMAT CaptureFormat() const;
     bool ShouldPromote(BorkSizeInt32 size) const;
-    bool ShouldEncode(INT64 time_hns);
+    void ScheduleNextFrame(INT64 time_hns);
 
     HRESULT PumpOnce(bork_screen_video_frame *output, bool *produced);
     HRESULT PumpHardwareEncoder(bork_screen_video_frame *output, bool *produced);
@@ -1326,16 +1326,13 @@ HRESULT BorkScreenVideoCapture::RefreshVideoInput(BorkSizeInt32 size, bool resiz
     return result;
 }
 
-bool BorkScreenVideoCapture::ShouldEncode(INT64 time_hns) {
+void BorkScreenVideoCapture::ScheduleNextFrame(INT64 time_hns) {
     if (first_time_hns_ < 0) {
         first_time_hns_ = time_hns;
         next_frame_hns_ = time_hns;
     }
-    // WGC 的帧时间会在目标时刻前后浮动。以固定节拍推进，避免把略早的帧整帧丢弃。
-    if (time_hns + FrameDuration() / 4 < next_frame_hns_) return false;
     if (time_hns - next_frame_hns_ >= FrameDuration()) next_frame_hns_ = time_hns;
     next_frame_hns_ += FrameDuration();
-    return true;
 }
 
 HRESULT BorkScreenVideoCapture::TakeReadyFrame(
@@ -1361,10 +1358,7 @@ HRESULT BorkScreenVideoCapture::TakeReadyFrame(
         ReleaseFrame(frame);
         return RefreshVideoInput(size, resized);
     }
-    if (!ShouldEncode(frame->time_hns) && !force_key_frame_.load(std::memory_order_acquire)) {
-        ReleaseFrame(frame);
-        return S_OK;
-    }
+    ScheduleNextFrame(frame->time_hns);
     *found = true;
     return S_OK;
 }
@@ -1378,11 +1372,7 @@ static INT64 bork_capture_time_hns() {
 
 HRESULT BorkScreenVideoCapture::PollDesktop(BorkNativeFrame *frame, bool *found) {
     if (WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0) return S_FALSE;
-    // 在限帧时间到达后再取最新画面。提前取帧并丢弃可能漏掉桌面最后一次更新。
     const INT64 now = bork_capture_time_hns();
-    if (now < next_frame_hns_) {
-        return WaitForProgress(static_cast<DWORD>((next_frame_hns_ - now + 9999) / 10000));
-    }
     const bool due = first_time_hns_ >= 0 && now - first_time_hns_ >= next_key_frame_hns_;
     HRESULT result = desktop_.Acquire(
         device_, due || force_key_frame_.load(std::memory_order_acquire), &frame->texture);
@@ -1390,13 +1380,19 @@ HRESULT BorkScreenVideoCapture::PollDesktop(BorkNativeFrame *frame, bool *found)
     if (FAILED(result)) return result;
     frame->size = input_size_;
     frame->time_hns = bork_capture_time_hns();
-    *found = ShouldEncode(frame->time_hns);
+    ScheduleNextFrame(frame->time_hns);
+    *found = true;
     return S_OK;
 }
 
 HRESULT BorkScreenVideoCapture::PollFrame(
     BorkNativeFrame *frame, bool *found) {
     *found = false;
+    // 限帧期间不取走 WGC 帧通知。静止前最后一次更新必须进入编码和补帧缓存。
+    const INT64 now = bork_capture_time_hns();
+    if (now < next_frame_hns_) {
+        return WaitForProgress(static_cast<DWORD>((next_frame_hns_ - now + 9999) / 10000));
+    }
     if (desktop_.Adapter()) return PollDesktop(frame, found);
     bool ready = false;
     HRESULT result = WaitForProgress(INFINITE, &ready);
