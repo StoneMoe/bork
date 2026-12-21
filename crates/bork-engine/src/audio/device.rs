@@ -1,5 +1,5 @@
 use super::callback::{self, Gates, ProcessorPort};
-use super::{AudioSettings, DEVICE_TIMEOUT, DeviceList};
+use super::{AudioDevice, AudioSettings, DEVICE_TIMEOUT, DeviceList};
 use bork_media::{FRAME_SAMPLES, SAMPLE_RATE};
 use maudio::{
     MaResult, MaudioError,
@@ -22,8 +22,8 @@ use tokio::sync::oneshot;
 
 struct Catalog {
     context: Context,
-    inputs: Vec<(String, DeviceId)>,
-    outputs: Vec<(String, DeviceId)>,
+    inputs: Vec<AudioDevice>,
+    outputs: Vec<AudioDevice>,
 }
 
 fn native_context() -> MaResult<Context> {
@@ -40,7 +40,7 @@ fn native_context() -> MaResult<Context> {
 
 impl Catalog {
     fn load(context: Context) -> MaResult<Self> {
-        let mut inputs = vec![];
+        let mut inputs: Vec<AudioDevice> = vec![];
         let mut outputs = vec![];
         context.enumerate_devices(|kind, info| {
             let list = if kind == DeviceType::Capture {
@@ -50,11 +50,14 @@ impl Catalog {
             };
             let mut label = info.name().to_string();
             let mut n = 1;
-            while list.iter().any(|(name, _)| name == &label) {
+            while list.iter().any(|device| device.name == label) {
                 n += 1;
                 label = format!("{} ({n})", info.name());
             }
-            list.push((label, info.id()));
+            list.push(AudioDevice {
+                name: label,
+                id: Arc::new(info.id().into()),
+            });
             EnumerateControl::Continue
         })?;
         Ok(Self {
@@ -66,8 +69,8 @@ impl Catalog {
 
     fn devices(&self) -> DeviceList {
         DeviceList {
-            inputs: self.inputs.iter().map(|(s, _)| s.clone()).collect(),
-            outputs: self.outputs.iter().map(|(s, _)| s.clone()).collect(),
+            inputs: self.inputs.clone(),
+            outputs: self.outputs.clone(),
         }
     }
 
@@ -95,20 +98,21 @@ impl Catalog {
 
     // 省略设备 ID 会启用系统默认设备。明确指定的设备缺失时不能切换到其他麦克风或扬声器。
     fn selected<'a>(
-        devices: &'a [(String, DeviceId)],
-        name: &str,
+        devices: &[AudioDevice],
+        choice: &'a AudioDevice,
     ) -> MaResult<Option<&'a DeviceId>> {
-        if name.is_empty() {
+        if choice.is_empty() {
             return Ok(None);
         }
-        let (_, id) = devices
+        let id = devices
             .iter()
-            .find(|(n, _)| n == name)
+            .find(|item| choice.matches(item))
+            .and_then(|item| item.id.get())
             .ok_or_else(|| MaudioError::other("所选设备不可用"))?;
-        Ok(Some(id))
+        Ok(Some(choice.id.get_or_init(|| id.clone())))
     }
 
-    fn speaker(&self, name: &str, mut cb: callback::Callback) -> MaResult<Device<f32>> {
+    fn speaker(&self, choice: &AudioDevice, mut cb: callback::Callback) -> MaResult<Device<f32>> {
         // maudio 0.1.16 的 fixed_callback_size(true) 设置 noFixedSizedCallback。
         // 由 Bork 统一拼帧，避免设备库额外缓存半帧，也让静音在每次设备回调生效。
         let mut b = DeviceBuilder::playback().f32();
@@ -117,7 +121,7 @@ impl Catalog {
             .sample_rate(SampleRate::try_from(SAMPLE_RATE as u32)?)
             .fixed_callback_size(true)
             .period_size_frames(FRAME_SAMPLES as u32);
-        if let Some(id) = Self::selected(&self.outputs, name)? {
+        if let Some(id) = Self::selected(&self.outputs, choice)? {
             b.playback_device_id(id);
         }
         let mut device = b.with_callback(move |_, out| cb.transfer(out.as_chunks_mut::<2>().0))?;
@@ -125,14 +129,18 @@ impl Catalog {
         Ok(device)
     }
 
-    fn microphone(&self, name: &str, mut record: callback::Capture) -> MaResult<Device<f32>> {
+    fn microphone(
+        &self,
+        choice: &AudioDevice,
+        mut record: callback::Capture,
+    ) -> MaResult<Device<f32>> {
         let mut b = DeviceBuilder::capture().f32();
         b.context(&self.context)
             .capture_channels(1)
             .sample_rate(SampleRate::try_from(SAMPLE_RATE as u32)?)
             .fixed_callback_size(true)
             .period_size_frames(FRAME_SAMPLES as u32);
-        if let Some(id) = Self::selected(&self.inputs, name)? {
+        if let Some(id) = Self::selected(&self.inputs, choice)? {
             b.capture_device_id(id);
         }
         let mut device = b.with_callback(move |_, mic| record.transfer(mic))?;
@@ -179,13 +187,19 @@ impl Endpoint {
         Some(restored.port)
     }
 
-    fn retry(&mut self, context: &Context, gates: &Arc<Gates>, kind: DeviceType, name: &str) {
+    fn retry(
+        &mut self,
+        context: &Context,
+        gates: &Arc<Gates>,
+        kind: DeviceType,
+        choice: &AudioDevice,
+    ) {
         if matches!(self, Self::Recovering(_)) {
             return;
         }
         let context = context.clone();
         let gates = gates.clone();
-        let name = name.to_owned();
+        let choice = choice.clone();
         let (tx, rx) = oneshot::channel();
         let worker = thread::current();
         // 枚举和启动驱动可能阻塞录音处理。离房或切换设备后接收端随旧会话释放。
@@ -204,8 +218,8 @@ impl Endpoint {
                 }
                 let (cb, capture, port) = callback::pair_for(gates.clone(), worker.clone());
                 let result = match kind {
-                    DeviceType::Capture => catalog.microphone(&name, capture),
-                    _ => catalog.speaker(&name, cb),
+                    DeviceType::Capture => catalog.microphone(&choice, capture),
+                    _ => catalog.speaker(&choice, cb),
                 };
                 if let Ok(device) = result {
                     let _ = tx.send(Restored {
@@ -258,7 +272,7 @@ impl Running {
         }
     }
 
-    fn maintain_input(&mut self, name: &str, gates: &Arc<Gates>) {
+    fn maintain_input(&mut self, choice: &AudioDevice, gates: &Arc<Gates>) {
         if let Some(port) = self.microphone.poll(&mut self.devices) {
             self.port.recorded = port.recorded;
             self.last_capture = Instant::now();
@@ -268,7 +282,7 @@ impl Running {
         }
         if !self.capturing() || self.last_capture.elapsed() >= DEVICE_TIMEOUT {
             self.microphone
-                .retry(&self.context, gates, DeviceType::Capture, name);
+                .retry(&self.context, gates, DeviceType::Capture, choice);
         }
     }
 
@@ -290,13 +304,34 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_renumbered_device_changes_the_reconnect_target() {
+        let device = |name: &str, id| AudioDevice {
+            name: name.into(),
+            id: Arc::new(DeviceId::custom_from_id(id).into()),
+        };
+        let mut choice = AudioDevice::from("USB");
+        let original = [device("USB", 1), device("USB (2)", 2)];
+        Catalog::selected(&original, &choice).unwrap();
+        let mut reordered = [original[1].clone(), original[0].clone()];
+        reordered[0].name = "USB".into();
+        reordered[1].name = "USB (2)".into();
+        assert!(Catalog::selected(&reordered[..1], &choice).is_err());
+        assert!(choice.matches(&reordered[1]));
+        assert_ne!(choice, reordered[0]);
+        choice = reordered[0].clone();
+        assert!(Catalog::selected(&original[..1], &choice).is_err());
+        assert!(choice.matches(&original[1]));
+        assert_eq!(yaml_serde::to_string(&choice).unwrap().trim(), "USB");
+    }
+
+    #[test]
     fn microphone_reconnects_muted_until_user_unmutes() {
         use super::super::processing::Worker;
         use tokio::sync::{mpsc, watch};
 
         let mut catalog = virtual_devices();
         let settings = AudioSettings {
-            input: catalog.inputs.remove(0).0,
+            input: catalog.inputs.remove(0),
             ..Default::default()
         };
         let gates = Arc::new(Gates::default());
@@ -345,7 +380,7 @@ mod tests {
         let mut catalog = virtual_devices();
         // 仅从初次枚举中移除所选设备。默认设备仍可播放，下次枚举能再次找到原设备。
         let settings = AudioSettings {
-            output: catalog.outputs.remove(0).0,
+            output: catalog.outputs.remove(0),
             ..Default::default()
         };
         let gates = Arc::new(Gates::default());

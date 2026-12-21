@@ -26,7 +26,7 @@ pub use screen::{
 mod tests;
 mod worker;
 pub use api::*;
-pub use audio::{AudioSettings, AudioStatus, DeviceList, enumerate as audio_devices};
+pub use audio::{AudioDevice, AudioSettings, AudioStatus, DeviceList, enumerate as audio_devices};
 pub use bork_core::room::{
     FileError, FileStatus, Profile, Screen, Transfer, TransferId, VideoChunk, VideoFormat,
     VideoMeta,

@@ -28,6 +28,46 @@ const BUFFER_TIME: Duration =
 const PLAYBACK_TIME: Duration =
     Duration::from_millis(((MAX_BATCH + 2) * bork_media::FRAME_MS) as u64);
 
+// 偏好文件只保存名称。加载后首次匹配确定原生 ID，菜单和重连线程共用这个选择。
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct AudioDevice {
+    name: String,
+    #[serde(skip)]
+    id: Arc<std::sync::OnceLock<maudio::device::device_id::DeviceId>>,
+}
+
+impl AudioDevice {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty()
+    }
+
+    pub fn matches(&self, candidate: &Self) -> bool {
+        match self.id.get() {
+            Some(id) => candidate.id.get() == Some(id),
+            None => self.name == candidate.name,
+        }
+    }
+}
+
+impl From<&str> for AudioDevice {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for AudioDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AudioDevice").field(&self.name).finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
@@ -35,8 +75,8 @@ pub struct AudioSettings {
     pub allow_capture: bool, // 平台授予录音权限后才能开启麦克风。
     #[serde(skip)]
     pub suspended: bool, // 系统中断或宿主暂时失去音频会话。
-    pub input: String, // 空名称表示跟随系统默认设备。
-    pub output: String,
+    pub input: AudioDevice, // 空名称表示跟随系统默认设备。
+    pub output: AudioDevice,
     pub capture_gain: u16,
     pub playback_gain: u16,
     pub echo: bool,
@@ -49,8 +89,8 @@ impl Default for AudioSettings {
         Self {
             allow_capture: true,
             suspended: false,
-            input: String::new(),
-            output: String::new(),
+            input: AudioDevice::default(),
+            output: AudioDevice::default(),
             capture_gain: 100,
             playback_gain: 100,
             echo: true,
@@ -62,8 +102,8 @@ impl Default for AudioSettings {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceList {
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

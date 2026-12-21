@@ -2,7 +2,7 @@ use crate::{
     icons::{Icon, accessible},
     style::{Text, bold, colors, truncated},
 };
-use bork_engine::Theme;
+use bork_engine::{AudioDevice, Theme};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     self, Align, Align2, FontId, Layout, Rect, Response, Sense, StrokeKind, TextFormat, Ui, vec2,
@@ -16,8 +16,8 @@ pub(super) struct DeviceHeader {
 pub fn device(
     ui: &mut Ui,
     icon: Icon,
-    options: &[String],
-    selected: &mut String,
+    options: &[AudioDevice],
+    selected: &mut AudioDevice,
     scanned: bool,
     unavailable: bool,
     lang: Text,
@@ -28,29 +28,38 @@ pub fn device(
         lang.t("扬声器", "Speaker")
     };
     let system = lang.t("系统默认", "System default");
-    let missing = (!selected.is_empty() && !options.contains(selected)).then(|| selected.clone());
-    let warning = match (
-        scanned,
-        missing.is_some() || options.is_empty(),
-        unavailable,
-    ) {
+    let current = options.iter().position(|device| selected.matches(device));
+    let missing = !selected.is_empty() && current.is_none();
+    let warning = match (scanned, missing || options.is_empty(), unavailable) {
         (true, true, _) => Some(lang.t("未检测到设备", "Not detected")),
         (true, false, true) => Some(lang.t("启动失败", "Could not start")),
         (false, _, true) => Some(lang.t("设备不可用", "Device unavailable")),
         _ => None,
     };
-    let mut entries = vec![(String::new(), system)];
-    entries.extend(options.iter().map(|s| (s.clone(), s.as_str())));
-    if let Some(name) = &missing {
-        entries.push((name.clone(), name));
+    // 下拉列表用本次扫描的索引，确认选择时把设备身份一起交给引擎。
+    let mut entries = vec![(0, system)];
+    entries.extend(options.iter().enumerate().map(|(i, d)| (i + 1, d.name())));
+    let missing_label;
+    if missing {
+        missing_label = format!("{} ({})", selected.name(), lang.t("未连接", "Disconnected"));
+        entries.push((entries.len(), &missing_label));
     }
+    let initial = current.map_or(if missing { entries.len() - 1 } else { 0 }, |i| i + 1);
+    let mut index = initial;
     select(
         ui,
         label,
-        selected,
+        &mut index,
         &entries,
         Some(DeviceHeader { icon, warning }),
     );
+    if index != initial {
+        *selected = if index == 0 {
+            AudioDevice::default()
+        } else {
+            options[index - 1].clone()
+        };
+    }
 }
 
 fn device_header(ui: &Ui, rect: Rect, label: &str, header: &DeviceHeader) {
