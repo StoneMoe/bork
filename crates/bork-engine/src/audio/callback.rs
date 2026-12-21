@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[derive(Default)]
 pub(super) struct Gates {
     capture: AtomicU64,
+    #[cfg(not(target_os = "ios"))]
+    capture_alive: AtomicBool, // 静音时没有录音帧，仍需判断驱动是否继续回调。
     playback_muted: AtomicBool,
     pub underruns: AtomicU64,
     pub dropped: AtomicU64,
@@ -14,7 +16,9 @@ pub(super) struct Gates {
 
 impl Gates {
     pub fn set(&self, capture: bool, playback: bool) {
-        if (self.generation() & 1 != 0) != capture {
+        if capture {
+            self.mute_capture();
+        } else if self.generation() & 1 != 0 {
             self.capture.fetch_add(1, Ordering::Release);
         }
         self.playback_muted.store(playback, Ordering::Release);
@@ -22,6 +26,14 @@ impl Gates {
 
     pub fn generation(&self) -> u64 {
         self.capture.load(Ordering::Acquire)
+    }
+    pub fn mute_capture(&self) {
+        self.capture.fetch_or(1, Ordering::Release);
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn take_capture_activity(&self) -> bool {
+        self.capture_alive.swap(false, Ordering::Relaxed)
     }
     pub fn playback_muted(&self) -> bool {
         self.playback_muted.load(Ordering::Acquire)
@@ -46,6 +58,7 @@ pub(super) struct Playback {
 
 pub(super) struct ProcessorPort {
     pub played: Consumer<Cycle>,
+    pub last_play: Instant,
     pub recorded: Consumer<Recording>,
     pub render: Producer<Playback>,
 }
@@ -70,6 +83,8 @@ pub(super) struct Capture {
 impl Capture {
     // 时间戳只跟录音的采样位置走。播放比录音快一个周期时，不在语音流中制造空洞。
     pub fn transfer(&mut self, mut input: &[f32]) {
+        #[cfg(not(target_os = "ios"))]
+        self.gates.capture_alive.store(true, Ordering::Relaxed);
         while !input.is_empty() {
             if self.at == 0 {
                 self.generation = self.gates.generation();
@@ -119,13 +134,20 @@ pub(super) struct Callback {
 }
 
 pub(super) fn pair(gates: Arc<Gates>) -> (Callback, Capture, ProcessorPort) {
+    pair_for(gates, thread::current())
+}
+
+pub(super) fn pair_for(
+    gates: Arc<Gates>,
+    wake: thread::Thread,
+) -> (Callback, Capture, ProcessorPort) {
     let (record, played) = RingBuffer::new(MAX_BATCH);
     let (render, rendered) = RingBuffer::new(MAX_BATCH);
     let (tx, recorded) = RingBuffer::new(MAX_BATCH);
     (
         Callback {
             gates: gates.clone(),
-            wake: thread::current(),
+            wake: wake.clone(),
             record,
             rendered,
             spare: 0,
@@ -137,7 +159,7 @@ pub(super) fn pair(gates: Arc<Gates>) -> (Callback, Capture, ProcessorPort) {
         },
         Capture {
             tx,
-            wake: thread::current(),
+            wake,
             gates,
             samples: SILENCE,
             generation: 0,
@@ -146,6 +168,7 @@ pub(super) fn pair(gates: Arc<Gates>) -> (Callback, Capture, ProcessorPort) {
         },
         ProcessorPort {
             played,
+            last_play: Instant::now(),
             recorded,
             render,
         },

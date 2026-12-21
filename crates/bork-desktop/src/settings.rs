@@ -204,24 +204,27 @@ impl Settings {
         }
     }
 
-    fn refresh_devices(&mut self, ctx: &Context) -> bool {
+    fn refresh_devices(&mut self, ctx: &Context) {
         if let Some(scan) = &self.scan {
             let Ok(result) = scan.try_recv() else {
-                return false;
+                return;
             };
             self.scan = None;
             let interval = Duration::from_secs(2);
             self.next_scan = Some(Instant::now() + interval);
             ctx.request_repaint_after(interval);
             self.scan_failed = result.is_err();
-            return result.is_ok_and(|devices| self.replace_devices(devices));
+            if let Ok(devices) = result {
+                self.devices = devices;
+            }
+            return;
         }
         if let Some(delay) = self
             .next_scan
             .and_then(|t| t.checked_duration_since(Instant::now()))
         {
             ctx.request_repaint_after(delay);
-            return false;
+            return;
         }
 
         // 驱动枚举可能阻塞。只在语音页可见时发起查询，关闭弹窗即丢弃晚到的结果。
@@ -233,33 +236,13 @@ impl Settings {
                 ctx.request_repaint();
             }
         });
-        false
-    }
-
-    fn replace_devices(&mut self, devices: DeviceList) -> bool {
-        let added = devices
-            .inputs
-            .iter()
-            .any(|d| !self.devices.inputs.contains(d));
-        self.devices = devices;
-        added
     }
 
     fn audio(&mut self, ui: &mut Ui, app: &mut App, prefs: &mut Preferences) {
         let lang = app.lang();
         let state = app.state.clone();
         let mut audio = state.settings.clone();
-        if self.refresh_devices(ui.ctx())
-            && state.audio.running
-            && !state.audio.capture
-            && audio.allow_capture
-        {
-            // 仅播放模式下新接入了麦克风。重开双工设备，保留用户的静音状态。
-            app.execute(Command::AudioSession {
-                active: !audio.suspended,
-                capture_allowed: audio.allow_capture,
-            });
-        }
+        self.refresh_devices(ui.ctx());
         // 首次枚举完成前和刷新失败时，缓存里的设备列表不能用于判断设备是否已断开。
         let scanned = self.next_scan.is_some() && !self.scan_failed;
         device(

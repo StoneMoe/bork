@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, watch};
 
 // 设备可能将多个 10 ms 帧一起交付。各段只保留一次短突发，过期帧仍按时限丢弃。
 const MAX_BATCH: usize = 4;
+const DEVICE_TIMEOUT: Duration = Duration::from_millis(250); // 覆盖正常的分批回调和短暂调度停顿。
 const MAX_RECEIVED: usize = 8;
 // 整批要等到下次设备回调才播放，过期判断给回调抖动留一帧余量。
 const BUFFER_TIME: Duration =
@@ -70,6 +71,7 @@ pub struct AudioStatus {
     pub devices: DeviceList,
     pub running: bool,
     pub capture: bool,
+    pub playback: bool, // 指定输出断开时音频线程仍在运行。
     pub capture_level: u8,
     pub clipped: bool,
     pub playback_level: u8,
@@ -184,7 +186,7 @@ impl Audio {
     }
 
     pub fn notify(&self, cue: Cue) {
-        if !self.status.borrow().running {
+        if !self.status.borrow().playback {
             return;
         }
         // 合并连续的成员变化，优先保留用户手动操作的反馈。

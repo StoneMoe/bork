@@ -23,6 +23,7 @@ pub(super) struct Worker {
     speaking: u8,
     clipped: u8,
     next_report: Instant,
+    next_mix: Instant, // 没有播放回调时按语音帧长推进混音。
     limited: u64,
     missing_capture: u64,
     dtx: u64,
@@ -53,6 +54,7 @@ impl Worker {
             speaking: 0,
             clipped: 0,
             next_report: Instant::now(),
+            next_mix: Instant::now(),
             limited: 0,
             missing_capture: 0,
             dtx: 0,
@@ -74,21 +76,14 @@ impl Worker {
         debug_assert!(mode == Mode::Native);
         let mut device: Option<Running> = None;
         while let Some(reopen) = self.update(&mut encoder) {
-            if reopen || device.as_ref().is_none_or(|d| !d.active()) {
+            if reopen || device.as_mut().is_none_or(|d| !self.maintain(d)) {
                 drop(device.take());
                 let _ = encoder.reset();
                 device = self.open();
             }
             if let Some(device) = &mut device {
-                if self.status.capture && !device.capturing() {
-                    self.status.capture = false;
-                    self.clear_meter();
-                    self.references.clear();
-                    self.status.error = Some("麦克风不可用，仍可收听房间语音。".into());
-                    self.report();
-                }
                 self.process_device(&mut device.port, &mut encoder);
-                thread::park_timeout(Duration::from_secs(1));
+                thread::park_timeout(self.next_wake());
             } else if self.settings.suspended {
                 // 宿主暂停了音频会话，等恢复命令或离房通知。
                 thread::park();
@@ -117,16 +112,71 @@ impl Worker {
                 return None;
             }
         };
-        self.status = AudioStatus {
-            running: true,
-            capture: run.capturing(),
-            devices: run.devices.clone(),
-            error: (self.settings.allow_capture && !run.capturing())
-                .then(|| "麦克风不可用，仍可收听房间语音。".into()),
-            ..Default::default()
+        self.status = AudioStatus::default();
+        self.device_status(&run);
+        Some(run)
+    }
+
+    pub(super) fn maintain(&mut self, run: &mut Running) -> bool {
+        #[cfg(not(target_os = "ios"))]
+        run.maintain(&self.settings, &self.gates);
+        #[cfg(target_os = "ios")]
+        if !run.active() {
+            return false;
+        }
+        self.device_status(run);
+        true
+    }
+
+    fn device_status(&mut self, run: &Running) {
+        let capture = run.capturing();
+        let playback = run.active();
+        if self.status.running && self.status.capture == capture && self.status.playback == playback
+        {
+            return;
+        }
+        if !capture {
+            // 房间线程收到状态后再同步成员静音。先让回调和待发帧立即失效。
+            self.gates.mute_capture();
+            self.clear_meter();
+        }
+        if !playback {
+            self.status.playback_level = 0;
+            self.tone = None;
+            self.next_mix = Instant::now();
+        }
+        self.references.clear();
+        self.status.running = true;
+        self.status.capture = capture;
+        self.status.playback = playback;
+        self.status.devices.clone_from(&run.devices);
+        self.status.error = match (self.settings.allow_capture && !capture, playback) {
+            (true, false) => Some("麦克风和扬声器不可用。".into()),
+            (false, false) => Some("所选扬声器不可用。".into()),
+            (true, true) => Some("麦克风不可用，仍可收听房间语音。".into()),
+            (false, true) => None,
         };
         self.report();
-        Some(run)
+    }
+
+    fn next_wake(&mut self) -> Duration {
+        if self.status.playback {
+            return DEVICE_TIMEOUT;
+        }
+        // 麦克风静音时也没有录音唤醒。按时消费远端语音，保留发言检测，不生成回声参考。
+        let now = Instant::now();
+        if now >= self.next_mix {
+            self.mixer.mix(now, self.settings.normalize);
+            if now >= self.next_report {
+                self.report();
+            }
+            let frame = Duration::from_millis(bork_media::FRAME_MS as u64);
+            self.next_mix += frame;
+            if self.next_mix <= now {
+                self.next_mix = now + frame;
+            }
+        }
+        self.next_mix.saturating_duration_since(Instant::now())
     }
 
     fn fail(&mut self, message: String) {
@@ -186,7 +236,9 @@ impl Worker {
         // 两个设备分别唤醒。录音无需等播放，播放也不依赖本批是否有录音。
         let count = port.played.slots().max(port.recorded.slots());
         for _ in 0..count {
-            if let Ok(cycle) = port.played.pop() {
+            if let Ok(cycle) = port.played.pop()
+                && self.status.playback
+            {
                 self.play(cycle, port);
             }
             if let Ok(mic) = port.recorded.pop() {
@@ -196,6 +248,7 @@ impl Worker {
     }
 
     fn play(&mut self, cycle: Cycle, port: &mut ProcessorPort) {
+        port.last_play = cycle.at;
         if cycle.at.elapsed() >= BUFFER_TIME {
             self.gates.drop_frame();
             return;
@@ -224,7 +277,6 @@ impl Worker {
         let local_only = self.tone.as_mut().is_some_and(|t| t.mix(&mut frame, muted));
         self.limited += u64::from(self.gain.playback(&mut frame, self.settings.playback_gain));
         if now >= self.next_report {
-            self.status.speakers = self.mixer.speaking().collect();
             self.status.playback_level = if muted {
                 0
             } else {
@@ -341,6 +393,9 @@ impl Worker {
 
     fn report(&mut self) {
         self.next_report = Instant::now() + Duration::from_millis(50);
+        if self.status.running {
+            self.status.speakers = self.mixer.speaking().collect();
+        }
         {
             let mut inbox = self.inbox.lock().unwrap();
             inbox.playout = self.mixer.stats();
@@ -365,6 +420,7 @@ impl Worker {
         let mut reference = bork_media::SILENCE;
         self.status.running = true;
         self.status.capture = true;
+        self.status.playback = true;
         while self.update(encoder).is_some() {
             // 恒定纯音会被 Opus 的 DTX 当作背景声。周期性改变音高和音量，覆盖握手较慢的场景。
             let frame = timestamp / FRAME_SAMPLES as u32;
@@ -410,6 +466,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_output_keeps_sending_and_tracks_speakers_even_when_muted() {
+        let gates = Arc::new(Gates::default());
+        let (_, mut input, mut port) = callback::pair(gates.clone());
+        let (frames, mut encoded) = mpsc::channel(MAX_BATCH);
+        let (reports, status) = watch::channel(Default::default());
+        let mut worker = Worker::new(
+            Default::default(),
+            gates.clone(),
+            AudioSettings {
+                echo: false,
+                noise: false,
+                ..Default::default()
+            },
+            frames,
+            reports,
+        );
+        worker.status.running = true;
+        worker.status.capture = true;
+        worker.voice_targets = true;
+        let mut encoder = Encoder::voice().unwrap();
+        let mic: PcmFrame = std::array::from_fn(|i| 0.2 * (i as f32 * 0.04).sin());
+        let source = PeerId::from_bytes([1; 16]).unwrap();
+        for sequence in 0..3 {
+            input.transfer(&mic);
+            worker.process_device(&mut port, &mut encoder);
+            let frame = encoded.try_recv().unwrap();
+            let now = Instant::now();
+            worker
+                .mixer
+                .add(
+                    now,
+                    AudioPacket {
+                        source,
+                        kind: AudioKind::Microphone,
+                        stream: [2; 16],
+                        sequence,
+                        timestamp: frame.timestamp,
+                        data: frame.data,
+                        received: now,
+                    },
+                )
+                .unwrap();
+        }
+        gates.set(true, false);
+        worker.process_device(&mut port, &mut encoder);
+        for tick in 0..35 {
+            worker.next_mix = Instant::now();
+            worker.next_report = worker.next_mix;
+            let wait = worker.next_wake();
+            assert!(wait <= Duration::from_millis(10));
+            if tick == 2 {
+                assert_eq!(status.borrow().speakers, [source]);
+                assert_eq!(status.borrow().playback_level, 0);
+                assert!(worker.references.is_empty());
+            }
+        }
+        assert!(status.borrow().speakers.is_empty());
+    }
+
+    #[test]
     fn one_wake_processes_two_frames_in_both_directions() {
         let gates = Arc::new(Gates::default());
         let (mut callback, mut record, mut port) = callback::pair(gates.clone());
@@ -427,6 +543,7 @@ mod tests {
             watch::channel(Default::default()).0,
         );
         worker.status.capture = true;
+        worker.status.playback = true;
         worker.voice_targets = true;
         worker.tone = Some(tone::Tone::new(Cue::Joined));
         let mut encoder = Encoder::voice().unwrap();
@@ -458,6 +575,7 @@ mod tests {
                 watch::channel(Default::default()).0,
             );
             worker.status.capture = true;
+            worker.status.playback = true;
             worker.inbox.lock().unwrap().cue = Some(Cue::Muted);
             worker.update(&mut encoder);
             gates.set(true, false);
@@ -495,6 +613,7 @@ mod tests {
             watch::channel(Default::default()).0,
         );
         worker.status.capture = true;
+        worker.status.playback = true;
         worker.voice_targets = true;
         let mut encoder = Encoder::voice().unwrap();
         input.transfer(&[0.2; FRAME_SAMPLES * MAX_BATCH]);

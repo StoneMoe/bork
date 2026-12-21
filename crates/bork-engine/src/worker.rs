@@ -544,6 +544,7 @@ impl Worker {
                 local.muted = muted
                     || self.snapshot.settings.suspended
                     || !self.snapshot.settings.allow_capture
+                    || (self.snapshot.audio.running && !self.snapshot.audio.capture)
             }
             Command::SetPlaybackMuted(muted) => local.playback_muted = muted,
             _ => unreachable!(),
