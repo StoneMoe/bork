@@ -129,11 +129,13 @@ pub(crate) fn audio_changed(old: &AudioStatus, current: &AudioStatus) {
     let failed = current.error.is_some();
     if old.running != current.running
         || old.capture != current.capture
+        || old.playback != current.playback
         || old.error.is_some() != failed
     {
         tracing::info!(
             running = current.running,
             capture = current.capture,
+            playback = current.playback,
             failed,
             "音频设备状态"
         );

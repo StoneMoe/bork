@@ -48,6 +48,7 @@ data class Recent(val id: String, val name: String)
 data class Audio(
     val running: Boolean,
     val capture: Boolean,
+    val playback: Boolean,
     val speaking: Boolean,
     val level: Int,
     val clipped: Boolean,

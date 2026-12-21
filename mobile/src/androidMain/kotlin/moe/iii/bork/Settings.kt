@@ -169,8 +169,9 @@ private fun Diagnostics(model: Model) = with(model.state) {
             })
             Text(t("音频设备", "Audio devices"), style = MaterialTheme.typography.titleMedium)
             Text(when {
-                audio.capture -> t("已启动采集和播放", "Capture and playback active")
-                audio.running -> t("仅播放", "Playback only")
+                audio.capture && audio.playback -> t("已启动采集和播放", "Capture and playback active")
+                audio.capture -> t("仅采集", "Capture only")
+                audio.playback -> t("仅播放", "Playback only")
                 else -> t("未启动", "Inactive")
             })
             issue?.let { Text(message(it), color = MaterialTheme.colorScheme.error) }

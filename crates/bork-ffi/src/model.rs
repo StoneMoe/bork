@@ -26,7 +26,7 @@ pub(super) fn snapshot(state: &Snapshot) -> String {
         "recent":recent,
         "room":room,
         "audio":{
-            "running":audio.running,"capture":audio.capture,"speaking":audio.speaking,
+            "running":audio.running,"capture":audio.capture,"playback":audio.playback,"speaking":audio.speaking,
             "level":audio.capture_level,"clipped":audio.clipped,
             "echo":settings.echo,"noise":settings.noise,"normalize":settings.normalize,
             "inputGain":settings.capture_gain,"outputGain":settings.playback_gain,
