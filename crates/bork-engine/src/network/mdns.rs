@@ -21,6 +21,8 @@ pub(super) async fn discover(
     events: &Events,
 ) -> Result<(), mdns_sd::Error> {
     let daemon = Daemon(ServiceDaemon::new()?);
+    // Bork 在监听地址变化时重建发布和浏览，无需守护线程重复枚举网卡。
+    daemon.0.set_ip_check_interval(0)?;
     let name = format!("bork-{id}");
     let host = format!("{name}.local.");
     let room = data_encoding::HEXLOWER.encode(&tag);

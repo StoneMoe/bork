@@ -26,7 +26,7 @@ type Events = mpsc::Sender<Event>;
 enum Event {
     Hint(Hint),
     Binding(SocketAddr, stun::Attempt),
-    Interfaces(Vec<SocketAddr>),
+    Interfaces(BTreeMap<SocketAddr, String>),
     Mapped(Option<SocketAddr>),
     Gateway(portmapper::ProbeOutput),
     Tracker(String, SocketAddr, Option<Vec<SocketAddr>>),
@@ -54,7 +54,7 @@ pub enum Stage {
 
 pub(crate) struct Network {
     pub endpoint: Endpoint,
-    local: Vec<SocketAddr>,
+    local: BTreeMap<SocketAddr, String>,
     stun: stun::Bindings,
     stun_servers: Vec<String>,
     mapping: Option<SocketAddr>,
@@ -75,28 +75,40 @@ pub(crate) struct Network {
     gateway_network: Option<watch::Sender<Vec<SocketAddr>>>,
 }
 
-fn local_addresses(bound: SocketAddr) -> io::Result<Vec<SocketAddr>> {
+fn local_addresses(
+    bound: SocketAddr,
+    interfaces: Vec<if_addrs::Interface>,
+) -> BTreeMap<SocketAddr, String> {
     if !bound.ip().is_unspecified() {
-        return Ok(vec![bound]);
+        if bound.ip().is_loopback() || cfg!(target_vendor = "apple") {
+            return BTreeMap::from([(bound, String::new())]);
+        }
+        // 指定地址消失时停止发布，恢复后重新加入多播组。
+        return interfaces
+            .into_iter()
+            .filter(|interface| interface.ip().to_canonical() == bound.ip().to_canonical())
+            .map(|interface| (bound, interface.name))
+            .collect();
     }
-    let mut ips: Vec<_> = if_addrs::get_if_addrs()?
-        .iter()
-        .map(|interface| interface.ip().to_canonical())
-        .filter(|ip| ip.is_ipv4() || bound.is_ipv6())
-        .map(|ip| SocketAddr::new(ip, bound.port()))
-        .collect();
-    ips.sort_unstable();
-    ips.dedup();
-    Ok(ips)
+    interfaces
+        .into_iter()
+        .filter_map(|interface| {
+            let ip = interface.ip().to_canonical();
+            (ip.is_ipv4() || bound.is_ipv6())
+                .then(|| (SocketAddr::new(ip, bound.port()), interface.name))
+        })
+        .collect()
 }
 
 async fn watch_interfaces(bound: SocketAddr, tx: Events) {
-    if !bound.ip().is_unspecified() {
+    if cfg!(target_vendor = "apple") && !bound.ip().is_unspecified() {
         return;
     }
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        if let Ok(Ok(addrs)) = tokio::task::spawn_blocking(move || local_addresses(bound)).await
+        let scan =
+            move || if_addrs::get_if_addrs().map(|interfaces| local_addresses(bound, interfaces));
+        if let Ok(Ok(addrs)) = tokio::task::spawn_blocking(scan).await
             && tx.send(Event::Interfaces(addrs)).await.is_err()
         {
             break;
@@ -130,10 +142,15 @@ impl Network {
         let addr = endpoint.addr;
         let (tx, rx) = mpsc::channel(256);
         let local_only = addr.ip().is_loopback();
+        let interfaces = if local_only {
+            Vec::new()
+        } else {
+            if_addrs::get_if_addrs().unwrap_or_default()
+        };
         let check_stun = !local_only && !config.stun_servers.is_empty();
         let mut network = Self {
             endpoint,
-            local: local_addresses(addr).unwrap_or_default(),
+            local: local_addresses(addr, interfaces),
             stun: Default::default(),
             stun_servers: config.stun_servers.clone(),
             mapping: None,
@@ -179,7 +196,7 @@ impl Network {
         }
         let ips: Vec<_> = self
             .local
-            .iter()
+            .keys()
             .map(SocketAddr::ip)
             .filter(|ip| !ip.is_loopback())
             .collect();
@@ -225,7 +242,7 @@ impl Network {
 
     fn lan_ipv4(&self) -> Vec<SocketAddr> {
         self.local
-            .iter()
+            .keys()
             .copied()
             .filter(|a| a.is_ipv4() && !a.ip().is_loopback())
             .collect()
@@ -235,7 +252,7 @@ impl Network {
         self.mapping
             .into_iter()
             .chain(self.stun.mapped.values().map(|(addr, _)| *addr))
-            .chain(self.local.iter().copied())
+            .chain(self.local.keys().copied())
             .collect()
     }
 
