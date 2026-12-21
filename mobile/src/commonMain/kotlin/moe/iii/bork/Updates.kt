@@ -34,7 +34,10 @@ internal open class AppUpdater(
         protected set
     private var progress: Job? = null
 
-    open fun resume() = command("resume")
+    open fun resume() {
+        if (progress?.isActive != true) command("state")
+    }
+
     fun check() = command("check")
 
     protected fun command(action: String) {

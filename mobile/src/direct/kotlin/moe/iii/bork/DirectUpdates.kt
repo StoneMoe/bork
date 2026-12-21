@@ -32,7 +32,7 @@ private class DirectUpdates private constructor(
         fun create(app: BorkApplication, scope: CoroutineScope): DirectUpdates? {
             val dir = app.cacheDir.absolutePath
             val read = { action: String -> updateState(dir, action) }
-            return DirectUpdates(app, scope, read("resume") ?: return null, read)
+            return DirectUpdates(app, scope, read("state") ?: return null, read)
         }
     }
 
@@ -46,7 +46,7 @@ private class DirectUpdates private constructor(
 
     override fun resume() {
         canInstall = app.packageManager.canRequestPackageInstalls()
-        if (apk == null && !installing) command("resume")
+        if (apk == null && !installing) super.resume()
     }
 
     override fun download() = command("download")

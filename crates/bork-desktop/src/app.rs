@@ -131,7 +131,6 @@ impl App {
         self.preview_transfers();
         let focused = ctx.input(|i| i.focused);
         if focused && !self.focused {
-            self.updates.check_if_due();
             self.execute(Command::SystemLanguage(bork_engine::system_language()));
         }
         self.focused = focused;

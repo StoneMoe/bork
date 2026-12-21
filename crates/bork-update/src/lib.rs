@@ -11,7 +11,6 @@ use std::fs::File;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -35,7 +34,6 @@ pub struct State {
 
 struct Status {
     phase: Phase,
-    checked: Option<Instant>,
     release: Option<Release>,
     received: u64,
     file: Option<File>,
@@ -73,7 +71,6 @@ impl Updater {
             wake: Box::new(wake),
             status: Mutex::new(Status {
                 phase: Phase::Current,
-                checked: None,
                 release: None,
                 file: None,
                 received: 0,
@@ -97,23 +94,6 @@ impl Updater {
         }
     }
 
-    pub fn check_if_due(&self) {
-        let due = {
-            let status = self.0.status.lock().unwrap();
-            let interval = if status.phase == Phase::CheckFailed {
-                1800
-            } else {
-                6 * 3600
-            };
-            status
-                .checked
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(interval))
-        };
-        if due {
-            self.check();
-        }
-    }
-
     pub fn check(&self) {
         let previous = {
             let mut status = self.0.status.lock().unwrap();
@@ -125,7 +105,6 @@ impl Updater {
             }
             status.phase = Phase::Checking;
             status.received = 0;
-            status.checked = Some(Instant::now());
             status.release.as_ref().and_then(|r| stable(&r.version))
         };
         self.run(Phase::CheckFailed, move |shared| {

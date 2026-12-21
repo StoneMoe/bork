@@ -37,7 +37,6 @@ fn mobile_updater(cache_dir: String) -> Option<Updater> {
 pub fn update_state(cache_dir: String, action: String) -> Option<String> {
     let updater = UPDATER.get_or_init(|| mobile_updater(cache_dir)).as_ref()?;
     match action.as_str() {
-        "resume" => updater.check_if_due(),
         "check" => updater.check(),
         "download" => updater.download(),
         _ => {}

@@ -43,14 +43,6 @@ impl Updates {
         updates
     }
 
-    pub fn check_if_due(&self) {
-        if self.preparing.is_none()
-            && let Some((updater, _)) = &self.live
-        {
-            updater.check_if_due();
-        }
-    }
-
     fn state(&mut self) -> Option<State> {
         if self.preparing.is_some() {
             return None;

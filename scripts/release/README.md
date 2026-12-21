@@ -71,7 +71,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 
 ## 安装与交付
 
-支持应用内更新的桌面和 Android 直装正式版以及 iOS 侧载正式版在启动时优先从 [GitHub Releases](https://github.com/StoneMoe/bork/releases/latest/download/bork-update.json) 读取签名清单。检查失败时自动查询备用来源。窗口重新获得焦点或应用回到前台时，距上次检查满 6 小时再检查。上次检查失败时，间隔缩短为 30 分钟。直装版下载时固定版本标签，下载过慢或失败时自动换源。主页部署会在安装包同步完成后同步签名清单。客户端中间构建产物默认保留七天。
+支持应用内更新的桌面和 Android 直装正式版以及 iOS 侧载正式版在启动时优先从 [GitHub Releases](https://github.com/StoneMoe/bork/releases/latest/download/bork-update.json) 读取签名清单。检查失败时自动查询备用来源。启动后只在用户手动检查时重新查询。窗口重新获得焦点或应用回到前台时保留已有更新状态。直装版下载时固定版本标签，下载过慢或失败时自动换源。主页部署会在安装包同步完成后同步签名清单。客户端中间构建产物默认保留七天。
 
 | 渠道 | 交付与安装 |
 | --- | --- |
