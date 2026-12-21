@@ -2,6 +2,8 @@
 
 mod api;
 mod audio;
+mod av1;
+pub use av1::av1_config;
 mod config;
 mod diagnostics;
 mod files;

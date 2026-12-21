@@ -1,31 +1,81 @@
+#[cfg(target_os = "linux")]
+use super::linux::Hardware;
+#[cfg(target_os = "macos")]
+use super::macos::Hardware;
 use super::{Crop, Frame, gpu::Target};
 use bork_engine::{VideoChunk, VideoFormat};
 use openh264::formats::YUVSource;
 
+enum Backend {
+    Pending,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    WaitingForKey,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Hardware(Hardware),
+    Software(openh264::decoder::Decoder),
+}
+
 pub(super) struct Decoder {
-    decoder: openh264::decoder::Decoder,
+    backend: Backend,
     format: VideoFormat,
 }
 
 impl Decoder {
     pub(super) fn codecs(_format: VideoFormat, _target: &Target) -> (bool, bool) {
+        #[cfg(target_os = "linux")]
+        return Hardware::codecs(_format);
+        #[cfg(target_os = "macos")]
+        return Hardware::codecs();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         (false, false)
     }
 
     pub fn open(format: VideoFormat, _target: Option<&Target>) -> Result<Self, openh264::Error> {
         Ok(Self {
-            decoder: openh264::decoder::Decoder::new()?,
+            backend: Backend::Pending,
             format,
         })
     }
 
     pub fn decode(&mut self, chunk: &VideoChunk, output: &mut Frame) -> Result<bool, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if matches!(self.backend, Backend::Pending)
+                && let Some(hw) = Hardware::open(self.format, chunk)
+            {
+                self.backend = Backend::Hardware(hw);
+            }
+            if let Backend::Hardware(hw) = &mut self.backend {
+                match hw.decode(chunk, &mut output.pixels) {
+                    Ok(ready) => return Ok(ready),
+                    Err(()) if !self.format.profile.is_h264() => {
+                        return Err("共享硬解未能交付画面".into());
+                    }
+                    Err(()) => {
+                        tracing::warn!("硬解未能交付画面，从关键帧改用 OpenH264");
+                        self.backend = Backend::WaitingForKey;
+                    }
+                }
+            }
+        }
+        if !matches!(self.backend, Backend::Software(_)) {
+            if !self.format.profile.is_h264() {
+                return Err("当前格式的硬件解码器不可用".into());
+            }
+            if !chunk.meta.key {
+                return Ok(false);
+            }
+            self.use_software()?;
+        }
+        self.decode_software(chunk, output)
+    }
+
+    fn decode_software(&mut self, chunk: &VideoChunk, output: &mut Frame) -> Result<bool, String> {
+        let Backend::Software(decoder) = &mut self.backend else {
+            unreachable!()
+        };
         let buffer = &mut output.pixels;
-        let Some(frame) = self
-            .decoder
-            .decode(&chunk.data)
-            .map_err(|e| e.to_string())?
-        else {
+        let Some(frame) = decoder.decode(&chunk.data).map_err(|e| e.to_string())? else {
             return Ok(false);
         };
         if frame.dimensions() != (self.format.width.into(), self.format.height.into()) {
@@ -54,5 +104,12 @@ impl Decoder {
             }
         }
         Ok(true)
+    }
+
+    fn use_software(&mut self) -> Result<(), String> {
+        self.backend =
+            Backend::Software(openh264::decoder::Decoder::new().map_err(|e| e.to_string())?);
+        tracing::info!("使用 OpenH264 软件解码");
+        Ok(())
     }
 }

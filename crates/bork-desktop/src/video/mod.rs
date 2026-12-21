@@ -3,6 +3,10 @@ mod capture_test;
 #[cfg(all(windows, any(test, feature = "screenshots")))]
 pub(crate) mod fixture;
 mod gpu;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod player;
 pub use player::Player;
 #[cfg(not(windows))]
