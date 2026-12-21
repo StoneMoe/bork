@@ -89,39 +89,48 @@ fn window_through_udp() {
     let format = preview.screen.format;
     let (width, height) = (preview.chunk.meta.width, preview.chunk.meta.height);
     let target = TestTarget::new(&device, &queue, width as u32, height as u32);
-    let mut decoder = Decoder::open(format).unwrap();
-    let mut pixels = vec![];
+    let mut decoder = Decoder::open(format, Some(&target.output)).unwrap();
+    let mut frame = super::Frame::default();
     let mut bytes = 0;
     let mut frames = 0;
+    let mut marker = false;
     let mut first = None;
+    let mut last = (0, 0);
     let start = Instant::now();
     while frames < 60 && start.elapsed() < Duration::from_secs(9) {
         let packet = remote.recv_timeout(Duration::from_secs(4)).unwrap();
         bytes += packet.chunk.data.len();
-        first.get_or_insert_with(Instant::now);
-        if decoder.decode(&packet.chunk, &mut pixels).unwrap() {
-            target.render(&device, &pixels);
+        last = (packet.unit, packet.chunk.meta.timestamp);
+        first.get_or_insert_with(|| (Instant::now(), last));
+        if decoder.decode(&packet.chunk, &mut frame).unwrap() {
+            draw(&target, &frame);
             frames += 1;
+            if frames >= 58 && !marker {
+                marker = has_marker(&target);
+            }
         }
     }
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let (received, (unit, timestamp)) = first.unwrap();
     eprintln!(
-        "WGC → H.264 → UDP → MF → wgpu {width}×{height}: {frames} 帧，压缩 {bytes} B，解码后每帧 {} B，首包起 {:?}",
-        pixels.len(),
-        first.unwrap().elapsed()
+        "WGC → H.264 → UDP → MF → wgpu {width}×{height}: {frames} 帧，压缩 {bytes} B，CPU 像素每帧 {} B，序号 {unit} 到 {}，采集跨度 {:?}，首包起 {:?}",
+        frame.pixels.len(),
+        last.0,
+        Duration::from_micros(last.1 - timestamp),
+        received.elapsed()
     );
     assert_eq!((width, height), (1920, 1080));
     assert_eq!(frames, 60);
-    // 在中间行查找移动的黄色色块。UV 必须来自同一帧的色度平面，跳过底部填充行。
-    let w = usize::from(width);
-    let h = usize::from(height);
-    let y = h / 2;
-    let row = &pixels[y * w..(y + 1) * w];
-    let x = row.iter().position(|v| *v > 165).unwrap() + 64;
-    let uv = &pixels[w * h + y / 2 * w..];
-    // 深蓝背景按 BT.709 有限范围换算后 Y 约为 59。亮度过低也应使测试失败。
-    assert!((48..=70).contains(&row[16]) && uv[16] > 140 && uv[17] < 135);
-    assert!(row[x] > 165 && uv[x & !1] < 80 && uv[x | 1] > 140);
+    if device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+    {
+        assert!(
+            frame.surface.is_some() && frame.pixels.is_empty(),
+            "没有使用显存内播放路径"
+        );
+    }
+    assert!(marker, "没有看到测试窗口中的黄色色块");
     drop(remote);
     let again = reader(&a, &b);
     assert!(
@@ -134,4 +143,29 @@ fn window_through_udp() {
     );
     a.execute(Command::StopScreen).unwrap();
     wait(&b, |r| r.members.iter().all(|p| p.screen.is_none()));
+}
+
+fn draw(target: &TestTarget, frame: &super::Frame) {
+    if let Some(surface) = &frame.surface {
+        target.draw(&target.output.device, surface);
+    } else {
+        target.render(&target.output.device, &frame.pixels);
+    }
+}
+
+fn has_marker(target: &TestTarget) -> bool {
+    // GDI 先画深蓝背景再画黄色色块。偶尔会采到两次绘制之间的画面，允许在后续帧中检查色块。
+    let rgba = target.read(&target.output.device);
+    let w = 1920;
+    let y = 1080 / 2;
+    let row = &rgba[y * w * 4..(y + 1) * w * 4];
+    let bg = &row[64..67];
+    assert!(
+        bg[0] < 55 && (25..=75).contains(&bg[1]) && bg[2] > 90,
+        "{bg:?}"
+    );
+    row.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] > 200 && p[1] > 155 && p[2] < 60)
 }

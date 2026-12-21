@@ -111,6 +111,7 @@ fn configure_graphics(config: &mut eframe::WgpuConfiguration) {
         if adapter.get_info().backend == wgpu::Backend::Dx12 {
             // DX12 按上限预分配描述符堆。字体、缩略图和视频只用到默认百万个槽位中的一小部分。
             device.required_limits.max_non_sampler_bindings = 8192;
+            device.required_features |= adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12;
         }
         device
     });

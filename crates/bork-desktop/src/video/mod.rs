@@ -14,6 +14,12 @@ mod windows;
 #[cfg(windows)]
 use windows::Decoder;
 
+#[derive(Default)]
+struct Frame {
+    surface: Option<std::sync::Arc<gpu::Surface>>, // 有共享纹理时无需上传像素。
+    pixels: Vec<u8>,
+}
+
 struct Crop {
     left: usize,
     top: usize,
@@ -51,6 +57,11 @@ mod tests {
             adapter.get_info().name
         );
         let desc = wgpu::DeviceDescriptor {
+            required_features: if adapter.get_info().backend == wgpu::Backend::Dx12 {
+                adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: wgpu::Limits::downlevel_webgl2_defaults()
                 .using_resolution(adapter.limits()),
             ..Default::default()
@@ -66,9 +77,9 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        decode_fixture(Decoder::open(format).unwrap());
+        decode_fixture(Decoder::open(format, None).unwrap());
         #[cfg(windows)]
-        decode_fixture(Decoder::create(format, false).unwrap());
+        decode_fixture(Decoder::create(format, windows::Mode::Software).unwrap());
     }
 
     fn decode_fixture(mut decoder: Decoder) {
@@ -83,7 +94,7 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         indexes.push(file.len());
-        let mut pixels = vec![];
+        let mut frame = Frame::default();
         let start = Instant::now();
         let mut count = 0;
         for (i, w) in indexes.windows(2).enumerate() {
@@ -97,9 +108,9 @@ mod tests {
                 },
                 data: file[w[0]..w[1]].to_vec().into(),
             };
-            if decoder.decode(&packet, &mut pixels).unwrap() {
-                assert_eq!(pixels.len(), 1920 * 1080 * 3 / 2);
-                target.render(&device, &pixels);
+            if decoder.decode(&packet, &mut frame).unwrap() {
+                assert_eq!(frame.pixels.len(), 1920 * 1080 * 3 / 2);
+                target.render(&device, &frame.pixels);
                 count += 1;
             }
         }
@@ -110,6 +121,7 @@ mod tests {
             start.elapsed()
         );
         assert!(count >= 58);
+        let pixels = frame.pixels;
         assert!(pixels.iter().any(|v| *v > 200) && pixels.iter().any(|v| *v < 50));
     }
 }

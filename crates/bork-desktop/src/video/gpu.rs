@@ -3,6 +3,24 @@ use eframe::{
     egui_wgpu::{self, RenderState},
     wgpu::*,
 };
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct Target {
+    pub device: Device,
+    pub queue: Queue,
+    pub format: TextureFormat,
+}
+
+impl From<&RenderState> for Target {
+    fn from(render: &RenderState) -> Self {
+        Self {
+            device: render.device.clone(),
+            queue: render.queue.clone(),
+            format: render.target_format,
+        }
+    }
+}
 
 fn plane(device: &Device, width: u32, height: u32, format: TextureFormat) -> Texture {
     device.create_texture(&TextureDescriptor {
@@ -22,21 +40,19 @@ fn plane(device: &Device, width: u32, height: u32, format: TextureFormat) -> Tex
 }
 
 pub struct Surface {
-    draw: Draw,
+    pipeline: RenderPipeline,
+    bindings: BindGroup,
     queue: Queue,
     luma: Texture,
-    chroma: Texture,
+    chroma: Option<Texture>, // 从内存上传时色度有独立纹理。硬解纹理的两个平面共用同一个资源。
     view: Buffer,
     srgb: bool,
 }
 
-#[derive(Clone)]
-struct Draw {
-    pipeline: RenderPipeline,
-    bindings: BindGroup,
-}
+// egui 提交绘制前持有画面，解码线程不能提前重用它。
+struct Draw(Arc<Surface>);
 
-impl Draw {
+impl Surface {
     fn render(&self, pass: &mut RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
@@ -51,16 +67,19 @@ impl egui_wgpu::CallbackTrait for Draw {
         pass: &mut RenderPass<'static>,
         _: &egui_wgpu::CallbackResources,
     ) {
-        self.render(pass);
+        self.0.render(pass);
     }
 }
 
 impl Surface {
-    pub fn new(render: &RenderState, w: u32, h: u32) -> Self {
-        Self::create(&render.device, &render.queue, render.target_format, w, h)
+    pub(super) fn new(target: &Target, w: u32, h: u32) -> Self {
+        let luma = plane(&target.device, w, h, TextureFormat::R8Unorm);
+        let chroma = plane(&target.device, w / 2, h / 2, TextureFormat::Rg8Unorm);
+        Self::bind(target, luma, Some(chroma))
     }
 
-    fn create(device: &Device, queue: &Queue, target: TextureFormat, w: u32, h: u32) -> Self {
+    pub(super) fn bind(target: &Target, luma: Texture, chroma: Option<Texture>) -> Self {
+        let device = &target.device;
         let shader = device.create_shader_module(include_wgsl!("nv12.wgsl"));
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("NV12 BT.709"),
@@ -79,7 +98,7 @@ impl Surface {
                 entry_point: Some("convert"),
                 compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState {
-                    format: target,
+                    format: target.format,
                     blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: ColorWrites::ALL,
                 })],
@@ -87,8 +106,25 @@ impl Surface {
             multiview_mask: None,
             cache: None,
         });
-        let luma = plane(device, w, h, TextureFormat::R8Unorm);
-        let chroma = plane(device, w / 2, h / 2, TextureFormat::Rg8Unorm);
+        let (y, uv) = match &chroma {
+            Some(uv) => (
+                luma.create_view(&Default::default()),
+                uv.create_view(&Default::default()),
+            ),
+            None => {
+                let view = |aspect, format| {
+                    luma.create_view(&TextureViewDescriptor {
+                        aspect,
+                        format: Some(format),
+                        ..Default::default()
+                    })
+                };
+                (
+                    view(TextureAspect::Plane0, TextureFormat::R8Unorm),
+                    view(TextureAspect::Plane1, TextureFormat::Rg8Unorm),
+                )
+            }
+        };
         let sampler = device.create_sampler(&SamplerDescriptor {
             min_filter: FilterMode::Linear,
             mag_filter: FilterMode::Linear,
@@ -106,13 +142,11 @@ impl Surface {
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: BindingResource::TextureView(&luma.create_view(&Default::default())),
+                    resource: BindingResource::TextureView(&y),
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::TextureView(
-                        &chroma.create_view(&Default::default()),
-                    ),
+                    resource: BindingResource::TextureView(&uv),
                 },
                 BindGroupEntry {
                     binding: 2,
@@ -125,19 +159,25 @@ impl Surface {
             ],
         });
         Self {
-            draw: Draw { pipeline, bindings },
-            queue: queue.clone(),
+            pipeline,
+            bindings,
+            queue: target.queue.clone(),
             luma,
             chroma,
             view,
-            srgb: target.is_srgb(),
+            srgb: target.format.is_srgb(),
         }
+    }
+
+    pub fn accepts_upload(&self, w: u32, h: u32) -> bool {
+        self.chroma.is_some() && self.size() == (w, h)
     }
 
     pub fn update(&self, nv12: &[u8]) {
         let size = self.luma.size();
         let (y, uv) = nv12.split_at((size.width * size.height) as usize);
-        for (target, data) in [(&self.luma, y), (&self.chroma, uv)] {
+        let chroma = self.chroma.as_ref().expect("仅分平面纹理需要上传");
+        for (target, data) in [(&self.luma, y), (chroma, uv)] {
             self.queue.write_texture(
                 target.as_image_copy(),
                 data,
@@ -161,7 +201,7 @@ impl Surface {
             .write_buffer(&self.view, 0, values.as_flattened());
     }
 
-    pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, radius: u8) {
+    pub fn paint(self: &Arc<Self>, ui: &egui::Ui, rect: egui::Rect, radius: u8) {
         let (w, h) = self.size();
         let size = egui::vec2(w as f32, h as f32);
         let scale = (rect.width() / size.x).min(rect.height() / size.y);
@@ -171,7 +211,7 @@ impl Surface {
         // 与 egui 共用一次渲染提交，省去每帧的全尺寸 RGBA 中间纹理。
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             area,
-            self.draw.clone(),
+            Draw(self.clone()),
         ));
     }
 }
@@ -179,7 +219,8 @@ impl Surface {
 // 离屏验证复用应用的着色器和绘制命令。正式界面直接使用 egui 的颜色附件。
 #[cfg(test)]
 pub(super) struct TestTarget {
-    surface: Surface,
+    pub output: Target,
+    upload: std::cell::OnceCell<Surface>,
     rgb: TextureView,
 }
 
@@ -187,12 +228,19 @@ pub(super) struct TestTarget {
 impl TestTarget {
     pub fn new(device: &Device, queue: &Queue, w: u32, h: u32) -> Self {
         let format = TextureFormat::Rgba8Unorm;
-        let surface = Surface::create(device, queue, format, w, h);
-        surface.viewport(egui::vec2(w as f32, h as f32), 0.0);
+        let output = Target {
+            device: device.clone(),
+            queue: queue.clone(),
+            format,
+        };
         let rgb = device
             .create_texture(&TextureDescriptor {
                 label: Some("Bork test video"),
-                size: surface.luma.size(),
+                size: Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -201,11 +249,25 @@ impl TestTarget {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        Self { surface, rgb }
+        Self {
+            output,
+            upload: Default::default(),
+            rgb,
+        }
     }
 
     pub fn render(&self, device: &Device, nv12: &[u8]) {
-        self.surface.update(nv12);
+        let size = self.rgb.texture().size();
+        let surface = self
+            .upload
+            .get_or_init(|| Surface::new(&self.output, size.width, size.height));
+        surface.update(nv12);
+        self.draw(device, surface);
+    }
+
+    pub fn draw(&self, device: &Device, surface: &Surface) {
+        let (w, h) = surface.size();
+        surface.viewport(egui::vec2(w as f32, h as f32), 0.0);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -221,9 +283,39 @@ impl TestTarget {
                 })],
                 ..Default::default()
             });
-            self.surface.draw.render(&mut pass);
+            surface.render(&mut pass);
         }
-        self.surface.queue.submit([encoder.finish()]);
+        surface.queue.submit([encoder.finish()]);
+    }
+
+    pub fn read(&self, device: &Device) -> Vec<u8> {
+        let size = self.rgb.texture().size();
+        let read = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: u64::from(size.width * size.height * 4),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut cmd = device.create_command_encoder(&Default::default());
+        cmd.copy_texture_to_buffer(
+            self.rgb.texture().as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &read,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width * 4),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.output.queue.submit([cmd.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.slice(..)
+            .map_async(MapMode::Read, move |done| tx.send(done).unwrap());
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        read.slice(..).get_mapped_range().unwrap().to_vec()
     }
 }
 
@@ -257,36 +349,7 @@ fn nv12_orientation_and_levels() {
     }
     let target = TestTarget::new(&device, &queue, 64, 8);
     target.render(&device, &nv12);
-    let read = device.create_buffer(&BufferDescriptor {
-        label: None,
-        size: 2048,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut cmd = device.create_command_encoder(&Default::default());
-    cmd.copy_texture_to_buffer(
-        target.rgb.texture().as_image_copy(),
-        TexelCopyBufferInfo {
-            buffer: &read,
-            layout: TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: None,
-            },
-        },
-        Extent3d {
-            width: 64,
-            height: 8,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([cmd.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    read.slice(..)
-        .map_async(MapMode::Read, move |done| tx.send(done).unwrap());
-    device.poll(PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap().unwrap();
-    let data = read.slice(..).get_mapped_range().unwrap();
+    let data = target.read(&device);
     for (x, y, expected) in [
         (16, 1, [0, 0, 0]),
         (48, 1, [255, 255, 255]),

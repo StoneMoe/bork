@@ -55,6 +55,14 @@ impl RoomUi {
         if self.selected == selected {
             return;
         }
+        // 同一分享者换编码或分辨率时，原阅读端会跟随新流。保留它和已经通告的解码能力。
+        if let (Some((old, _)), Some((owner, _))) = (self.selected, selected)
+            && old == owner
+            && self.player.is_some()
+        {
+            self.selected = selected;
+            return;
+        }
         self.select(engine, room.id, selected, ctx);
     }
 
@@ -72,7 +80,7 @@ impl RoomUi {
         if let Some((owner, _)) = selected
             && let Ok(reader) = engine.watch_video(owner)
         {
-            self.player = Player::new(reader, ctx.clone()).ok();
+            self.player = Some(Player::new(reader, ctx.clone()));
         }
     }
 }

@@ -1,4 +1,4 @@
-use super::Crop;
+use super::{Crop, Frame, gpu::Target};
 use bork_engine::{VideoChunk, VideoFormat};
 use openh264::formats::YUVSource;
 
@@ -8,14 +8,15 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub fn open(format: VideoFormat) -> Result<Self, openh264::Error> {
+    pub fn open(format: VideoFormat, _target: Option<&Target>) -> Result<Self, openh264::Error> {
         Ok(Self {
             decoder: openh264::decoder::Decoder::new()?,
             format,
         })
     }
 
-    pub fn decode(&mut self, chunk: &VideoChunk, buffer: &mut Vec<u8>) -> Result<bool, String> {
+    pub fn decode(&mut self, chunk: &VideoChunk, output: &mut Frame) -> Result<bool, String> {
+        let buffer = &mut output.pixels;
         let Some(frame) = self
             .decoder
             .decode(&chunk.data)

@@ -1,4 +1,7 @@
-use super::{Decoder, gpu::Surface};
+use super::{
+    Decoder, Frame,
+    gpu::{Surface, Target},
+};
 use bork_engine::{EncodedVideo, VideoReader};
 use eframe::{egui, egui_wgpu::RenderState};
 use std::{
@@ -10,52 +13,71 @@ use std::{
 #[derive(Default)]
 struct Picture {
     size: (u32, u32),
-    pixels: Vec<u8>,
+    data: Frame,
     ready: bool,
     failed: bool,
 }
 
 pub struct Player {
+    pending: Option<(VideoReader, egui::Context)>, // 第一次绘制时才能取得窗口实际使用的渲染设备。
     latest: Arc<Mutex<Picture>>,
     staging: Picture,
-    surface: Option<Surface>,
+    surface: Option<Arc<Surface>>,
 }
 
 impl Player {
-    pub fn new(reader: VideoReader, ctx: egui::Context) -> std::io::Result<Self> {
-        let latest = Arc::new(Mutex::new(Picture::default()));
-        let output = Arc::downgrade(&latest);
-        thread::Builder::new()
-            .name("bork-decoder".into())
-            .spawn(move || run(reader, output, ctx))?;
-        Ok(Self {
-            latest,
+    pub fn new(reader: VideoReader, ctx: egui::Context) -> Self {
+        Self {
+            pending: Some((reader, ctx)),
+            latest: Arc::default(),
             staging: Picture::default(),
             surface: None,
-        })
+        }
     }
 
-    pub fn update(&mut self, render: &RenderState) -> Result<Option<&Surface>, ()> {
+    pub fn update(&mut self, render: &RenderState) -> Result<Option<&Arc<Surface>>, ()> {
+        if let Some((reader, ctx)) = self.pending.take() {
+            let output = Arc::downgrade(&self.latest);
+            let target = render.into();
+            if thread::Builder::new()
+                .name("bork-decoder".into())
+                .spawn(move || run(reader, output, ctx, target))
+                .is_err()
+            {
+                self.latest.lock().unwrap().failed = true;
+            }
+        }
         {
             let mut latest = self.latest.lock().unwrap();
             if latest.failed {
                 return Err(());
             }
-            if latest.ready {
-                std::mem::swap(&mut *latest, &mut self.staging);
+            if !latest.ready {
+                return Ok(self.surface.as_ref());
             }
+            std::mem::swap(&mut *latest, &mut self.staging);
         }
-        if self.staging.ready {
-            let (w, h) = self.staging.size;
-            if self.surface.as_ref().is_some_and(|s| s.size() != (w, h)) {
-                self.surface = None;
-            }
-            self.surface
-                .get_or_insert_with(|| Surface::new(render, w, h))
-                .update(&self.staging.pixels);
-            self.staging.ready = false;
+        self.staging.ready = false;
+        if let Some(surface) = self.staging.data.surface.take() {
+            self.surface = Some(surface);
+        } else {
+            self.upload(render);
         }
         Ok(self.surface.as_ref())
+    }
+
+    fn upload(&mut self, render: &RenderState) {
+        let (w, h) = self.staging.size;
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|s| !s.accepts_upload(w, h))
+        {
+            self.surface = None;
+        }
+        self.surface
+            .get_or_insert_with(|| Arc::new(Surface::new(&render.into(), w, h)))
+            .update(&self.staging.data.pixels);
     }
 }
 
@@ -66,20 +88,38 @@ struct Stream {
 }
 
 impl Stream {
-    fn decode(&mut self, packet: EncodedVideo, frame: &mut Picture) -> Result<bool, String> {
+    fn decode(
+        &mut self,
+        packet: EncodedVideo,
+        frame: &mut Picture,
+        target: &Target,
+    ) -> Result<bool, String> {
         let meta = packet.chunk.meta;
         if self.expected != Some((packet.screen.stream, packet.unit)) {
+            if self.decoder.is_some()
+                && self
+                    .expected
+                    .is_some_and(|(id, _)| id == packet.screen.stream)
+            {
+                tracing::debug!(
+                    unit = packet.unit,
+                    key = meta.key,
+                    "共享帧序号中断，重新同步"
+                );
+            }
             self.decoder = None;
         }
         if self.decoder.is_none() && meta.key {
-            self.decoder = Some(Decoder::open(packet.screen.format).map_err(|e| e.to_string())?);
+            tracing::info!(format = ?packet.screen.format, unit = packet.unit, "收到共享关键帧，启动解码");
+            self.decoder =
+                Some(Decoder::open(packet.screen.format, Some(target)).map_err(|e| e.to_string())?);
         }
         let Some(decoder) = &mut self.decoder else {
             return Ok(false);
         };
         self.expected = Some((packet.screen.stream, packet.unit.wrapping_add(1)));
         let ready = decoder
-            .decode(&packet.chunk, &mut frame.pixels)
+            .decode(&packet.chunk, &mut frame.data)
             .map_err(|e| e.to_string())?;
         frame.size = (meta.width.into(), meta.height.into());
         frame.failed = false;
@@ -88,7 +128,7 @@ impl Stream {
     }
 }
 
-fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context) {
+fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context, target: Target) {
     let mut stream = Stream::default();
     let mut picture = Picture::default();
     while output.strong_count() > 0 {
@@ -102,7 +142,7 @@ fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context) {
             stream = Stream::default();
             continue;
         }
-        match stream.decode(packet, &mut picture) {
+        match stream.decode(packet, &mut picture, &target) {
             Ok(false) => continue,
             Ok(true) => (),
             Err(error) => {

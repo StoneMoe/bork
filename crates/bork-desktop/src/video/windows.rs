@@ -1,15 +1,20 @@
 //! 低延迟 Media Foundation 解码。COM 对象的创建、使用和释放都在观看线程完成。
-use super::Crop;
-use bork_engine::{VideoChunk, VideoFormat};
+mod dx12;
+use super::{Crop, Frame, gpu::Target};
+use bork_engine::{Profile, VideoChunk, VideoFormat};
 use std::{mem::ManuallyDrop, ptr};
 use windows::{
     Win32::{
         Foundation::HMODULE,
-        Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*},
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
+            Direct3D11::*,
+            Dxgi::Common::DXGI_FORMAT_NV12,
+        },
         Media::MediaFoundation::*,
         System::Com::*,
     },
-    core::{Interface, Result},
+    core::{GUID, Interface, Result},
 };
 
 struct MediaFoundation;
@@ -34,6 +39,72 @@ impl Drop for MediaFoundation {
             CoUninitialize();
         }
     }
+}
+
+fn subtype(profile: Profile) -> GUID {
+    match profile {
+        Profile::Hevc => MFVideoFormat_HEVC,
+        Profile::Av1 => MFVideoFormat_AV1,
+        Profile::Baseline | Profile::Main => MFVideoFormat_H264,
+    }
+}
+
+fn transform(profile: Profile) -> Result<IMFTransform> {
+    if profile.is_h264() {
+        return unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) };
+    }
+    // 系统 HEVC 和 AV1 扩展通过同步解码器使用 DXVA。只枚举硬件 MFT 会漏掉这条路径。
+    let media = |guid| MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: guid,
+    };
+    let mut list = ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&media(subtype(profile))),
+            Some(&media(MFVideoFormat_NV12)),
+            &mut list,
+            &mut count,
+        )?;
+        if list.is_null() {
+            return Err(MF_E_TOPO_CODEC_NOT_FOUND.into());
+        }
+        let decoders = std::slice::from_raw_parts_mut(list, count as usize);
+        let result = decoders.iter().flatten().find_map(|candidate| {
+            let decoder = candidate.ActivateObject::<IMFTransform>().ok()?;
+            candidate.DetachObject().ok()?;
+            let attrs = decoder.GetAttributes().ok()?;
+            (attrs.GetUINT32(&MF_SA_D3D11_AWARE).ok()? != 0).then_some(decoder)
+        });
+        // MFTEnumEx 分别交付每个 COM 引用和存放它们的任务分配器数组。
+        ptr::drop_in_place(decoders);
+        CoTaskMemFree(Some(list.cast()));
+        result.ok_or_else(|| MF_E_TOPO_CODEC_NOT_FOUND.into())
+    }
+}
+
+fn require_hardware(device: &ID3D11Device, format: VideoFormat) -> Result<()> {
+    // 原生 D3D11 与 D3D11On12 支持的格式可能不同。即使能拿到共享纹理，
+    // 系统解码器也可能先在 CPU 解码再上传，必须用实际解码设备核对 DXVA 配置。
+    let profile = match format.profile {
+        Profile::Hevc => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+        Profile::Av1 => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+        Profile::Baseline | Profile::Main => return Ok(()),
+    };
+    let desc = D3D11_VIDEO_DECODER_DESC {
+        Guid: profile,
+        SampleWidth: format.width.into(),
+        SampleHeight: format.height.into(),
+        OutputFormat: DXGI_FORMAT_NV12,
+    };
+    let video = device.cast::<ID3D11VideoDevice>()?;
+    if unsafe { video.GetVideoDecoderConfigCount(&desc)? } == 0 {
+        return Err(MF_E_UNSUPPORTED_D3D_TYPE.into());
+    }
+    Ok(())
 }
 
 struct Layout {
@@ -132,8 +203,17 @@ impl Layout {
     }
 }
 
+pub(super) enum Mode<'a> {
+    Shared(&'a Target),
+    Hardware(Option<&'a Target>),
+    Software,
+}
+
 pub(super) struct Decoder {
     transform: IMFTransform,
+    shared: Option<dx12::Output>,
+    waiting_for_key: bool,
+    pending: u8, // 新格式解码器连续接收输入却没有返回画面的次数。
     layout: Layout,
     manager: Option<IMFDXGIDeviceManager>,
     format: VideoFormat,
@@ -141,13 +221,25 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    fn can_share(target: &Target) -> bool {
+        target
+            .device
+            .features()
+            .contains(eframe::wgpu::Features::TEXTURE_FORMAT_NV12)
+    }
+
     // Media Foundation 只有在设置 DXGI 管理器后才可用 D3D11 解码。设备由解码线程和系统工作线程共用。
-    fn accelerate(decoder: &IMFTransform) -> Result<IMFDXGIDeviceManager> {
+    fn hardware_device(target: Option<&Target>) -> Result<ID3D11Device> {
+        let adapter = target.map(dx12::adapter).transpose()?;
         unsafe {
             let mut device = None;
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter.as_ref(),
+                if adapter.is_some() {
+                    D3D_DRIVER_TYPE_UNKNOWN
+                } else {
+                    D3D_DRIVER_TYPE_HARDWARE
+                },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -156,8 +248,17 @@ impl Decoder {
                 None,
                 None,
             )?;
-            let device =
-                device.ok_or_else(|| windows::core::Error::from(MF_E_UNSUPPORTED_D3D_TYPE))?;
+            device.ok_or_else(|| MF_E_UNSUPPORTED_D3D_TYPE.into())
+        }
+    }
+
+    fn accelerate(
+        decoder: &IMFTransform,
+        device: &ID3D11Device,
+        format: VideoFormat,
+    ) -> Result<IMFDXGIDeviceManager> {
+        require_hardware(device, format)?;
+        unsafe {
             let threads = device.cast::<ID3D11Multithread>()?;
             let _ = threads.SetMultithreadProtected(true);
             let mut token = 0;
@@ -165,31 +266,67 @@ impl Decoder {
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager =
                 manager.ok_or_else(|| windows::core::Error::from(MF_E_UNSUPPORTED_D3D_TYPE))?;
-            manager.ResetDevice(&device, token)?;
+            manager.ResetDevice(device, token)?;
             decoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             Ok(manager)
         }
     }
 
-    pub fn open(format: VideoFormat) -> Result<Self> {
-        Self::create(format, true).or_else(|error| {
-            tracing::debug!(%error, "无法启用硬件解码，使用系统软件解码器");
-            Self::create(format, false)
+    pub fn open(format: VideoFormat, target: Option<&Target>) -> Result<Self> {
+        if let Some(target) = target.filter(|t| Self::can_share(t)) {
+            match Self::create(format, Mode::Shared(target)) {
+                Ok(decoder) => return Ok(decoder),
+                Err(error) => {
+                    tracing::debug!(hr = ?error.code(), profile = ?format.profile, "D3D11On12 不可用，尝试同一显卡的原生 D3D11 硬解")
+                }
+            }
+            match Self::create(format, Mode::Hardware(Some(target))) {
+                Ok(decoder) => return Ok(decoder),
+                Err(error) => {
+                    tracing::debug!(hr = ?error.code(), profile = ?format.profile, "渲染显卡硬解不可用，尝试默认 D3D11 设备")
+                }
+            }
+        }
+        Self::create(format, Mode::Hardware(None)).or_else(|error| {
+            if !format.profile.is_h264() {
+                return Err(error);
+            }
+            tracing::debug!(hr = ?error.code(), "无法启用硬件解码，使用系统 H.264 软件解码器");
+            Self::create(format, Mode::Software)
         })
     }
 
-    pub(super) fn create(format: VideoFormat, hardware: bool) -> Result<Self> {
+    pub(super) fn create(format: VideoFormat, mode: Mode<'_>) -> Result<Self> {
         let mf = MediaFoundation::open()?;
         unsafe {
-            let transform: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            let transform = transform(format.profile)?;
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
-            let manager = hardware.then(|| Self::accelerate(&transform)).transpose()?;
+            let (manager, shared, path) = match mode {
+                Mode::Shared(target) => {
+                    let (device, output) = dx12::Output::open(target)?;
+                    (
+                        Some(Self::accelerate(&transform, &device, format)?),
+                        Some(output),
+                        "D3D11On12",
+                    )
+                }
+                Mode::Hardware(target) => {
+                    let device = Self::hardware_device(target)?;
+                    let manager = Self::accelerate(&transform, &device, format)?;
+                    let output = target.and_then(|target| {
+                        dx12::Output::native(target, &device)
+                            .inspect_err(|e| tracing::debug!(hr = ?e.code(), "D3D11 与 DX12 无法同步，改用像素上传"))
+                            .ok()
+                    });
+                    (Some(manager), output, "D3D11")
+                }
+                Mode::Software => (None, None, "software"),
+            };
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &subtype(format.profile))?;
             input.SetUINT64(
                 &MF_MT_FRAME_SIZE,
                 (u64::from(format.width) << 32) | u64::from(format.height),
@@ -200,8 +337,17 @@ impl Decoder {
             let layout = Layout::select(&transform)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            tracing::info!(
+                profile = ?format.profile,
+                path,
+                shared = shared.is_some(),
+                "启用 Windows 共享解码器"
+            );
             Ok(Self {
                 transform,
+                shared,
+                waiting_for_key: false,
+                pending: 0,
                 layout,
                 manager,
                 format,
@@ -249,18 +395,38 @@ impl Decoder {
         }
     }
 
-    pub fn decode(&mut self, chunk: &VideoChunk, buffer: &mut Vec<u8>) -> Result<bool> {
+    pub fn decode(&mut self, chunk: &VideoChunk, frame: &mut Frame) -> Result<bool> {
         // 某些设备在读取首个 SPS 后才能确定是否支持这路 H.264。此时可用同一关键帧重试。
-        let result = self.decode_frame(chunk, buffer);
-        if result.is_err() && self.manager.is_some() && chunk.meta.key {
-            *self = Self::create(self.format, false)?;
-            return self.decode_frame(chunk, buffer);
+        frame.surface = None;
+        if self.waiting_for_key && !chunk.meta.key {
+            return Ok(false);
+        }
+        self.waiting_for_key = false;
+        let mut result = self.decode_frame(chunk, frame);
+        if let Err(error) = &result
+            && self.shared.is_some()
+            && chunk.meta.key
+        {
+            tracing::warn!(hr = ?error.code(), "共享纹理解码失败，尝试常规解码");
+            *self = Self::open(self.format, None)?;
+            result = self.decode_frame(chunk, frame);
+        }
+        if let Err(error) = &result
+            && self.manager.is_some()
+            && self.format.profile.is_h264()
+        {
+            tracing::warn!(hr = ?error.code(), "硬解失败，从关键帧改用系统软解");
+            *self = Self::create(self.format, Mode::Software)?;
+            if !chunk.meta.key {
+                self.waiting_for_key = true;
+                return Ok(false);
+            }
+            return self.decode_frame(chunk, frame);
         }
         result
     }
 
-    fn decode_frame(&mut self, chunk: &VideoChunk, buffer: &mut Vec<u8>) -> Result<bool> {
-        self.input(chunk)?;
+    fn current_output(&mut self, chunk: &VideoChunk) -> Result<IMFSample> {
         let mut sample = self.output();
         if sample
             .as_ref()
@@ -269,20 +435,60 @@ impl Decoder {
             self.layout = Layout::select(&self.transform)?;
             sample = self.output();
         }
-        if sample
-            .as_ref()
-            .is_err_and(|e| e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT)
+        let sample = sample?;
+        // AV1 扩展偶尔要等下一次输入才交付上一帧。此时如果新帧也已就绪，
+        // 直接显示新帧，避免之后一直慢一帧。仅交付一帧的设备仍正常显示。
+        if self.format.profile == Profile::Av1
+            && unsafe { sample.GetSampleTime() }
+                .is_ok_and(|time| time < chunk.meta.timestamp as i64 * 10)
         {
-            return Ok(false);
+            return match self.output() {
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(sample),
+                newer => newer,
+            };
         }
+        Ok(sample)
+    }
+
+    fn decode_frame(&mut self, chunk: &VideoChunk, frame: &mut Frame) -> Result<bool> {
+        self.input(chunk)?;
+        let sample = match self.current_output(chunk) {
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                // 低延迟码流没有 B 帧，允许短时预缓冲。持续不出帧时通知发送端换回兼容格式。
+                if !self.format.profile.is_h264() {
+                    self.pending += 1;
+                    if self.pending >= 8 {
+                        return Err(e);
+                    }
+                }
+                return Ok(false);
+            }
+            sample => sample?,
+        };
+        self.pending = 0;
+        let crop = Crop::new(self.format, chunk.meta);
+        if let Some(shared) = &mut self.shared {
+            match shared.copy(&sample, &crop) {
+                Ok(surface) => {
+                    frame.surface = Some(surface);
+                    return Ok(true);
+                }
+                Err(error) => {
+                    // 有的设备能创建硬解器，但输出的是系统内存。直接读取本帧，保留后续预测帧。
+                    tracing::debug!(hr = ?error.code(), profile = ?self.format.profile, "解码画面无法共享，改用像素上传");
+                    self.shared = None;
+                }
+            }
+        }
+        self.read_pixels(&sample, crop, &mut frame.pixels)?;
+        Ok(true)
+    }
+
+    fn read_pixels(&self, sample: &IMFSample, crop: Crop, buffer: &mut Vec<u8>) -> Result<()> {
         unsafe {
-            let bytes = sample?.ConvertToContiguousBuffer()?;
-            let crop = Crop::new(self.format, chunk.meta);
+            let bytes = sample.ConvertToContiguousBuffer()?;
             if let Ok(surface) = bytes.cast::<IMF2DBuffer2>() {
-                return self
-                    .layout
-                    .read_surface(&surface, buffer, crop)
-                    .map(|_| true);
+                return self.layout.read_surface(&surface, buffer, crop);
             }
             let mut ptr = ptr::null_mut();
             let mut len = 0;
@@ -290,7 +496,7 @@ impl Decoder {
             let slice = std::slice::from_raw_parts(ptr, len as usize);
             let result = self.layout.copy(slice, buffer, crop);
             bytes.Unlock()?;
-            result.map(|_| true)
+            result
         }
     }
 }
