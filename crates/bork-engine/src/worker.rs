@@ -139,6 +139,7 @@ impl Active {
                     self.net.endpoint.enqueue_video(targets, packet, deadline);
                 }
                 Action::Changed => changed = true,
+                Action::VoiceTargets(available) => self.audio.set_voice_targets(available),
                 Action::RequestKeyFrame => self.screens.request_key(),
                 Action::Forget(id) => {
                     self.audio.forget(id);

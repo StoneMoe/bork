@@ -133,6 +133,7 @@ pub enum Action {
         deadline: Instant,
     },
     Changed,
+    VoiceTargets(bool), // 语音扇出从空变为非空或反向变化时通知宿主。
     RequestKeyFrame,
     Forget(PeerId),
     FileIo(TransferId, FileIo),
@@ -308,7 +309,7 @@ impl Room {
             self.publish_topology();
         }
         if self.fanout_dirty {
-            self.publish_fanout();
+            self.publish_fanout(out);
             self.refresh_viewers(out);
         }
         if self.next_reliable.is_some_and(|when| now >= when) {

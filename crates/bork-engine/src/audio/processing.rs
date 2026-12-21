@@ -19,6 +19,7 @@ pub(super) struct Worker {
     processing: Processing,
     references: VecDeque<PcmFrame>,
     generation: u64,
+    voice_targets: bool,
     speaking: u8,
     clipped: u8,
     next_report: Instant,
@@ -48,6 +49,7 @@ impl Worker {
             processing: Processing::default(),
             references: VecDeque::with_capacity(MAX_BATCH),
             generation: 0,
+            voice_targets: false,
             speaking: 0,
             clipped: 0,
             next_report: Instant::now(),
@@ -71,7 +73,7 @@ impl Worker {
         }
         debug_assert!(mode == Mode::Native);
         let mut device: Option<Running> = None;
-        while let Some(reopen) = self.update() {
+        while let Some(reopen) = self.update(&mut encoder) {
             if reopen || device.as_ref().is_none_or(|d| !d.active()) {
                 drop(device.take());
                 let _ = encoder.reset();
@@ -135,9 +137,9 @@ impl Worker {
         self.report();
     }
 
-    fn update(&mut self) -> Option<bool> {
+    fn update(&mut self, encoder: &mut Encoder) -> Option<bool> {
         let now = Instant::now();
-        let (settings, reopen, screen, forgotten, packets) = {
+        let (settings, reopen, screen, voice_targets, forgotten, packets) = {
             let mut inbox = self.inbox.lock().unwrap();
             if self.tone.as_ref().is_none_or(tone::Tone::finished) {
                 self.tone = inbox.cue.take().map(tone::Tone::new);
@@ -149,10 +151,16 @@ impl Worker {
                 inbox.settings.take(),
                 std::mem::take(&mut inbox.reopen),
                 inbox.screen,
+                inbox.voice_targets,
                 std::mem::take(&mut inbox.forget),
                 std::mem::take(&mut inbox.packets),
             )
         };
+        if self.voice_targets && !voice_targets {
+            // 下次有人加入时不沿用上次通话的预测和静音状态。
+            let _ = encoder.reset();
+        }
+        self.voice_targets = voice_targets;
         self.mixer.select_screen(screen);
         for id in forgotten {
             self.mixer.forget(id);
@@ -285,6 +293,9 @@ impl Worker {
             self.processing
                 .process(&mut mic.samples, &reference, self.settings.capture_gain);
         self.meter(&mic.samples, clipped);
+        if !self.voice_targets {
+            return;
+        }
         match encoder.encode(&mic.samples) {
             Ok(Some(data)) => {
                 let frame = Encoded {
@@ -338,6 +349,8 @@ impl Worker {
             inbox.dtx = self.dtx;
         }
         self.reports.send_if_modified(|status| {
+            // 播放电平只供观测。下次发布快照时带上最新值，避免仅因它变化就唤醒界面。
+            status.playback_level = self.status.playback_level;
             if status == &self.status {
                 return false;
             }
@@ -352,7 +365,7 @@ impl Worker {
         let mut reference = bork_media::SILENCE;
         self.status.running = true;
         self.status.capture = true;
-        while self.update().is_some() {
+        while self.update(encoder).is_some() {
             // 恒定纯音会被 Opus 的 DTX 当作背景声。周期性改变音高和音量，覆盖握手较慢的场景。
             let frame = timestamp / FRAME_SAMPLES as u32;
             let pitch = 2. + ((frame / 11) % 4) as f32;
@@ -414,6 +427,7 @@ mod tests {
             watch::channel(Default::default()).0,
         );
         worker.status.capture = true;
+        worker.voice_targets = true;
         worker.tone = Some(tone::Tone::new(Cue::Joined));
         let mut encoder = Encoder::voice().unwrap();
         let mic: bork_media::PcmFrame = std::array::from_fn(|i| 0.2 * (i as f32 * 0.04).sin());
@@ -445,7 +459,7 @@ mod tests {
             );
             worker.status.capture = true;
             worker.inbox.lock().unwrap().cue = Some(Cue::Muted);
-            worker.update();
+            worker.update(&mut encoder);
             gates.set(true, false);
             // 同一线程连续请求多个 5 ms 块，然后唤醒一次处理线程。
             let mut chunk = [[0.; 2]; FRAME_SAMPLES / 2];
@@ -481,6 +495,7 @@ mod tests {
             watch::channel(Default::default()).0,
         );
         worker.status.capture = true;
+        worker.voice_targets = true;
         let mut encoder = Encoder::voice().unwrap();
         input.transfer(&[0.2; FRAME_SAMPLES * MAX_BATCH]);
         worker.process_device(&mut port, &mut encoder);

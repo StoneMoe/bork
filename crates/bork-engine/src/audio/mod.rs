@@ -98,6 +98,7 @@ type ScreenSource = Option<(PeerId, [u8; 16])>;
 #[derive(Default)]
 struct Inbox {
     cue: Option<Cue>,
+    voice_targets: bool,
     packets: BTreeMap<(PeerId, AudioKind), std::collections::VecDeque<AudioPacket>>,
     playout: bork_media::PlayoutStats,
     limited: u64,
@@ -176,6 +177,10 @@ impl Audio {
 
     pub fn set_muted(&self, state: &MemberState) {
         self.gates.set(state.muted, state.playback_muted);
+    }
+
+    pub fn set_voice_targets(&self, available: bool) {
+        self.inbox.lock().unwrap().voice_targets = available;
     }
 
     pub fn notify(&self, cue: Cue) {

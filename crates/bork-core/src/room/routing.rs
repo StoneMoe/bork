@@ -159,7 +159,7 @@ impl Room {
         self.next_topology = self.now + topology::REFRESH;
     }
 
-    pub(super) fn publish_fanout(&mut self) {
+    pub(super) fn publish_fanout(&mut self, out: &mut Actions) {
         let next = topology::fanout(self.local, &self.peers, self.now);
         for (&id, peer) in &mut self.peers {
             if peer.direct().is_none() {
@@ -172,6 +172,9 @@ impl Room {
             peer.reliable
                 .queue(Channel::Fanout, topology::encode_assignment(ids));
             self.next_reliable = Some(self.now);
+        }
+        if next.is_empty() != self.fanout.is_empty() {
+            out.push(Action::VoiceTargets(!next.is_empty()));
         }
         self.fanout = next;
         self.fanout_dirty = false;
