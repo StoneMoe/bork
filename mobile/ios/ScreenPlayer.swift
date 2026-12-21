@@ -1,14 +1,65 @@
 import AVFoundation
 import UIKit
+import VideoToolbox
 
 private protocol ScreenRenderer: AVQueuedSampleBufferRendering {
     var status: AVQueuedSampleBufferRenderingStatus { get }
     var error: Error? { get }
+    var requiresFlushToResumeDecoding: Bool { get }
 }
 
 extension AVSampleBufferDisplayLayer: ScreenRenderer {}
 @available(iOS 17, *)
 extension AVSampleBufferVideoRenderer: ScreenRenderer {}
+
+private struct Playback {
+    private var video = VideoSamples()
+    private var software = false
+    private var generation: UInt32?
+
+    mutating func enqueue(_ frame: Frame, on renderer: ScreenRenderer, stream: VideoStream) throws {
+        do {
+            try prepare(frame, on: renderer, stream: stream)
+            guard renderer.isReadyForMoreMediaData else {
+                video = VideoSamples()
+                return
+            }
+            let starting = video.waitingForKey
+            guard let sample = try video.sample(frame, software: software) else { return }
+            renderer.enqueue(sample)
+            if starting {
+                let backend: DecoderEvent = frame.codec == .h264 ? .system : .hardware
+                stream.decoderEvent(event: software ? .software : backend, generation: frame.generation)
+            }
+        } catch {
+            stream.decoderEvent(event: .failed, generation: frame.generation)
+            if frame.codec == .h264 { throw error }
+            video = VideoSamples()
+            renderer.flush()
+        }
+    }
+
+    private mutating func prepare(_ frame: Frame, on renderer: ScreenRenderer, stream: VideoStream) throws {
+        if generation != frame.generation {
+            if generation != nil { renderer.flush() }
+            generation = frame.generation
+            video = VideoSamples()
+            software = false
+            return
+        }
+        guard renderer.status == .failed else { return }
+        // 系统暂时收回解码资源时，清空队列后从关键帧恢复即可。
+        if frame.codec == .h264 && !renderer.requiresFlushToResumeDecoding {
+            guard #available(iOS 17, *), !software else {
+                throw renderer.error ?? CocoaError(.fileReadCorruptFile)
+            }
+            software = true
+        }
+        renderer.flush()
+        video = VideoSamples()
+        stream.decoderEvent(event: .retry, generation: frame.generation)
+    }
+}
 
 private final class Display: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
@@ -74,16 +125,18 @@ final class ScreenPlayer: UIViewController {
         playback = Task.detached(priority: .userInitiated) { [weak self, peer] in
             do {
                 let stream = try client.watchVideo(peer: peer)
-                var video = VideoSamples()
+                let av1: Bool
+                if #available(iOS 17, *) {
+                    av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+                } else {
+                    av1 = false
+                }
+                stream.setCodecs(hevc: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), av1: av1)
+                var video = Playback()
                 while !Task.isCancelled {
                     guard let frame = try stream.nextFrame(timeoutMs: 50) else { continue }
                     try autoreleasepool {
-                        if renderer.status == .failed { throw renderer.error ?? CocoaError(.fileReadCorruptFile) }
-                        if !renderer.isReadyForMoreMediaData {
-                            video = VideoSamples()
-                            return
-                        }
-                        if let sample = try video.sample(frame) { renderer.enqueue(sample) }
+                        try video.enqueue(frame, on: renderer, stream: stream)
                     }
                 }
             } catch {

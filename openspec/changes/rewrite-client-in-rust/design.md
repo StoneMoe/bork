@@ -60,7 +60,7 @@
 - 降噪使用 RNNoise 的 Rust 实现 `nnnoiseless`。300 ms 分块线性回声消除以实际播放输出作参考。语音与屏幕声音分流，保持独立序号和解码状态。
 - 采集增益按百分比线性调节，播放增益使用平方曲线。手动静音或取消静音有提示音，按键说话不播放提示音。扬声器静音时只保留手动操作的提示音，先清空远端语音和共享声音。
 - 音频线程按顺序处理一批连续帧。发送和接收入口使用短队列，保留同一批中的连续语音，避免接收端始终等不到相邻帧。麦克风帧从采集完成起最多保留 50 ms，编码后最多再用其中的 20 ms 发送。接收端从收包起最多保留 100 ms。采集静音或松开 PTT 时先关采集，再由串行发送者使旧代语音失效，检查到最终 UDP 提交点后才确认静音。已交给内核的包无法追回。
-- Windows 通过 C ABI 复用 Windows Graphics Capture、Video Processor MFT 缩放和 Media Foundation 硬件编码。HDR 画面先在 D3D11 上按来源的 SDR 白电平转换。接收端为系统 H.264 解码器配置 [D3D11 设备管理器](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)，硬件初始化或关键帧解码失败时允许使用系统软件解码器。此选择不影响发送端的硬件编码要求。macOS 和 Linux 桌面从源码静态构建 OpenH264，共用解码和 NV12 上传路径，用户无需安装编解码插件。移动端使用 Apple VideoToolbox 和 Android MediaCodec。解码失败时给出诊断并保留语音。
+- Windows 通过 C ABI 使用 Windows Graphics Capture、Video Processor MFT 和 Media Foundation。HDR 画面先在 D3D11 上按来源的 SDR 白电平转换。接收端为系统解码器配置 [D3D11 设备管理器](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)。各端按[共享规格](../../specs/screen-sharing/spec.md)协商 AV1、HEVC 或 H.264。Windows 的 H.264 发送和接收均可回退到系统软件编解码器。macOS 和 Linux 桌面优先使用本机可用的硬解，保留静态构建的 OpenH264，共用 NV12 上传路径，无需安装插件即可观看 H.264。移动端使用 Apple 系统播放器、VideoToolbox 和 Android MediaCodec。解码失败时给出诊断并保留语音。
 - 本机预览和远端共享复用呈现路径。媒体模块交付带尺寸、时间和生命期的帧，平台适配器持有原生缓冲，渲染适配器负责色彩转换和纹理导入。桌面解码器按编码尺寸截取居中的有效画面。Windows 在硬件解码器与 DX12 渲染器支持纹理共享时，在显存内复制 NV12 有效区域并同步读写。无法共享时，解码线程按实际行距读取像素并去掉填充行。使用像素上传路径时，桌面端只在新画面到达时上传 Y 和 UV 平面。wgpu 在界面绘制时缩放并转换 BT.709，省去全尺寸 RGBA 中间纹理。只替换已解码的待显示帧。最小化时保留共享声音，跳过视频解码，恢复窗口或丢失压缩帧后等待完整关键帧。不得把逐帧数据放进 UniFFI 业务通知。
 
 ### Apple 局域网发现

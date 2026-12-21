@@ -6,7 +6,8 @@ mod android_updates;
 mod model;
 
 use bork_engine::{
-    Command, Engine, Error, Event, PeerId, RoomError, Subscription, TransferId, VideoReader,
+    Command, Engine, Error, Event, PeerId, Profile, RoomError, Screen, Subscription, TransferId,
+    VideoReader,
 };
 use bork_update::{Target, Updater};
 use data_encoding::HEXLOWER;
@@ -162,7 +163,12 @@ impl Client {
             .watch_video(id)
             .map_err(|_| ClientError::Unavailable)?;
         Ok(Arc::new(VideoStream {
-            reader: Mutex::new(reader),
+            input: Mutex::new(VideoInput {
+                reader,
+                screen: None,
+                generation: 0,
+                rejected: false,
+            }),
         }))
     }
 }
@@ -220,11 +226,49 @@ impl Updates {
 
 #[derive(uniffi::Object)]
 pub struct VideoStream {
-    reader: Mutex<VideoReader>,
+    input: Mutex<VideoInput>,
+}
+
+struct VideoInput {
+    reader: VideoReader,
+    screen: Option<Screen>,
+    generation: u32, // 只在这个播放器内标识换流，不把房间里的流标识传给宿主。
+    rejected: bool,
+}
+
+impl VideoInput {
+    fn accept(&mut self, screen: Screen) -> bool {
+        if self.screen.map(|s| s.stream) != Some(screen.stream) {
+            self.generation = self.generation.wrapping_add(1);
+            self.screen = Some(screen);
+            self.rejected = false;
+        }
+        // 已退回协商时，队列里可能还有旧解码器的残留帧。
+        !self.rejected
+    }
+}
+
+#[derive(uniffi::Enum)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+// 宿主只上报路径与结果，不接收可能含用户内容的系统错误文本。
+#[derive(Debug, uniffi::Enum)]
+pub enum DecoderEvent {
+    Hardware,
+    Software,
+    System,
+    Retry,
+    Failed,
 }
 
 #[derive(uniffi::Record)]
 pub struct Frame {
+    pub generation: u32,
+    pub codec: VideoCodec,
     pub unit: u32,
     pub key: bool,
     pub width: u16,
@@ -232,21 +276,59 @@ pub struct Frame {
     pub coded_width: u16, // 共享窗口缩放或居中时，解码器需要的画布可能大于显示区域。
     pub coded_height: u16,
     pub timestamp_us: u64,
-    pub data: Vec<u8>, // H.264 Annex B，直接交给平台解码器。
+    pub av1_config: Option<Vec<u8>>, // iOS 的 AV1 关键帧需要 av1C，Android 直接读取帧内的序列头。
+    pub data: Vec<u8>,               // H.264 和 HEVC 使用 Annex B，AV1 使用带长度的 OBU。
 }
 
 #[uniffi::export]
 impl VideoStream {
+    pub fn set_codecs(&self, hevc: bool, av1: bool) {
+        tracing::info!(hevc, av1, "移动端共享硬解能力");
+        self.input.lock().unwrap().reader.set_codecs(hevc, av1);
+    }
+
+    pub fn decoder_event(&self, event: DecoderEvent, generation: u32) {
+        let mut input = self.input.lock().unwrap();
+        let Some(screen) = input.screen else { return };
+        if input.generation != generation || input.rejected {
+            return;
+        }
+        tracing::info!(?event, generation, format = ?screen.format, "移动端共享解码状态");
+        if matches!(event, DecoderEvent::Failed) && !screen.format.profile.is_h264() {
+            input.reader.reject_codec(screen);
+            input.rejected = true;
+        }
+    }
+
     pub fn next_frame(&self, timeout_ms: u32) -> Result<Option<Frame>, ClientError> {
         use std::sync::mpsc::RecvTimeoutError;
         let timeout = Duration::from_millis(timeout_ms.into());
-        let frame = match self.reader.lock().unwrap().recv_timeout(timeout) {
+        let mut input = self.input.lock().unwrap();
+        let frame = match input.reader.recv_timeout(timeout) {
             Ok(frame) => frame,
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(RecvTimeoutError::Disconnected) => return Err(ClientError::Unavailable),
         };
+        if !input.accept(frame.screen) {
+            return Ok(None);
+        }
+        let generation = input.generation;
+        drop(input);
         let meta = frame.chunk.meta;
+        let codec = match frame.screen.format.profile {
+            Profile::Baseline | Profile::Main => VideoCodec::H264,
+            Profile::Hevc => VideoCodec::Hevc,
+            Profile::Av1 => VideoCodec::Av1,
+        };
+        let av1_config = match codec {
+            VideoCodec::Av1 if cfg!(target_os = "ios") && meta.key => {
+                bork_engine::av1_config(&frame.chunk.data)
+            }
+            _ => None,
+        };
         Ok(Some(Frame {
+            generation,
+            codec,
             unit: frame.unit,
             key: meta.key,
             width: meta.width,
@@ -254,6 +336,7 @@ impl VideoStream {
             coded_width: frame.screen.format.width,
             coded_height: frame.screen.format.height,
             timestamp_us: meta.timestamp,
+            av1_config,
             data: frame.chunk.data.into(),
         }))
     }
