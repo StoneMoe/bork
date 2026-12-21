@@ -100,9 +100,20 @@ impl App {
             format!("{} · {}", label, lang.t("静音", "Mute"))
         };
         let enabled = state.audio.running && (!capture || state.audio.capture);
-        let retry = !enabled && state.audio.error.is_some();
-        let hint = if retry {
-            lang.t("重试连接音频设备", "Retry audio devices")
+        let unavailable = state.audio.running
+            && if capture {
+                !state.audio.capture
+            } else {
+                !state.audio.playback
+            };
+        let retry = !state.audio.running && state.audio.error.is_some();
+        let hint = if unavailable && capture {
+            lang.t(
+                "麦克风不可用，恢复后将保持静音",
+                "Microphone unavailable. It will stay muted when available again",
+            )
+        } else if retry {
+            lang.t("启用音频设备", "Start audio devices")
         } else {
             &hint
         };
@@ -119,6 +130,11 @@ impl App {
                 )
             })
             .inner;
+        if unavailable {
+            let at = r.rect.right_bottom() - vec2(3., 3.);
+            ui.painter().circle_filled(at, 5., colors(ui).bg);
+            ui.painter().circle_filled(at, 3.5, colors(ui).warning);
+        }
         if !enabled {
             if r.clicked() {
                 self.execute(Command::AudioSession {
@@ -126,6 +142,7 @@ impl App {
                     capture_allowed: settings.allow_capture,
                 });
             }
+            r.on_disabled_hover_text(hint);
             return;
         }
         if r.clicked() {

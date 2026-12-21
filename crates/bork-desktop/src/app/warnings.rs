@@ -3,7 +3,7 @@ use crate::{
     icons::Icon,
     style::{Text, bold, colors, popup_frame},
 };
-use bork_engine::PttError;
+use bork_engine::{AudioStatus, PttError};
 use eframe::egui::{self, Rect, RichText, Ui, UiBuilder, vec2};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +20,42 @@ impl Warning {
             title: title.into(),
             detail: detail.into(),
         }
+    }
+
+    fn audio(lang: Text, audio: &AudioStatus) -> Option<Self> {
+        let error = audio.error.as_ref()?;
+        let (icon, title, detail) = match (audio.running, audio.capture, audio.playback) {
+            (true, true, false) => (
+                Icon::Speaker,
+                lang.t("所选扬声器不可用", "Selected speaker unavailable"),
+                lang.t("仍可发言", "You can still talk"),
+            ),
+            (true, false, false) => (
+                Icon::Speaker,
+                lang.t("麦克风和扬声器不可用", "Microphone and speaker unavailable"),
+                lang.t(
+                    "麦克风恢复后将保持静音",
+                    "Your mic will stay muted when available again",
+                ),
+            ),
+            (true, false, true) => (
+                Icon::Mic,
+                lang.t("麦克风不可用", "Microphone unavailable"),
+                lang.t(
+                    "仍可收听。麦克风恢复后将保持静音",
+                    "You can still listen. Your mic will stay muted when available again",
+                ),
+            ),
+            _ => (
+                Icon::Speaker,
+                lang.t(
+                    "音频异常，请检查设备",
+                    "Audio unavailable. Check your devices",
+                ),
+                error.as_str(),
+            ),
+        };
+        Some(Self::new(icon, title, detail))
     }
 
     fn ptt(lang: Text, error: PttError) -> Self {
@@ -120,24 +156,7 @@ impl App {
                 )
             }),
             state.ptt_error.map(|e| Warning::ptt(lang, e)),
-            state.audio.error.as_ref().map(|e| {
-                if state.audio.running && !state.audio.capture {
-                    Warning::new(
-                        Icon::Mic,
-                        lang.t("麦克风不可用", "Microphone unavailable"),
-                        lang.t("仍可收听房间语音", "You can still listen"),
-                    )
-                } else {
-                    Warning::new(
-                        Icon::Speaker,
-                        lang.t(
-                            "音频异常，请检查设备",
-                            "Audio unavailable. Check your devices",
-                        ),
-                        e,
-                    )
-                }
-            }),
+            Warning::audio(lang, &state.audio),
             share.and_then(|s| s.video_error.as_ref()).map(|e| {
                 Warning::new(
                     Icon::Share,

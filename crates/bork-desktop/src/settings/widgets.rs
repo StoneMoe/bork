@@ -8,50 +8,80 @@ use eframe::egui::{
     self, Align, Align2, FontId, Layout, Rect, Response, Sense, StrokeKind, TextFormat, Ui, vec2,
 };
 
+pub(super) struct DeviceHeader {
+    icon: Icon,
+    warning: Option<&'static str>,
+}
+
 pub fn device(
     ui: &mut Ui,
     icon: Icon,
-    label: &str,
     options: &[String],
     selected: &mut String,
     scanned: bool,
+    unavailable: bool,
     lang: Text,
 ) {
+    let label = if icon == Icon::Mic {
+        lang.t("麦克风", "Microphone")
+    } else {
+        lang.t("扬声器", "Speaker")
+    };
     let system = lang.t("系统默认", "System default");
     let missing = (!selected.is_empty() && !options.contains(selected)).then(|| selected.clone());
-    let warning = if !scanned {
-        None
-    } else if options.is_empty() {
-        Some(
-            lang.t(
-                &format!("未检测到{label}"),
-                &format!("{label} not detected"),
-            )
-            .to_owned(),
-        )
-    } else if missing.is_some() {
-        Some(lang.t("所选设备不可用", "Selection unavailable").to_owned())
-    } else {
-        None
+    let warning = match (
+        scanned,
+        missing.is_some() || options.is_empty(),
+        unavailable,
+    ) {
+        (true, true, _) => Some(lang.t("未检测到设备", "Not detected")),
+        (true, false, true) => Some(lang.t("启动失败", "Could not start")),
+        (false, _, true) => Some(lang.t("设备不可用", "Device unavailable")),
+        _ => None,
     };
-    ui.add_space(14.);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.;
-        let (rect, _) = ui.allocate_exact_size(vec2(20., 38.), Sense::hover());
-        let p = colors(ui);
-        let ink = if warning.is_some() {
-            p.warning
-        } else {
-            p.muted
-        };
-        icon.paint(ui.painter(), rect.center(), 18., ink);
-        let mut entries = vec![(String::new(), system)];
-        entries.extend(options.iter().map(|s| (s.clone(), s.as_str())));
-        if let Some(name) = &missing {
-            entries.push((name.clone(), name));
-        }
-        select(ui, label, selected, &entries, warning.as_deref());
-    });
+    let mut entries = vec![(String::new(), system)];
+    entries.extend(options.iter().map(|s| (s.clone(), s.as_str())));
+    if let Some(name) = &missing {
+        entries.push((name.clone(), name));
+    }
+    select(
+        ui,
+        label,
+        selected,
+        &entries,
+        Some(DeviceHeader { icon, warning }),
+    );
+}
+
+fn device_header(ui: &Ui, rect: Rect, label: &str, header: &DeviceHeader) {
+    let p = colors(ui);
+    let ink = if header.warning.is_some() {
+        p.warning
+    } else {
+        p.soft
+    };
+    let painter = ui.painter();
+    header
+        .icon
+        .paint(painter, rect.left_center() + vec2(22., 0.), 19., ink);
+    let top = rect.left_top() + vec2(43., 14.);
+    painter.text(
+        top,
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.),
+        p.muted,
+    );
+    if let Some(warning) = header.warning {
+        let text = painter.text(
+            egui::pos2(rect.right() - 36., top.y),
+            Align2::RIGHT_CENTER,
+            warning,
+            FontId::proportional(11.),
+            p.warning,
+        );
+        painter.circle_filled(text.left_center() - vec2(7., 0.), 2.5, p.warning);
+    }
 }
 
 pub fn select<T: Clone + PartialEq>(
@@ -59,14 +89,16 @@ pub fn select<T: Clone + PartialEq>(
     label: &str,
     value: &mut T,
     items: &[(T, &str)],
-    warning: Option<&str>,
+    device: Option<DeviceHeader>,
 ) {
     let name = items
         .iter()
         .find(|(key, _)| key == value)
         .map_or("", |(_, name)| *name);
     let p = colors(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
+    let warning = device.as_ref().and_then(|d| d.warning);
+    let height = if device.is_some() { 48. } else { 38. };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     r.widget_info(|| {
         let title = match warning {
             Some(message) => format!("{label} {name} · {message}"),
@@ -79,31 +111,26 @@ pub fn select<T: Clone + PartialEq>(
     let over = r.hovered() || r.has_focus() || popup.is_open();
     let (fill, stroke) = if over {
         (p.hover, p.accent.gamma_multiply(0.48))
+    } else if warning.is_some() {
+        (p.surface, p.warning.gamma_multiply(0.42))
     } else {
         (p.surface, p.contrast.gamma_multiply(0.1))
     };
     ui.painter()
         .rect(rect, 7, fill, p.hairline(stroke), StrokeKind::Inside);
-    let mut width = rect.width() - 44.;
-    if let Some(message) = warning {
-        let status = ui.painter().text(
-            rect.right_center() - vec2(34., 0.),
-            Align2::RIGHT_CENTER,
-            message,
-            FontId::proportional(11.),
-            p.warning,
-        );
-        width -= status.width() + 12.;
-    }
+    let start = if let Some(header) = device {
+        device_header(ui, rect, label, &header);
+        rect.left_center() + vec2(43., 8.)
+    } else {
+        rect.left_center() + vec2(11., 0.)
+    };
+    let width = rect.right() - start.x - 34.;
     let text = truncated(ui, name, FontId::proportional(12.), p.text, width);
     if text.elided && !popup.is_open() {
         r.clone().on_hover_text(name);
     }
-    ui.painter().galley(
-        rect.left_center() + vec2(11., -text.size().y / 2.),
-        text,
-        p.text,
-    );
+    ui.painter()
+        .galley(start - vec2(0., text.size().y / 2.), text, p.text);
     let at = rect.right_center() - vec2(17., 0.);
     let dy = if popup.is_open() { -2. } else { 2. };
     ui.painter().line(

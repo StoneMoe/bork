@@ -248,23 +248,33 @@ impl Settings {
         device(
             ui,
             Icon::Speaker,
-            lang.t("扬声器", "Speaker"),
             &self.devices.outputs,
             &mut audio.output,
             scanned,
+            state.audio.running && !state.audio.playback,
             lang,
         );
+        ui.add_space(8.);
         device(
             ui,
             Icon::Mic,
-            lang.t("麦克风", "Microphone"),
             &self.devices.inputs,
             &mut audio.input,
             scanned,
+            state.audio.running && audio.allow_capture && !state.audio.capture,
             lang,
         );
-        if self.scan_failed {
-            let message = lang.t("无法刷新音频设备列表", "Could not refresh audio devices");
+        let error = if self.scan_failed {
+            Some(lang.t("无法刷新音频设备列表", "Could not refresh audio devices"))
+        } else if !state.audio.running && state.audio.error.is_some() {
+            Some(lang.t(
+                "音频启动失败，请检查设备",
+                "Could not start audio. Check your devices",
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = error {
             ui.add_space(8.);
             ui.horizontal(|ui| {
                 ui.add_space(30.);
