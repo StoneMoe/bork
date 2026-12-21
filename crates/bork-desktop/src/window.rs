@@ -25,6 +25,10 @@ pub fn run(
         "Bork",
         options,
         Box::new(|cc| {
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                set_icons(window)?;
+            }
             ctx.set(cc.egui_ctx.clone()).unwrap();
             Ok(create(cc))
         }),
@@ -42,6 +46,19 @@ pub fn run(
             "无法初始化桌面窗口或图形设备".into(),
         ));
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_icons(window: &winit::window::Window) -> Result<(), winit::window::BadIcon> {
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    // build.rs 中的 set_icon 将多尺寸 ICO 嵌入资源 1。由 Windows 选择最接近的尺寸。
+    let icon = |points: f64| {
+        let size = (points * window.scale_factor()).round() as u32;
+        winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(size, size)))
+    };
+    window.set_window_icon(Some(icon(16.)?));
+    window.set_taskbar_icon(Some(icon(32.)?));
     Ok(())
 }
 

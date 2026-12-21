@@ -18,7 +18,6 @@ use std::{
 };
 
 const VERSION: &str = env!("BORK_VERSION");
-const LOGO: &[u8] = include_bytes!("../../../assets/brand/appicon.png");
 
 fn main() -> ExitCode {
     if let Some(arg) = std::env::args_os().nth(1) {
@@ -68,7 +67,12 @@ fn open_engine() -> Result<Engine, bork_engine::Error> {
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     init_logging();
     let engine = open_engine();
-    let icon = eframe::icon_data::from_png_bytes(LOGO)?;
+    // Windows 在创建窗口时直接使用 EXE 中的图标。空图标让 eframe 跳过默认图标。
+    #[cfg(windows)]
+    let icon = egui::IconData::default();
+    #[cfg(not(windows))]
+    let icon =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/brand/appicon.png"))?;
     let viewport = egui::ViewportBuilder::default()
         .with_title("Bork")
         .with_icon(icon)
@@ -101,9 +105,14 @@ fn configure_graphics(config: &mut eframe::WgpuConfiguration) {
     setup.power_preference =
         wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
     let create = setup.device_descriptor.clone();
-    setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..create(adapter)
+    setup.device_descriptor = Arc::new(move |adapter| {
+        let mut device = create(adapter);
+        device.memory_hints = wgpu::MemoryHints::MemoryUsage;
+        if adapter.get_info().backend == wgpu::Backend::Dx12 {
+            // DX12 按上限预分配描述符堆。字体、缩略图和视频只用到默认百万个槽位中的一小部分。
+            device.required_limits.max_non_sampler_bindings = 8192;
+        }
+        device
     });
     #[cfg(windows)]
     if wgpu::Backends::from_env().is_none() {
