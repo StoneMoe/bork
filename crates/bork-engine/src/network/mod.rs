@@ -27,9 +27,10 @@ enum Event {
     Hint(Hint),
     Binding(SocketAddr, stun::Attempt),
     Interfaces(BTreeMap<SocketAddr, String>),
+    StunDns(usize, bool),
     Mapped(Option<SocketAddr>),
     Gateway(portmapper::ProbeOutput),
-    Tracker(String, SocketAddr, Option<Vec<SocketAddr>>),
+    Tracker(String, SocketAddr, crate::TrackerStatus),
     Unavailable(&'static str),
 }
 
@@ -60,7 +61,7 @@ pub(crate) struct Network {
     mapping: Option<SocketAddr>,
     gateway: Option<portmapper::ProbeOutput>,
     trackers: Vec<Arc<tracker::Tracker>>,
-    status: BTreeMap<(String, SocketAddr), Option<usize>>,
+    status: BTreeMap<(String, SocketAddr), crate::TrackerStatus>,
     failures: Vec<&'static str>,
     tag: [u8; 16],
     local_id: String,
@@ -180,6 +181,13 @@ impl Network {
             network.discover_public(config, keys.tracker_hash, id);
             network.update_trackers();
         }
+        tracing::info!(
+            addresses = network.local.len(),
+            stun = network.check_stun,
+            trackers = network.trackers.len(),
+            mapping = network.gateway_network.is_some(),
+            "启动网络发现"
+        );
         Ok(network)
     }
 
@@ -189,9 +197,13 @@ impl Network {
         let id = self.local_id.clone();
         let addr = self.endpoint.addr;
         if !addr.ip().is_loopback() {
-            for server in &self.stun_servers {
-                self.local_tasks
-                    .spawn(stun::discover(server.clone(), addr, self.tx.clone()));
+            for (index, server) in self.stun_servers.iter().enumerate() {
+                self.local_tasks.spawn(stun::discover(
+                    index,
+                    server.clone(),
+                    addr,
+                    self.tx.clone(),
+                ));
             }
         }
         let ips: Vec<_> = self
@@ -251,7 +263,7 @@ impl Network {
     pub fn addresses(&self) -> Vec<SocketAddr> {
         self.mapping
             .into_iter()
-            .chain(self.stun.mapped.values().map(|(addr, _)| *addr))
+            .chain(self.stun.mapped.values().map(|mapping| mapping.address))
             .chain(self.local.keys().copied())
             .collect()
     }
@@ -314,13 +326,14 @@ impl Network {
         match self.status.is_empty() {
             true if self.trackers.is_empty() => Stage::Discovering,
             true => Stage::ContactingTracker,
-            false if self.status.values().any(Option::is_some) => Stage::Tracker,
+            false if self.status.values().any(|s| s.peers.is_ok()) => Stage::Tracker,
             false => Stage::TrackerFailed,
         }
     }
 
     pub fn describe(&self, report: &mut crate::Diagnostics) {
         report.listen = Some(self.endpoint.addr);
+        report.interfaces = self.local.clone();
         report.local = self.addresses();
         report.local.sort_unstable();
         report.local.dedup();
@@ -332,11 +345,18 @@ impl Network {
                 .filter_map(|(name, yes)| yes.then_some(name))
                 .collect()
         });
+        report.probes = self.stun.probes();
+        report.dns_errors = self
+            .stun
+            .dns_errors
+            .iter()
+            .map(|&i| self.stun_servers[i].clone())
+            .collect();
         report.stun = self
             .stun
             .mapped
             .iter()
-            .map(|(&server, &(addr, _))| (server, addr))
+            .map(|(&server, mapping)| (server, mapping.address))
             .collect();
         report.trackers = self.status.clone();
         report.failures = self.failures.clone();
@@ -392,6 +412,7 @@ impl Network {
             return Ok(Incoming::Packet(addr, n));
         }
         if self.stun.accept(addr, &buf[..n]) {
+            tracing::info!(server = %addr, mapped = %self.stun.mapped[&addr].address, "STUN 映射变化");
             return Ok(self.addresses_changed());
         }
         Ok(Incoming::Sent)
@@ -400,6 +421,14 @@ impl Network {
     fn handle(&mut self, event: Event) -> Incoming {
         match event {
             Event::Hint(hint) => return Incoming::Discovery(Input::Hint(hint)),
+            Event::StunDns(server, ok) => {
+                if ok {
+                    self.stun.dns_errors.remove(&server);
+                } else {
+                    self.stun.dns_errors.insert(server);
+                }
+                return Incoming::Sent;
+            }
             Event::Binding(addr, attempt) => {
                 if let Some(packet) = self.stun.request(addr, attempt) {
                     self.endpoint.enqueue(addr, packet, Delivery::Control);
@@ -410,6 +439,7 @@ impl Network {
                 if self.local == addrs {
                     return Incoming::Sent;
                 }
+                tracing::info!(addresses = addrs.len(), "本机地址变化，重新发现");
                 self.local = addrs;
                 self.discover_interfaces();
                 if let Some(network) = &self.gateway_network {
@@ -423,22 +453,46 @@ impl Network {
                 return self.addresses_changed();
             }
             Event::Mapped(addr) => {
+                if self.mapping != addr {
+                    tracing::info!(mapped = ?addr, "网关映射变化");
+                }
                 self.mapping = addr;
                 return self.addresses_changed();
             }
-            Event::Tracker(provider, addr, peers) => {
+            Event::Tracker(provider, addr, status) => {
                 if !self.announcements.borrow().contains(&addr) {
                     return Incoming::Sent;
                 }
-                self.status
-                    .insert((provider, addr), peers.as_ref().map(Vec::len));
-                if let Some(peers) = peers.filter(|peers| !peers.is_empty()) {
-                    return Incoming::Discovery(Input::Tracker(peers));
+                let key = (provider, addr);
+                let result = status.peers.as_ref().map(|p| p.len());
+                if self
+                    .status
+                    .get(&key)
+                    .map(|s| s.peers.as_ref().map(|p| p.len()))
+                    != Some(result)
+                {
+                    tracing::info!(tracker = %key.0, endpoint = %addr, peers = ?result, "Tracker 公告结果");
+                }
+                let peers = status.peers.clone();
+                self.status.insert(key, status);
+                if let Ok(peers) = peers
+                    && !peers.is_empty()
+                {
+                    return Incoming::Discovery(Input::Tracker(peers.to_vec()));
                 }
             }
-            Event::Gateway(probe) => self.gateway = Some(probe),
+            Event::Gateway(probe) => {
+                tracing::info!(
+                    pcp = probe.pcp,
+                    nat_pmp = probe.nat_pmp,
+                    upnp = probe.upnp,
+                    "网关协议探测结果"
+                );
+                self.gateway = Some(probe);
+            }
             Event::Unavailable(service) => {
                 if !self.failures.contains(&service) {
+                    tracing::warn!(service, "网络发现服务不可用");
                     self.failures.push(service);
                 }
             }

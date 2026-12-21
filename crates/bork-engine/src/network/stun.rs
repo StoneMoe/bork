@@ -39,22 +39,30 @@ fn binding_requires_source_and_token_and_a_public_endpoint() {
     assert!(map.accept(server, &reply));
     assert!(map.request(server, Attempt::Retry).is_none());
     assert_eq!(
-        map.mapped[&server].0,
+        map.mapped[&server].address,
         SocketAddr::from(([203, 64, 1, 1], 12345))
     );
     assert!(!map.accept(server, &reply));
 }
 
-pub(super) async fn discover(server: String, listen: SocketAddr, tx: Events) {
+pub(super) async fn discover(index: usize, server: String, listen: SocketAddr, tx: Events) {
     let mut timer = tokio::time::interval(PERIOD);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut offset = 0;
     loop {
         timer.tick().await;
-        let Ok(addrs) = tokio::net::lookup_host(&server).await else {
+        let addrs = tokio::net::lookup_host(&server).await;
+        let servers = targets(addrs.into_iter().flatten(), listen, offset);
+        if tx
+            .send(Event::StunDns(index, !servers.is_empty()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if servers.is_empty() {
             continue;
-        };
-        let servers = targets(addrs, listen, offset);
+        }
         offset += SERVERS_PER_FAMILY;
         // RFC 8489 §6.2.1。已有周期性刷新，本轮只补发两次，复用原事务 ID。
         for (delay, attempt) in [
@@ -116,11 +124,36 @@ fn dns_rotation_keeps_both_families_and_reaches_the_last_server() {
 
 #[derive(Default)]
 pub(super) struct Bindings {
+    pub dns_errors: BTreeSet<usize>,
     pending: BTreeMap<SocketAddr, ([u8; 12], Instant)>,
-    pub mapped: BTreeMap<SocketAddr, (SocketAddr, Instant)>,
+    pub mapped: BTreeMap<SocketAddr, Mapping>,
+}
+
+pub(super) struct Mapping {
+    pub address: SocketAddr,
+    received: Instant,
+    elapsed: Duration, // 从首次请求算起，重传共用事务 ID，无法区分响应对应哪次发送。
 }
 
 impl Bindings {
+    pub fn probes(&self) -> BTreeMap<SocketAddr, crate::StunProbe> {
+        use crate::StunProbe;
+        let mut probes: BTreeMap<_, _> = self
+            .mapped
+            .iter()
+            .map(|(&server, mapping)| (server, StunProbe::Success(mapping.elapsed)))
+            .collect();
+        for (&server, (_, start)) in &self.pending {
+            // 最后一次重传后仍允许迟到响应更新结果，旧映射继续按原期限使用。
+            if start.elapsed() >= RTO * 7 {
+                probes.insert(server, StunProbe::Timeout);
+            } else {
+                probes.entry(server).or_insert(StunProbe::Waiting);
+            }
+        }
+        probes
+    }
+
     fn pending_token(&self, addr: SocketAddr) -> Option<&[u8; 12]> {
         let (token, start) = self.pending.get(&addr)?;
         (start.elapsed() <= PERIOD).then_some(token)
@@ -149,16 +182,24 @@ impl Bindings {
         let Some(candidate) = response(bytes, expected).filter(|addr| public(*addr)) else {
             return false;
         };
-        self.pending.remove(&addr);
-        let last = self.mapped.insert(addr, (candidate, Instant::now()));
-        last.is_none_or(|(old, _)| old != candidate)
+        let (_, start) = self.pending.remove(&addr).unwrap();
+        let received = Instant::now();
+        let last = self.mapped.insert(
+            addr,
+            Mapping {
+                address: candidate,
+                received,
+                elapsed: received - start,
+            },
+        );
+        last.is_none_or(|old| old.address != candidate)
     }
 
     pub fn expire(&mut self) -> bool {
         self.pending.retain(|_, (_, time)| time.elapsed() <= PERIOD);
         let count = self.mapped.len();
         self.mapped
-            .retain(|_, (_, time)| time.elapsed() < 3 * PERIOD);
+            .retain(|_, mapping| mapping.received.elapsed() < 3 * PERIOD);
         self.mapped.len() != count
     }
 }

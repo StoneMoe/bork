@@ -7,7 +7,7 @@ mod diagnostics;
 mod files;
 mod invite;
 pub use bork_core::room::Source as DiscoverySource;
-pub use diagnostics::Diagnostics;
+pub use diagnostics::{Diagnostics, StunProbe, TrackerError, TrackerStatus};
 pub use files::{ExistingFile, SaveMode};
 pub use invite::{invite_name, invite_qr};
 mod logging;

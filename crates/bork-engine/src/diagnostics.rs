@@ -4,7 +4,37 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
 };
+
+// 只传递类别和状态码。底层错误可能包含完整请求 URL 或服务端正文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackerError {
+    Http(u16),
+    Timeout,
+    Connection,
+    Read,
+    TooLarge,
+    Redirect,
+    RedirectLimit,
+    Request,
+    Closed,
+    Response,
+}
+
+#[derive(Clone)]
+pub struct TrackerStatus {
+    pub peers: Result<Arc<[SocketAddr]>, TrackerError>,
+    pub next: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub enum StunProbe {
+    Waiting,
+    Timeout,
+    Success(Duration),
+}
 
 /// 仅在用户打开诊断时收集。Tracker 只提供站点名称，报告不持有邀请、设备路径或用户昵称。
 #[derive(Default, Clone)]
@@ -12,14 +42,17 @@ pub struct Diagnostics {
     pub listen: Option<SocketAddr>,
     pub stage: Stage,
     pub local: Vec<SocketAddr>,
+    pub interfaces: BTreeMap<SocketAddr, String>,
     pub remote: BTreeMap<SocketAddr, Candidate>,
     pub mapping_enabled: bool,
     pub mapping: Option<SocketAddr>,
     pub gateway_protocols: Option<Vec<&'static str>>,
     pub stun_enabled: bool,
+    pub probes: BTreeMap<SocketAddr, StunProbe>,
+    pub dns_errors: Vec<String>,
     pub stun: BTreeMap<SocketAddr, SocketAddr>, // STUN 服务器和返回的公网地址。
     pub tracker_enabled: bool,
-    pub trackers: BTreeMap<(String, SocketAddr), Option<usize>>, // 每个候选地址对应的返回数量，None 表示失败。
+    pub trackers: BTreeMap<(String, SocketAddr), TrackerStatus>,
     pub failures: Vec<&'static str>,
     pub dropped: u64,
     pub prediction_rounds: u64,
@@ -61,6 +94,12 @@ impl Diagnostics {
         let Some(listen) = self.listen else {
             return "Offline".into();
         };
+        // 报告沿用公告摘要，详情只供设置页查看。
+        let counts: BTreeMap<_, _> = self
+            .trackers
+            .iter()
+            .map(|(key, status)| (key, status.peers.as_ref().ok().map(|p| p.len())))
+            .collect();
         let mut text = format!(
             "UDP {listen}\nLocal {:?}\nSTUN enabled={} {:?}\nMapping enabled={} address={:?} gateway={:?}\nTracker enabled={} {:?}\nDiscovery errors {:?}\nDropped {}\nPredicted packets {}\nStage {:?}\nPort predictions {}",
             self.local,
@@ -70,7 +109,7 @@ impl Diagnostics {
             self.mapping,
             self.gateway_protocols,
             self.tracker_enabled,
-            self.trackers,
+            counts,
             self.failures,
             self.dropped,
             self.prediction_packets,
@@ -84,7 +123,7 @@ impl Diagnostics {
         let registered: BTreeSet<_> = self
             .trackers
             .iter()
-            .filter_map(|((_, addr), result)| result.map(|_| *addr))
+            .filter_map(|((_, addr), result)| result.peers.is_ok().then_some(*addr))
             .collect();
         let _ = write!(
             text,

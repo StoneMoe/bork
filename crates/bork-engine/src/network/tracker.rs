@@ -1,5 +1,5 @@
 use super::{Event, Events, public};
-use crate::PeerId;
+use crate::{PeerId, TrackerError, TrackerStatus};
 use bendy::decoding::{Decoder, Object};
 use hkdf::Hkdf;
 use reqwest::{Client, Url};
@@ -63,7 +63,14 @@ async fn a_full_dual_stack_response_is_delivered_as_one_event() {
     assert!(url.query_pairs().any(|(k, v)| k == "numwant" && v == "500"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     tracker.publish(local, reply, &tx, 1).await;
-    let Event::Tracker(_, _, Some(peers)) = rx.try_recv().unwrap() else {
+    let Event::Tracker(
+        _,
+        _,
+        TrackerStatus {
+            peers: Ok(peers), ..
+        },
+    ) = rx.try_recv().unwrap()
+    else {
         panic!("未提交 Tracker 候选");
     };
     assert_eq!(peers.len(), 500);
@@ -186,20 +193,24 @@ impl Tracker {
         (url.as_str().len() <= 4096).then_some(url)
     }
 
-    async fn announce(&self, addr: SocketAddr, event: &str) -> Option<Response> {
-        let _slot = self.slots.acquire().await.ok()?;
-        let url = self.request(addr, event)?;
+    async fn announce(&self, addr: SocketAddr, event: &str) -> Result<Response, TrackerError> {
+        let _slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| TrackerError::Closed)?;
+        let url = self.request(addr, event).ok_or(TrackerError::Request)?;
         let mut res = fetch(&self.client, url).await?;
         let mut bytes = vec![];
-        while let Some(chunk) = res.chunk().await.ok()? {
+        while let Some(chunk) = res.chunk().await.map_err(|_| TrackerError::Read)? {
             if bytes.len() + chunk.len() > BODY_LIMIT {
-                return None;
+                return Err(TrackerError::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let mut reply = Response::decode(&bytes)?;
+        let mut reply = Response::decode(&bytes).ok_or(TrackerError::Response)?;
         reply.resolve().await;
-        Some(reply)
+        Ok(reply)
     }
 
     pub async fn run(
@@ -215,15 +226,18 @@ impl Tracker {
             let delay = tokio::select! {
                 _ = removed(&mut candidates, addr) => break,
                 response = self.announce(addr, event) => {
-                    if let Some(reply) = response {
-                        successes += 1;
-                        backoff = 5;
-                        self.publish(addr, reply, &tx, successes).await
-                    } else {
-                        let _ = tx.send(Event::Tracker(self.display(), addr, None)).await;
-                        let delay = backoff;
-                        backoff = (backoff * 2).min(300);
-                        delay
+                    match response {
+                        Ok(reply) => {
+                            successes += 1;
+                            backoff = 5;
+                            self.publish(addr, reply, &tx, successes).await
+                        }
+                        Err(error) => {
+                            self.notify(addr, Err(error), backoff, &tx).await;
+                            let delay = backoff;
+                            backoff = (backoff * 2).min(300);
+                            delay
+                        }
                     }
                 }
             };
@@ -251,10 +265,26 @@ impl Tracker {
             reply.interval.clamp(5, 30)
         };
         // 同一响应只占一个事件。队列满时由公告任务等待，避免丢掉后部的可达端点。
-        let _ = tx
-            .send(Event::Tracker(self.display(), addr, Some(reply.peers)))
+        self.notify(addr, Ok(reply.peers.into()), interval, tx)
             .await;
         interval
+    }
+
+    async fn notify(
+        &self,
+        addr: SocketAddr,
+        peers: Result<Arc<[SocketAddr]>, TrackerError>,
+        delay: u64,
+        tx: &Events,
+    ) {
+        let next = std::time::Instant::now() + Duration::from_secs(delay);
+        let _ = tx
+            .send(Event::Tracker(
+                self.display(),
+                addr,
+                TrackerStatus { peers, next },
+            ))
+            .await;
     }
 }
 
@@ -273,7 +303,7 @@ fn binary(out: &mut String, bytes: &[u8]) {
     }
 }
 
-async fn fetch(client: &Client, original: Url) -> Option<reqwest::Response> {
+async fn fetch(client: &Client, original: Url) -> Result<reqwest::Response, TrackerError> {
     let mut url = original.clone();
     for _ in 0..=3 {
         let response = client
@@ -281,30 +311,41 @@ async fn fetch(client: &Client, original: Url) -> Option<reqwest::Response> {
             .header("Cache-Control", "no-store")
             .send()
             .await
-            .ok()?;
+            .map_err(|err| {
+                if err.is_timeout() {
+                    TrackerError::Timeout
+                } else {
+                    TrackerError::Connection
+                }
+            })?;
         if response.status().is_success() {
-            return Some(response);
+            return Ok(response);
         }
         if !response.status().is_redirection() {
-            return None;
+            return Err(TrackerError::Http(response.status().as_u16()));
         }
-        let location = response.headers().get("location")?.to_str().ok()?;
-        url = url.join(location).ok()?;
+        let location = response
+            .headers()
+            .get("location")
+            .ok_or(TrackerError::Redirect)?
+            .to_str()
+            .map_err(|_| TrackerError::Redirect)?;
+        url = url.join(location).map_err(|_| TrackerError::Redirect)?;
         if !permitted(&url) || url.host() != original.host() {
-            return None;
+            return Err(TrackerError::Redirect);
         }
         if original.scheme() == "https" && url.scheme() != "https" {
-            return None;
+            return Err(TrackerError::Redirect);
         }
         if url.query().is_some() && url.query() != original.query() {
-            return None;
+            return Err(TrackerError::Redirect);
         }
         url.set_query(original.query());
         if url.as_str().len() > 4096 {
-            return None;
+            return Err(TrackerError::Redirect);
         }
     }
-    None
+    Err(TrackerError::RedirectLimit)
 }
 
 #[derive(Default)]

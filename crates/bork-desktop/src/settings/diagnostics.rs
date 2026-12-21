@@ -4,8 +4,8 @@ use crate::{
     icons::{Icon, accessible},
     style::{Text, bold, colors},
 };
-use bork_engine::{Diagnostics, DiscoverySource, Engine};
-use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
+use bork_engine::{Diagnostics, DiscoverySource, Engine, StunProbe, TrackerError, TrackerStatus};
+use eframe::egui::{self, RichText, Ui, vec2};
 use std::{
     io::{self, Write},
     path::Path,
@@ -21,39 +21,29 @@ impl Settings {
             self.refreshed = Some(Instant::now());
         }
         ui.ctx().request_repaint_after(second);
-        self.diagnostic_report(ui, lang, &app.engine);
-        ui.add_space(18.);
-        ui.horizontal(|ui| {
-            title(ui, lang.t("版本", "Version"));
+        title_row(ui, lang.t("版本", "Version"), |ui| {
             code(ui, crate::VERSION);
             app.updates.diagnostics(ui, lang, app.state.room.is_some());
         });
+
+        ui.add_space(12.);
+        self.diagnostic_report(ui, lang, &app.engine);
 
         let d = &self.report;
         ui.add_space(14.);
         ui.separator();
         ui.add_space(14.);
-        title_row(ui, lang.t("网络连接", "Network"), |ui| {
+        title_row(ui, lang.t("本机端点", "Local endpoint"), |ui| {
             if let Some(listen) = d.listen {
-                code(ui, format!("{}  {listen}", lang.t("本机 UDP", "Local UDP")));
+                code(ui, format!("{listen}  ·  UDP"));
+            } else if app.state.room.is_some() {
+                note(ui, lang.t("正在打开 UDP 端点", "Opening UDP endpoint"));
             } else {
                 note(ui, lang.t("未加入房间", "Not in a room"));
             }
         });
-        if d.listen.is_none() {
-            note(
-                ui,
-                lang.t(
-                    "加入房间后可查看候选地址和网络探测结果。",
-                    "Join a room to view candidate addresses and network checks.",
-                ),
-            );
-            return;
-        }
-        mapping(ui, d, lang);
         failures(ui, d, lang);
-        services(ui, d, lang);
-        addresses(ui, d, lang);
+        network_sections(ui, d, lang);
     }
 
     fn diagnostic_report(&mut self, ui: &mut Ui, lang: Text, engine: &Engine) {
@@ -139,10 +129,7 @@ fn title(ui: &mut Ui, label: &str) {
 }
 
 fn title_row(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        title(ui, label);
-        ui.with_layout(Layout::right_to_left(Align::Center), trailing);
-    });
+    columns(ui, 0.38, |ui| title(ui, label), trailing);
     ui.add_space(4.);
 }
 
@@ -186,45 +173,87 @@ fn field(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn mapping(ui: &mut Ui, d: &Diagnostics, lang: Text) {
-    let (rounds, packets) = (d.prediction_rounds, d.prediction_packets);
-    field(ui, lang.t("UDP 端口预测", "UDP port prediction"), |ui| {
-        code(
+fn section_title(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.);
+    title_row(ui, label, trailing);
+}
+
+fn port_prediction(ui: &mut Ui, d: &Diagnostics, lang: Text) {
+    section_title(ui, lang.t("UDP 端口预测", "UDP port prediction"), |ui| {
+        let rounds = d.prediction_rounds;
+        let packets = d.prediction_packets;
+        status(
             ui,
             lang.t(
-                &format!("已尝试 {rounds} 轮 · 已排队 {packets} 个探测包"),
-                &format!("Rounds: {rounds} · Probes queued: {packets}"),
+                &format!("{rounds} 轮  ·  已排队 {packets} 个探测包"),
+                &format!("Rounds: {rounds}  ·  Probes queued: {packets}"),
             ),
+            colors(ui).accent,
         );
     });
-    if let Some(protocols) = &d.gateway_protocols {
-        field(ui, lang.t("网关端口映射", "Port mapping"), |ui| {
-            if protocols.is_empty() {
-                note(
-                    ui,
-                    lang.t(
-                        "网关未提供可用协议",
-                        "No protocol available on this gateway",
-                    ),
-                );
-            } else {
-                code(ui, protocols.join(" · "));
-            }
-            if let Some(addr) = d.mapping {
-                code(ui, addr.to_string());
-            }
-        });
+}
+
+fn port_mapping(ui: &mut Ui, d: &Diagnostics, lang: Text) {
+    let palette = colors(ui);
+    let protocols = d.gateway_protocols.as_deref();
+    let (label, ink) = if d.mapping.is_some() {
+        (lang.t("已映射", "Mapped"), palette.green)
+    } else if !d.mapping_enabled {
+        (lang.t("已关闭", "Off"), palette.muted)
+    } else if protocols == Some(&[]) {
+        (
+            lang.t("无可用协议", "No protocol available"),
+            palette.warning,
+        )
+    } else if protocols.is_none() && d.failures.contains(&"gateway") {
+        (lang.t("探测失败", "Probe failed"), palette.warning)
+    } else if protocols.is_some() {
+        (lang.t("尚未映射", "Not mapped"), palette.muted)
+    } else {
+        (lang.t("等待网关响应", "Waiting for gateway"), palette.muted)
+    };
+    section_title(ui, lang.t("网关端口映射", "Port mapping"), |ui| {
+        status(ui, label, ink)
+    });
+    if let Some(addr) = d.mapping {
+        code(ui, addr.to_string());
+    }
+    if let Some(protocols) = protocols {
+        if !protocols.is_empty() {
+            note(
+                ui,
+                &format!(
+                    "{}  {}",
+                    lang.t("可用协议", "Available protocols"),
+                    protocols.join("  ·  ")
+                ),
+            );
+        } else if d.mapping.is_none() {
+            note(ui, mapping_impact(lang));
+        }
     }
 }
 
+fn mapping_impact(lang: Text) -> &'static str {
+    lang.t(
+        "没有端口映射时，部分成员可能无法与你直连。Bork 会继续尝试其他连接方式。通话正常就无需处理。",
+        "Without port mapping, some members may not be able to connect to you directly. Bork will try other ways to connect. If calls work, no action is needed.",
+    )
+}
+
 fn failures(ui: &mut Ui, d: &Diagnostics, lang: Text) {
-    // Tracker 按地址记录公告结果。即使详情折叠，也要让用户看见失败的公告。
+    // Tracker 按地址记录公告结果。在页面顶部汇总失败次数。
     let failed = d
         .trackers
         .values()
-        .filter(|result| result.is_none())
+        .filter(|result| result.peers.is_err())
         .count();
-    if d.failures.is_empty() && failed == 0 {
+    let stun = d.dns_errors.len()
+        + d.probes
+            .values()
+            .filter(|p| matches!(p, StunProbe::Timeout))
+            .count();
+    if d.failures.is_empty() && failed == 0 && stun == 0 {
         return;
     }
     field(ui, lang.t("发现服务异常", "Discovery errors"), |ui| {
@@ -235,8 +264,25 @@ fn failures(ui: &mut Ui, d: &Diagnostics, lang: Text) {
                     .selectable(true),
             );
         };
-        for error in &d.failures {
-            warn(error);
+        for &error in &d.failures {
+            if error == "gateway" {
+                warn(lang.t("自动端口映射探测失败", "Port mapping discovery failed"));
+                if d.mapping.is_none() && d.gateway_protocols.is_none() {
+                    warn(mapping_impact(lang));
+                }
+            } else {
+                warn(match error {
+                    "local" => lang.t("同机发现不可用", "Local discovery unavailable"),
+                    "mDNS" => lang.t("mDNS 发现不可用", "mDNS unavailable"),
+                    other => other,
+                });
+            }
+        }
+        if stun > 0 {
+            warn(lang.t(
+                &format!("{stun} 项 STUN 探测失败"),
+                &format!("Failed STUN probes: {stun}"),
+            ));
         }
         if failed > 0 {
             warn(lang.t(
@@ -247,87 +293,110 @@ fn failures(ui: &mut Ui, d: &Diagnostics, lang: Text) {
     });
 }
 
-fn results(ui: &mut Ui, label: &str, count: usize, empty: &str, contents: impl FnOnce(&mut Ui)) {
-    ui.add_space(6.);
-    if count == 0 {
-        ui.horizontal(|ui| {
-            ui.add_space(ui.spacing().indent);
-            ui.label(RichText::new(label).size(12.).color(colors(ui).text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| note(ui, empty));
+fn results(ui: &mut Ui, label: &str, is_empty: bool, empty: &str, contents: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.);
+    title(ui, label);
+    ui.add_space(4.);
+    if is_empty {
+        note(ui, empty);
+    } else {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.;
+            ui.spacing_mut().interact_size.y = 18.;
+            contents(ui);
         });
-        return;
     }
-    egui::CollapsingHeader::new(
-        RichText::new(format!("{label}  ·  {count}"))
-            .size(12.)
-            .color(colors(ui).text),
-    )
-    .id_salt(label)
-    .show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.;
-        contents(ui);
+}
+
+fn row(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    columns(ui, 0.53, left, right);
+}
+
+fn columns(ui: &mut Ui, split: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    let width = ui.available_width();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.;
+        ui.vertical(|ui| {
+            ui.set_width(width * split - 16.);
+            ui.horizontal_wrapped(left);
+        });
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.x = 10.;
+            ui.horizontal_wrapped(right);
+        });
     });
 }
 
-fn services(ui: &mut Ui, d: &Diagnostics, lang: Text) {
-    ui.add_space(10.);
-    let off = lang.t("已关闭", "Off");
-    let pending = lang.t("等待响应", "Waiting for a response");
-    results(
-        ui,
-        lang.t("STUN 探测", "STUN probes"),
-        d.stun.len(),
-        if d.stun_enabled { pending } else { off },
-        |ui| {
-            for (server, mapped) in &d.stun {
-                code(ui, format!("{server} → {mapped}"));
-            }
-        },
-    );
-    results(
-        ui,
-        lang.t("Tracker 公告", "Tracker announcements"),
-        d.trackers.len(),
-        if d.tracker_enabled { pending } else { off },
-        |ui| {
-            for ((server, addr), count) in &d.trackers {
-                code(ui, server.as_str());
-                if let Some(n) = count {
-                    code(
-                        ui,
-                        format!(
-                            "{addr}   ·   {} {n}",
-                            lang.t("返回地址数", "Addresses received")
-                        ),
-                    );
-                } else {
-                    code(
-                        ui,
-                        format!("{addr}   ·   {}", lang.t("公告失败", "Announcement failed")),
-                    );
-                }
-            }
-        },
-    );
+fn status(ui: &mut Ui, label: &str, color: egui::Color32) {
+    ui.add(egui::Label::new(RichText::new(label).font(bold(11.)).color(color)).wrap());
 }
 
-fn addresses(ui: &mut Ui, d: &Diagnostics, lang: Text) {
+fn network_sections(ui: &mut Ui, d: &Diagnostics, lang: Text) {
+    let offline = lang.t(
+        "加入房间后开始收集地址。",
+        "Address discovery starts when you join a room.",
+    );
     results(
         ui,
         lang.t("本机候选地址", "Local candidates"),
-        d.local.len(),
-        lang.t("正在收集", "Collecting"),
+        d.local.is_empty(),
+        if d.listen.is_some() {
+            lang.t("尚未发现可用的本机地址。", "No local addresses found yet.")
+        } else {
+            offline
+        },
         |ui| {
             for addr in &d.local {
-                code(ui, addr.to_string());
+                row(
+                    ui,
+                    |ui| code(ui, addr.to_string()),
+                    |ui| {
+                        if let Some(name) = d.interfaces.get(addr) {
+                            status(
+                                ui,
+                                if name.is_empty() {
+                                    lang.t("本机端点", "Local endpoint")
+                                } else {
+                                    lang.t("网卡", "Interface")
+                                },
+                                colors(ui).accent,
+                            );
+                            if !name.is_empty() {
+                                note(ui, name);
+                            }
+                        }
+                        if Some(*addr) == d.mapping {
+                            status(ui, lang.t("端口映射", "Port mapping"), colors(ui).accent);
+                        }
+                        for (server, mapped) in &d.stun {
+                            if mapped == addr {
+                                status(ui, lang.t("STUN 响应", "STUN response"), colors(ui).accent);
+                                note(ui, &server.to_string());
+                            }
+                        }
+                    },
+                );
             }
         },
     );
+    if d.listen.is_some() {
+        port_prediction(ui, d, lang);
+        port_mapping(ui, d, lang);
+    }
+    services(ui, d, lang);
     results(
         ui,
         lang.t("远端候选地址", "Remote candidates"),
-        d.remote.len(),
-        lang.t("尚未收到", "None received yet"),
+        d.remote.is_empty(),
+        if d.listen.is_some() {
+            lang.t(
+                "尚未收到其他成员的地址。",
+                "No remote addresses received yet.",
+            )
+        } else {
+            offline
+        },
         |ui| {
             for (addr, hint) in &d.remote {
                 let source = match hint.source {
@@ -337,12 +406,255 @@ fn addresses(ui: &mut Ui, d: &Diagnostics, lang: Text) {
                     DiscoverySource::Topology => lang.t("拓扑", "Topology"),
                     DiscoverySource::Recent => lang.t("最近连接", "Recent"),
                 };
-                let ttl = hint
-                    .expires
-                    .saturating_duration_since(Instant::now())
-                    .as_secs();
-                code(ui, format!("{addr}   {source} · {ttl}s"));
+                let ttl = remaining(hint.expires);
+                row(
+                    ui,
+                    |ui| code(ui, addr.to_string()),
+                    |ui| {
+                        status(ui, source, colors(ui).accent);
+                        note(
+                            ui,
+                            lang.t(&format!("{ttl} 秒后过期"), &format!("Expires in {ttl}s")),
+                        );
+                    },
+                );
             }
         },
     );
+}
+
+fn remaining(deadline: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64()
+        .ceil() as u64
+}
+
+fn services(ui: &mut Ui, d: &Diagnostics, lang: Text) {
+    let empty = |enabled: bool| {
+        if !enabled {
+            lang.t("已关闭", "Off")
+        } else if d.listen.is_none() {
+            lang.t("加入房间后启动。", "Starts when you join a room.")
+        } else {
+            lang.t("等待响应", "Waiting for a response")
+        }
+    };
+    results(
+        ui,
+        lang.t("STUN 探测", "STUN probes"),
+        d.probes.is_empty() && d.dns_errors.is_empty(),
+        empty(d.stun_enabled),
+        |ui| {
+            for server in &d.dns_errors {
+                row(
+                    ui,
+                    |ui| code(ui, server),
+                    |ui| {
+                        status(
+                            ui,
+                            lang.t("未解析到可用地址", "No usable DNS result"),
+                            colors(ui).warning,
+                        )
+                    },
+                );
+            }
+            for (index, (server, probe)) in d.probes.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(6.);
+                }
+                row(
+                    ui,
+                    |ui| {
+                        code(
+                            ui,
+                            format!(
+                                "{server}  ·  {}",
+                                if server.is_ipv4() { "IPv4" } else { "IPv6" }
+                            ),
+                        );
+                    },
+                    |ui| match probe {
+                        StunProbe::Waiting => note(ui, lang.t("探测中", "Probing")),
+                        StunProbe::Timeout => status(
+                            ui,
+                            lang.t("未收到有效响应", "No valid response"),
+                            colors(ui).warning,
+                        ),
+                        StunProbe::Success(elapsed) => {
+                            let ms = elapsed.as_millis().max(1);
+                            status(
+                                ui,
+                                lang.t(&format!("耗时 {ms} ms"), &format!("{ms} ms")),
+                                colors(ui).green,
+                            );
+                        }
+                    },
+                );
+                if let Some(mapped) = d.stun.get(server) {
+                    let label = if matches!(probe, StunProbe::Timeout) {
+                        lang.t("上次映射", "Last mapping")
+                    } else {
+                        lang.t("映射地址", "Mapped address")
+                    };
+                    note(ui, &format!("{label}  {mapped}"));
+                }
+            }
+        },
+    );
+    results(
+        ui,
+        lang.t("Tracker 公告", "Tracker announcements"),
+        d.trackers.is_empty(),
+        empty(d.tracker_enabled),
+        |ui| {
+            let mut items = d.trackers.iter().peekable();
+            while let Some(((provider, _), _)) = items.peek().copied() {
+                let palette = colors(ui);
+                egui::Frame::new()
+                    .fill(palette.surface)
+                    .stroke(palette.border)
+                    .corner_radius(7)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        code(ui, provider);
+                        ui.separator();
+                        while let Some(((_, addr), announcement)) =
+                            items.next_if(|((site, _), _)| site == provider)
+                        {
+                            ui.push_id((provider, addr), |ui| {
+                                tracker_row(ui, lang, *addr, announcement)
+                            });
+                            if items.peek().is_some_and(|((site, _), _)| site == provider) {
+                                ui.add_space(6.);
+                            }
+                        }
+                    });
+            }
+        },
+    );
+}
+
+fn tracker_row(ui: &mut Ui, lang: Text, addr: std::net::SocketAddr, announcement: &TrackerStatus) {
+    let secs = remaining(announcement.next);
+    let row = ui
+        .scope_builder(
+            egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
+            |ui| {
+                ui.set_width(ui.available_width());
+                row(
+                    ui,
+                    |ui| {
+                        note(ui, lang.t("请求地址", "Request address"));
+                        code(ui, addr.to_string());
+                    },
+                    |ui| {
+                        if announcement.peers.is_err() {
+                            status(
+                                ui,
+                                lang.t("公告失败", "Announcement failed"),
+                                colors(ui).warning,
+                            );
+                        }
+                        if secs == 0 {
+                            note(ui, lang.t("公告中", "Announcing"));
+                        } else {
+                            note(
+                                ui,
+                                lang.t(
+                                    &format!("{secs} 秒后再次公告"),
+                                    &format!("Next announcement in {secs}s"),
+                                ),
+                            );
+                        }
+                    },
+                )
+            },
+        )
+        .response;
+    let dismissed = row.id.with("dismissed");
+    let active = row.has_focus() || egui::Tooltip::should_show_tooltip(&row, true);
+    if !active {
+        ui.data_mut(|d| d.remove::<bool>(dismissed));
+        return;
+    }
+    if ui.data(|d| d.get_temp::<bool>(dismissed).unwrap_or_default()) {
+        return;
+    }
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.data_mut(|d| d.insert_temp(dismissed, true));
+        return;
+    }
+    let wide = announcement
+        .peers
+        .as_ref()
+        .is_ok_and(|peers| peers.iter().any(std::net::SocketAddr::is_ipv6));
+    let width = if wide { 340.0_f32 } else { 194.0_f32 }
+        .min((ui.ctx().content_rect().width() - 40.).max(0.));
+    let mut tip = egui::Tooltip::for_widget(&row).gap(2.).width(width);
+    tip.popup = tip.popup.align(egui::RectAlign::BOTTOM_END).frame(
+        crate::style::popup_frame(ui.ctx())
+            .inner_margin(12)
+            .corner_radius(8),
+    );
+    tip.show(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.spacing_mut().interact_size.y = 16.;
+        tracker_details(ui, lang, announcement);
+    });
+}
+
+fn tracker_details(ui: &mut Ui, lang: Text, announcement: &TrackerStatus) {
+    let palette = colors(ui);
+    if announcement.peers.is_err() {
+        status(ui, lang.t("Tracker 错误", "Tracker error"), palette.warning);
+    } else {
+        status(
+            ui,
+            lang.t("本次返回的地址", "Addresses received"),
+            palette.strong,
+        );
+    }
+    match &announcement.peers {
+        Err(error) => {
+            let label = match error {
+                TrackerError::Http(code) => &format!("HTTP {code}"),
+                TrackerError::Timeout => lang.t("请求超时", "Timeout"),
+                TrackerError::Connection => lang.t("无法连接 Tracker", "Connection failed"),
+                TrackerError::Read => lang.t("读取响应失败", "Incomplete response"),
+                TrackerError::TooLarge => lang.t("响应超过大小限制", "Response too large"),
+                TrackerError::Redirect => lang.t("重定向地址不可用", "Invalid redirect"),
+                TrackerError::RedirectLimit => lang.t("重定向次数过多", "Too many redirects"),
+                TrackerError::Request => lang.t("请求地址无效", "Invalid request"),
+                TrackerError::Closed => lang.t("公告已停止", "Closed"),
+                TrackerError::Response => lang.t("Tracker 响应无效", "Invalid response"),
+            };
+            note(ui, label);
+        }
+        Ok(peers) if peers.is_empty() => note(
+            ui,
+            lang.t("本次公告未返回可用地址。", "No usable addresses returned."),
+        ),
+        Ok(peers) => {
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(160.)
+                .show(ui, |ui| {
+                    for addr in peers.iter() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(addr.to_string())
+                                    .monospace()
+                                    .size(11.)
+                                    .color(colors(ui).accent),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                });
+        }
+    }
 }
