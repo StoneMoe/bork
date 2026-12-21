@@ -1,17 +1,10 @@
-use std::{env, process::Command};
+#[path = "../version.rs"]
+mod version;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=BORK_VERSION");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        println!("cargo:rerun-if-changed=../../.git/{branch}");
-    }
-    let version = env::var("BORK_VERSION")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| git(&["describe", "--tags", "--always"]))
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
-    println!("cargo:rustc-env=BORK_VERSION={version}");
+    let version = version::configure();
+    #[cfg(not(windows))]
+    let _ = version;
     #[cfg(windows)]
     {
         use winresource::{VersionInfo, WindowsResource};
@@ -38,11 +31,4 @@ fn main() {
             .compile()
             .expect("无法嵌入 Bork 应用资源");
     }
-}
-
-fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }

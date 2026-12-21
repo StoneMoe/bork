@@ -21,12 +21,26 @@ pub struct AudioPacket {
 
 type ReplayKey = (PeerId, [u8; 16], u8);
 
+#[derive(Clone, Copy, Default)]
+pub struct ScreenPaths {
+    pub copies: usize,
+    pub max_extra_rtt: Option<Duration>, // 还有第一跳未确认共享参数或缺少延迟样本时为空。
+}
+
+impl ScreenPaths {
+    pub fn stable(self) -> bool {
+        self.max_extra_rtt
+            .is_some_and(|d| d <= Duration::from_millis(20))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Streams {
     pub screen: Option<Screen>,
     resume_at: Option<Instant>, // 本次共享预计或最近一次恢复的时刻。
     pub video: video::Assembly,
     watching: Option<(PeerId, [u8; 16])>,
+    decoders: VideoCodecs,
     pub viewers: BTreeMap<PeerId, Vec<PeerId>>, // 本机共享的直发对象及各自的转发目标。
     voice_seq: u64,
     screen_seq: u64,
@@ -49,13 +63,20 @@ impl Streams {
         }
     }
 
-    pub fn state_for(&self, id: PeerId) -> Bytes {
+    pub fn state_for(&self, id: PeerId, peer: &Peer) -> Bytes {
         let watch = self
             .watching
             .filter(|(owner, _)| id == *owner)
             .map_or([0; 16], |(_, stream)| stream);
         let targets = self.viewers.get(&id).map_or(&[][..], Vec::as_slice);
-        video::state(self.screen, watch, targets)
+        let codecs = peer.supports(Capability::ScreenCodecs).then(|| {
+            if watch == [0; 16] {
+                VideoCodecs::default()
+            } else {
+                self.decoders
+            }
+        });
+        video::state(self.screen, watch, targets, codecs)
     }
 
     fn record(&mut self, key: ReplayKey, sequence: u64, now: Instant) {
@@ -104,24 +125,42 @@ impl Room {
         self.streams.screen
     }
 
+    /// 按实际的观看请求求交集。换流后等待对端跟随期间，沿用上次请求，避免短暂误判为无人观看。
+    pub fn viewer_codecs(&self) -> Option<VideoCodecs> {
+        self.peers
+            .values()
+            .filter(|p| p.viewing.stream != [0; 16] && p.path().is_some())
+            .map(Peer::decoders)
+            .reduce(VideoCodecs::common)
+    }
+
     /// 只有实际观看所需的每条第一跳都已就绪，才按出口副本数估算升档余量。
     pub fn stable_screen_targets(&self) -> usize {
+        let paths = self.screen_paths();
+        if paths.stable() { paths.copies } else { 0 }
+    }
+
+    pub fn screen_paths(&self) -> ScreenPaths {
         if self.screen().is_none_or(|s| s.paused) {
-            return 0;
+            return ScreenPaths::default();
         }
         let targets = &self.streams.viewers;
-        for id in targets.keys() {
-            let Some(peer) = self.peers.get(id) else {
-                return 0;
-            };
-            let delay = peer.active.as_ref().and_then(Link::extra_rtt);
-            if peer.reliable.pending(Channel::Screen)
-                || delay.is_none_or(|d| d > Duration::from_millis(20))
-            {
-                return 0;
+        let max_extra_rtt = targets.keys().try_fold(Duration::ZERO, |max, id| {
+            let peer = self.peers.get(id)?;
+            if peer.reliable.pending(Channel::Screen) {
+                return None;
             }
+            Some(max.max(peer.active.as_ref()?.extra_rtt()?))
+        });
+        ScreenPaths {
+            copies: targets.len(),
+            max_extra_rtt,
         }
-        targets.len()
+    }
+
+    pub fn screen_retry_in(&self) -> Option<Duration> {
+        self.screen().filter(|s| s.paused)?;
+        Some(self.streams.resume_at?.saturating_duration_since(self.now))
     }
 
     pub fn screen_of(&self, id: PeerId) -> Option<Screen> {
@@ -141,6 +180,9 @@ impl Room {
         let paused = self.screen().is_some_and(|s| s.paused);
         if format.is_none() {
             self.streams.resume_at = None;
+            for peer in self.peers.values_mut() {
+                peer.viewing.stream = [0; 16];
+            }
         }
         self.streams.screen = format.map(|format| {
             let mut stream = [0; 16];
@@ -187,33 +229,50 @@ impl Room {
     fn publish_screen(&mut self, out: &mut Actions) {
         for (&id, peer) in self.peers.iter_mut().filter(|(_, p)| p.path().is_some()) {
             peer.reliable
-                .queue(Channel::Screen, self.streams.state_for(id));
+                .queue(Channel::Screen, self.streams.state_for(id, peer));
         }
         self.next_reliable = Some(self.now);
         out.push(Action::Changed);
     }
 
-    pub(super) fn watch(&mut self, owner: Option<PeerId>) {
+    pub(super) fn sync_screen_codecs(&mut self, id: PeerId, out: &mut Actions) {
+        // 共享通道可能先送达观看请求。现在才能使用其中的扩展能力。
+        if self.screen().is_some() {
+            self.refresh_viewers(out);
+        } else if self.streams.watching.is_none_or(|(owner, _)| owner != id) {
+            return;
+        }
+        let peer = self.peers.get_mut(&id).unwrap();
+        peer.reliable
+            .queue(Channel::Screen, self.streams.state_for(id, peer));
+        self.next_reliable = Some(self.now);
+    }
+
+    pub(super) fn watch(&mut self, owner: Option<PeerId>, codecs: VideoCodecs) {
         let next = owner
             .filter(|&id| id != self.local)
             .and_then(|id| Some((id, self.screen_of(id)?.stream)));
-        if self.streams.watching == next {
+        if self.streams.watching == next && self.streams.decoders == codecs {
             return;
         }
+        self.streams.decoders = codecs;
         let previous = std::mem::replace(&mut self.streams.watching, next);
+        let changed = previous != next;
         let previous = previous.filter(|(id, _)| next.is_none_or(|(owner, _)| owner != *id));
         for (id, _) in previous.into_iter().chain(next) {
-            self.streams.video.forget(id);
+            if changed {
+                self.streams.video.forget(id);
+            }
             if let Some(peer) = self.peers.get_mut(&id) {
                 peer.reliable
-                    .queue(Channel::Screen, self.streams.state_for(id));
+                    .queue(Channel::Screen, self.streams.state_for(id, peer));
                 self.next_reliable = Some(self.now);
             }
         }
     }
 
     pub(super) fn receive_screen(&mut self, id: PeerId, payload: &[u8], out: &mut Actions) {
-        let Some((screen, viewing)) = video::parse_state(payload, self.local) else {
+        let Some((screen, mut viewing)) = video::parse_state(payload, self.local) else {
             return;
         };
         let peer = self.peers.get_mut(&id).unwrap();
@@ -222,16 +281,26 @@ impl Room {
             self.streams.video.forget(id);
             out.push(Action::Changed);
         }
-        let changed = peer.viewing.stream != viewing.stream;
+        if self
+            .streams
+            .screen
+            .is_none_or(|s| s.stream != viewing.stream)
+        {
+            viewing.stream = [0; 16];
+            viewing.codecs = VideoCodecs::default();
+        }
+        let changed =
+            peer.viewing.stream != viewing.stream || peer.viewing.codecs != viewing.codecs;
         peer.viewing = viewing;
         if changed {
             self.refresh_viewers(out);
+            out.push(Action::Changed);
         }
     }
 
     fn viewer_plan(&self) -> BTreeMap<PeerId, Vec<PeerId>> {
         self.screen().map_or_else(BTreeMap::new, |s| {
-            topology::screen_fanout(&self.peers, s.stream, self.now)
+            topology::screen_fanout(&self.peers, s, self.now)
         })
     }
 
@@ -256,7 +325,7 @@ impl Room {
             {
                 // 分配经可靠通道确认后才向此节点恢复发送，并由确认触发关键帧。
                 peer.reliable
-                    .queue(Channel::Screen, self.streams.state_for(id));
+                    .queue(Channel::Screen, self.streams.state_for(id, peer));
                 self.next_reliable = Some(self.now);
             }
             need_key |=
@@ -454,7 +523,9 @@ impl Room {
             return false;
         }
         // 中转节点验证分片后直接转发，只有当前观看的画面需要分配重组缓冲。
-        if self.streams.watching != Some((source, screen.stream)) {
+        if self.streams.watching != Some((source, screen.stream))
+            || !self.streams.decoders.supports(screen.format.profile)
+        {
             return true;
         }
         if let Some(chunk) = self.streams.video.insert(source, unit, self.now, part) {

@@ -839,6 +839,65 @@ fn first_eligible_bridge_exchange_rechecks_known_direct_addresses() {
 }
 
 #[test]
+fn codec_choice_follows_viewers_including_those_behind_a_bridge() {
+    let mut net = Network::new(3);
+    net.hint(0, 1);
+    net.hint(2, 1);
+    net.tick(3500);
+    assert!(
+        net.member(0, 2)
+            .client
+            .unwrap()
+            .supports(Capability::ScreenCodecs)
+    );
+
+    let advanced = VideoCodecs::new(true, true);
+    let watch = |codecs| Input::WatchWithCodecs(identity(0), codecs);
+    net.feed(0, share());
+    net.tick(100);
+    net.feed(2, watch(advanced));
+    net.tick(100);
+    assert_eq!(net.rooms[0].viewer_codecs(), Some(advanced));
+
+    net.feed(
+        0,
+        Input::Screen(Some(VideoFormat {
+            profile: Profile::Av1,
+            width: 1920,
+            height: 1080,
+        })),
+    );
+    net.tick(100);
+    assert_eq!(net.rooms[0].viewer_codecs(), Some(advanced));
+    assert_eq!(
+        net.member(2, 0).screen.unwrap().format.profile,
+        Profile::Av1
+    );
+    net.feed(2, watch(advanced));
+    net.tick(100);
+    net.feed(0, frame(true));
+    assert!(matches!(&net.flush()[..], [(2, Action::Video { .. })]));
+
+    // 中转者开始观看，但尚未报告可用的解码器。
+    net.feed(1, Input::Watch(Some(identity(0))));
+    net.tick(100);
+    assert_eq!(net.rooms[0].viewer_codecs(), Some(VideoCodecs::default()));
+    net.feed(0, frame(true));
+    assert!(net.queue.is_empty());
+    net.feed(1, watch(VideoCodecs::new(true, false)));
+    net.tick(100);
+    assert_eq!(
+        net.rooms[0].viewer_codecs(),
+        Some(VideoCodecs::new(true, false))
+    );
+    net.feed(1, Input::Watch(None));
+    net.tick(100);
+    assert_eq!(net.rooms[0].viewer_codecs(), Some(advanced));
+    net.feed(0, frame(true));
+    assert!(matches!(&net.flush()[..], [(2, Action::Video { .. })]));
+}
+
+#[test]
 fn sharing_only_reaches_viewers_across_a_bridge_and_stops_on_unwatch() {
     let mut net = Network::new(3);
     net.hint(0, 1);

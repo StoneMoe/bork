@@ -3,7 +3,7 @@ use bytes::{Buf, BufMut};
 
 pub const MAX_CHUNK: usize = 256 * 1024;
 const MAX_BUFFERED: usize = 4 * 1024 * 1024;
-pub(super) const MAX_AGE: Duration = Duration::from_millis(750);
+pub const MAX_AGE: Duration = Duration::from_millis(750);
 const HEADER: usize = 23;
 const FRAGMENT: usize = protocol::MEDIA_PAYLOAD - HEADER;
 
@@ -12,6 +12,86 @@ const FRAGMENT: usize = protocol::MEDIA_PAYLOAD - HEADER;
 pub enum Profile {
     Baseline = 1,
     Main = 2,
+    Hevc = 3, // HEVC Main，8 位 4:2:0，Annex B。
+    Av1 = 4,  // AV1 Main，8 位 4:2:0，带长度的 OBU。
+}
+
+impl Profile {
+    pub fn is_h264(self) -> bool {
+        matches!(self, Self::Baseline | Self::Main)
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Hevc => 1,
+            Self::Av1 => 2,
+            _ => 0,
+        }
+    }
+}
+
+// 旧版快照从档次开始。扩展快照使用独立标记，允许两条有序通道先后到达。
+const CODEC_STATE: u8 = 0x80;
+
+/// H.264 始终作为兼容格式。区分缺少能力和实际失败，后者不在同一次共享内重试。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoCodecs {
+    available: u8,
+    failed: u8,
+}
+
+impl std::fmt::Debug for VideoCodecs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("H.264")?;
+        for (profile, name) in [(Profile::Hevc, "H.265"), (Profile::Av1, "AV1")] {
+            if self.supports(profile) {
+                write!(f, "+{name}")?;
+            } else if self.failed(profile) {
+                write!(f, " ({name} 失败)")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VideoCodecs {
+    pub fn new(hevc: bool, av1: bool) -> Self {
+        Self {
+            available: u8::from(hevc) | u8::from(av1) << 1,
+            failed: 0,
+        }
+    }
+
+    pub fn supports(self, profile: Profile) -> bool {
+        profile.is_h264() || self.available & profile.bit() != 0
+    }
+
+    pub fn failed(self, profile: Profile) -> bool {
+        self.failed & profile.bit() != 0
+    }
+
+    pub fn reject(&mut self, profile: Profile) {
+        self.failed |= profile.bit();
+        self.available &= !self.failed;
+    }
+
+    pub fn remember_failures(&mut self, other: Self) {
+        self.failed |= other.failed;
+        self.available &= !self.failed;
+    }
+
+    pub fn common(self, other: Self) -> Self {
+        Self {
+            available: self.available & other.available,
+            failed: self.failed | other.failed,
+        }
+    }
+
+    fn decode(bits: u8) -> Option<Self> {
+        let available = bits & 3;
+        let failed = bits >> 2;
+        (failed <= 3 && available & failed == 0).then_some(Self { available, failed })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,18 +125,33 @@ pub struct Screen {
 pub(super) struct Viewing {
     pub stream: [u8; 16],     // 对方想从本机收看的共享。全零表示不看。
     pub forward: Vec<PeerId>, // 对方要求本机转发其画面和系统声音的目标。
+    pub codecs: VideoCodecs,
 }
 
 // 共享状态、观看需求和转发分配共用一份全量快照，可靠通道合并更新时不会丢掉其中一项。
-pub(super) fn state(screen: Option<Screen>, watching: [u8; 16], targets: &[PeerId]) -> Bytes {
-    let mut out = Vec::with_capacity(42 + targets.len() * 16);
+pub(super) fn state(
+    screen: Option<Screen>,
+    watching: [u8; 16],
+    targets: &[PeerId],
+    codecs: Option<VideoCodecs>,
+) -> Bytes {
+    let mut out = Vec::with_capacity(43 + targets.len() * 16);
+    if let Some(codecs) = codecs {
+        out.put_u8(CODEC_STATE | codecs.available | codecs.failed << 2);
+    }
     if let Some(Screen {
         stream,
         format,
         paused,
     }) = screen
     {
-        out.put_u8(format.profile as u8);
+        // 旧端需要能列出共享并发起观看。实际发包前还会检查观看能力。
+        let profile = if codecs.is_none() && !format.profile.is_h264() {
+            Profile::Main
+        } else {
+            format.profile
+        };
+        out.put_u8(profile as u8);
         out.put_u16(format.width);
         out.put_u16(format.height);
         out.extend_from_slice(&stream);
@@ -70,11 +165,23 @@ pub(super) fn state(screen: Option<Screen>, watching: [u8; 16], targets: &[PeerI
 }
 
 pub(super) fn parse_state(body: &[u8], local: PeerId) -> Option<(Option<Screen>, Viewing)> {
+    let (codecs, body) = match body.split_first()? {
+        (&tag, rest) if tag & CODEC_STATE != 0 => (VideoCodecs::decode(tag ^ CODEC_STATE)?, rest),
+        (&(0..=2), _) => (VideoCodecs::default(), body),
+        _ => return None,
+    };
     let (base, rest) = body.split_first_chunk::<22>()?;
     let screen = parse_screen(base).ok()?;
     let (&stream, assignment) = rest.split_first_chunk::<16>()?;
     let forward = topology::decode_assignment(assignment, local)?;
-    Some((screen, Viewing { stream, forward }))
+    Some((
+        screen,
+        Viewing {
+            stream,
+            forward,
+            codecs,
+        },
+    ))
 }
 
 fn parse_screen(raw: &[u8; 22]) -> Result<Option<Screen>, ()> {
@@ -85,6 +192,8 @@ fn parse_screen(raw: &[u8; 22]) -> Result<Option<Screen>, ()> {
     let profile = match body.get_u8() {
         1 => Profile::Baseline,
         2 => Profile::Main,
+        3 => Profile::Hevc,
+        4 => Profile::Av1,
         _ => return Err(()),
     };
     let format = VideoFormat {
@@ -124,7 +233,7 @@ impl VideoMeta {
 #[derive(Clone, Debug)]
 pub struct VideoChunk {
     pub meta: VideoMeta,
-    pub data: Bytes, // 一帧 H.264 Annex-B。
+    pub data: Bytes, // 按当前共享格式编码的一帧，关键帧自带解码配置。
 }
 
 impl VideoChunk {

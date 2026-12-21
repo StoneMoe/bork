@@ -203,13 +203,14 @@ pub(super) fn fanout(
 
 pub(super) fn screen_fanout(
     peers: &BTreeMap<PeerId, Peer>,
-    stream: [u8; 16],
+    screen: super::Screen,
     now: Instant,
 ) -> BTreeMap<PeerId, Vec<PeerId>> {
     let mut plan: BTreeMap<PeerId, Vec<PeerId>> = BTreeMap::new();
     let mut direct = Vec::new();
     for (&id, peer) in peers {
-        if peer.viewing.stream != stream {
+        if peer.viewing.stream != screen.stream || !peer.decoders().supports(screen.format.profile)
+        {
             continue;
         }
         match peer.path() {
@@ -218,6 +219,12 @@ pub(super) fn screen_fanout(
             None => {}
         }
     }
+    // 仅转发时无需解码。若中转者自己也开始观看，换流前不能再把不兼容的帧交给它。
+    plan.retain(|via, _| {
+        peers.get(via).is_some_and(|peer| {
+            peer.viewing.stream != screen.stream || peer.decoders().supports(screen.format.profile)
+        })
+    });
     // 视频单路带宽大，避免让同一人给几十个观看者转发。全互连时两跳各发约 √N 份。
     let limit = direct.len().isqrt();
     for id in direct {

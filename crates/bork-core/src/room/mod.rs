@@ -1,4 +1,5 @@
 //! 一个 Room 对应一次入房。宿主提供单调时间和随机种子，并按输出执行 I/O。
+mod client;
 mod discovery;
 mod file;
 mod link;
@@ -21,6 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub use client::{Capability, ClientInfo};
 pub use discovery::{Candidate, Hint, Source, public_endpoint};
 use discovery::{PROBE_INTERVAL, normalize, valid_address};
 pub use file::{
@@ -30,8 +32,9 @@ pub use file::{
 pub use link::UploadProbe;
 use link::{Link, Outbound, PING_INTERVAL};
 use reliable::{Channel, Reliable};
-pub use streams::{AudioKind, AudioPacket};
-pub use video::{MAX_CHUNK, Profile, Screen, VideoChunk, VideoFormat, VideoMeta};
+pub use streams::{AudioKind, AudioPacket, ScreenPaths};
+pub use video::MAX_AGE as VIDEO_MAX_AGE;
+pub use video::{MAX_CHUNK, Profile, Screen, VideoChunk, VideoCodecs, VideoFormat, VideoMeta};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MemberState {
@@ -114,6 +117,7 @@ pub enum Input<'a> {
     Screen(Option<VideoFormat>),
     PauseScreen,
     Watch(Option<PeerId>),
+    WatchWithCodecs(PeerId, VideoCodecs),
     Video(VideoChunk),
     File(TransferId, Result<FileResult, FileError>),
     Tick,
@@ -153,6 +157,7 @@ pub struct Member {
     pub id: PeerId,
     pub session_id: [u8; 16],
     pub state: MemberState,
+    pub client: Option<ClientInfo>,
     pub screen: Option<Screen>,
     pub path: Path,
     pub rtt: Option<Duration>,
@@ -165,6 +170,7 @@ struct Peer {
     member: MemberState,
     screen: Option<Screen>,
     viewing: video::Viewing,
+    client: Option<ClientInfo>,
     neighbors: BTreeSet<PeerId>,
     expires: Option<Instant>,
     forward_to: Vec<PeerId>,
@@ -172,6 +178,20 @@ struct Peer {
 }
 
 impl Peer {
+    fn supports(&self, capability: Capability) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.supports(capability))
+    }
+
+    fn decoders(&self) -> VideoCodecs {
+        if self.supports(Capability::ScreenCodecs) {
+            self.viewing.codecs
+        } else {
+            VideoCodecs::default()
+        }
+    }
+
     fn path(&self) -> Option<Path> {
         self.active
             .as_ref()
@@ -195,6 +215,7 @@ impl Peer {
         self.member = MemberState::default();
         self.screen = None;
         self.viewing = video::Viewing::default();
+        self.client = None;
         self.forward_to.clear();
         self.neighbors.clear();
         self.expires = None;
@@ -262,6 +283,7 @@ impl Room {
                 id,
                 session_id: *link.hello().session_id(),
                 state: peer.member.clone(),
+                client: peer.client.clone(),
                 screen: peer.screen,
                 path: link.path(),
                 rtt: link.rtt,
@@ -298,7 +320,8 @@ impl Room {
             } => self.send_audio(kind, timestamp, data, deadline, out),
             Input::Screen(format) => self.set_screen(format, out),
             Input::PauseScreen => self.pause_screen(out),
-            Input::Watch(owner) => self.watch(owner),
+            Input::Watch(owner) => self.watch(owner, VideoCodecs::default()),
+            Input::WatchWithCodecs(owner, codecs) => self.watch(Some(owner), codecs),
             Input::Video(frame) => self.send_video(frame, out),
             Input::File(id, result) => self.file_result(id, result, out),
             Input::Tick => self.tick(out),

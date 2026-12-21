@@ -406,6 +406,13 @@ impl Reliable {
         }
     }
 
+    // 新会话把成员状态和能力声明一起编号。两者都能立即发送，后续静音更新也不会覆盖声明。
+    pub fn start_member(&mut self, state: Bytes) {
+        let flow = &mut self.flows[Channel::Member as usize - 1];
+        flow.queue(state, &mut self.queued);
+        flow.queue(super::ClientInfo::announcement(), &mut self.queued);
+    }
+
     pub fn queue(&mut self, channel: Channel, bytes: Bytes) -> bool {
         let index = channel as usize - 1;
         if channel.state() && self.pending(channel) {

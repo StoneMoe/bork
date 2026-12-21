@@ -164,9 +164,13 @@ impl Room {
         }
         let path = peer.path();
         if pending || before.is_none() {
-            peer.reliable.queue(Channel::Member, self.state.encode());
+            if pending {
+                peer.reliable.start_member(self.state.encode());
+            } else {
+                peer.reliable.queue(Channel::Member, self.state.encode());
+            }
             peer.reliable
-                .queue(Channel::Screen, self.streams.state_for(id));
+                .queue(Channel::Screen, self.streams.state_for(id, peer));
             self.next_reliable = Some(self.now);
         }
         if pending || before != path {

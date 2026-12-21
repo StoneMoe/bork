@@ -257,6 +257,10 @@ impl Room {
     }
 
     fn receive_member(&mut self, id: PeerId, payload: &[u8], out: &mut Actions) {
+        if let Some(info) = ClientInfo::decode(payload) {
+            self.receive_client(id, info, out);
+            return;
+        }
         let Some(member) = MemberState::decode(payload) else {
             return;
         };
@@ -265,6 +269,18 @@ impl Room {
             peer.member = member;
             out.push(Action::Changed);
         }
+    }
+
+    fn receive_client(&mut self, id: PeerId, info: ClientInfo, out: &mut Actions) {
+        let peer = self.peers.get_mut(&id).unwrap();
+        if peer.client.is_some() {
+            return;
+        }
+        peer.client = Some(info);
+        if peer.supports(Capability::ScreenCodecs) {
+            self.sync_screen_codecs(id, out);
+        }
+        out.push(Action::Changed);
     }
 
     pub(super) fn poll_reliable(&mut self, out: &mut Actions) {
