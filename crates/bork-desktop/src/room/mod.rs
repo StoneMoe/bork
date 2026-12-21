@@ -24,6 +24,7 @@ use std::{
 #[derive(Default)]
 pub struct RoomUi {
     pub fullscreen: bool,
+    pub(crate) tunnel_dismissed: bool,
     #[cfg(windows)]
     picker: Option<picker::SourcePicker>,
     selected: Option<(PeerId, [u8; 16])>,

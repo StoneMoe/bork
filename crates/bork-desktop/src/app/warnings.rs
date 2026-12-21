@@ -8,6 +8,7 @@ use eframe::egui::{self, Rect, RichText, Ui, UiBuilder, vec2};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Warning {
+    tunnel: bool,
     icon: Icon,
     title: String,
     detail: String,
@@ -16,6 +17,7 @@ pub(super) struct Warning {
 impl Warning {
     fn new(icon: Icon, title: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
+            tunnel: false,
             icon,
             title: title.into(),
             detail: detail.into(),
@@ -155,15 +157,17 @@ impl App {
                     e,
                 )
             }),
-            state.room.as_ref().filter(|room| room.via_tunnel).map(|_| {
-                Warning::new(
+            state.room.as_ref().filter(|room| room.via_tunnel && !self.room.tunnel_dismissed).map(|_| {
+                let mut warning = Warning::new(
                     Icon::Warning,
                     lang.t("入房时检测到公网隧道", "Tunnel detected when joining"),
                     lang.t(
                         "VPN 或代理可能影响直连或增加通话延迟。如遇问题，可尝试在分流设置中让 Bork 直连。",
                         "A VPN or proxy may prevent direct connections or increase call latency. If needed, try excluding Bork from the tunnel.",
                     ),
-                )
+                );
+                warning.tunnel = true;
+                warning
             }),
             state.ptt_error.map(|e| Warning::ptt(lang, e)),
             Warning::audio(lang, &state.audio),
@@ -209,7 +213,9 @@ impl App {
                 let count = ongoing.len() + self.notices.len();
                 let messages = ongoing.iter().chain(&self.notices);
                 if let Some(msg) = list(ui, lang, messages, r.clicked()) {
-                    if ongoing.contains(&msg) {
+                    if msg.tunnel {
+                        self.room.tunnel_dismissed = true;
+                    } else if ongoing.contains(&msg) {
                         self.dismissed.push(msg);
                     } else {
                         self.notices.retain(|n| n != &msg);
