@@ -160,6 +160,10 @@ impl Active {
         }
         self.net.endpoint.probe_upload(&mut self.core);
         self.net.endpoint.flush();
+        #[cfg(windows)]
+        {
+            changed |= self.recover_static_frame();
+        }
         if changed {
             self.screens.sync_screen(self.core.screen());
             self.sync_viewer();
@@ -231,14 +235,44 @@ impl Active {
     }
 
     #[cfg(windows)]
+    fn recover_static_frame(&mut self) -> bool {
+        // 静止窗口没有下一帧。先把这次过期交给画质控制，再决定是否请求关键帧。
+        let Some(stream) = self.net.endpoint.take_drained_video_loss() else {
+            return false;
+        };
+        if self
+            .core
+            .screen()
+            .is_none_or(|s| s.stream != stream || s.paused)
+        {
+            return false;
+        }
+        let sample = self.net.endpoint.video_feedback(
+            &self.core,
+            stream,
+            self.screens.status.system_audio,
+            true,
+        );
+        if self.apply_feedback(stream, sample) {
+            return true;
+        }
+        self.screens.request_key();
+        false
+    }
+
+    #[cfg(windows)]
     fn adjust_share(&mut self, key: bool) -> bool {
         use crate::screen::Feedback;
         let Some(screen) = self.core.screen().filter(|s| !s.paused) else {
             return false;
         };
         let endpoint = &mut self.net.endpoint;
-        let sample =
-            endpoint.video_feedback(&self.core, screen.stream, self.screens.status.system_audio);
+        let sample = endpoint.video_feedback(
+            &self.core,
+            screen.stream,
+            self.screens.status.system_audio,
+            false,
+        );
         // 已过期的分片会使后续预测帧失效。同一轮积压只在队列回落后补一次关键帧。
         if key || matches!(sample.feedback, Feedback::Stable(_)) {
             let lost = endpoint.take_video_loss(screen.stream);
@@ -250,8 +284,13 @@ impl Active {
                 self.screens.request_key();
             }
         }
+        self.apply_feedback(screen.stream, sample)
+    }
+
+    #[cfg(windows)]
+    fn apply_feedback(&mut self, stream: [u8; 16], sample: crate::screen::Observation) -> bool {
         if let Some(pressure) = self.screens.adjust(sample) {
-            endpoint.clear_screen(screen.stream);
+            self.net.endpoint.clear_screen(stream);
             let changed = self.apply(Input::PauseScreen);
             sample.log_pause(pressure, self.core.screen_retry_in());
             return changed;
@@ -343,6 +382,8 @@ impl Active {
                 Incoming::Discovery(input) => Ok(self.apply(input) || self.stage_changed(snapshot)),
                 Incoming::Status => Ok(self.stage_changed(snapshot)),
                 Incoming::Sent => {
+                    #[cfg(windows)]
+                    if self.recover_static_frame() { return Ok(true); }
                     self.net.endpoint.probe_upload(&mut self.core);
                     Ok(false)
                 }

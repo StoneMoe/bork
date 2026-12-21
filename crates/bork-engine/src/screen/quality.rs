@@ -19,6 +19,7 @@ pub(crate) enum Feedback {
     Backlog {
         budget: usize,
         saturated: Duration,
+        expired: bool, // 队列已排空，但本次发送有过期分片。
         audio: bool,
     },
     Stable(usize), // 每份画面的发送预算，单位为字节每秒。
@@ -36,10 +37,14 @@ pub(crate) struct Observation {
 
 impl Observation {
     pub fn log_pause(self, pressure: Duration, retry: Option<Duration>) {
-        let Feedback::Backlog { saturated, .. } = self.feedback else {
+        let Feedback::Backlog {
+            saturated, expired, ..
+        } = self.feedback
+        else {
             return;
         };
         tracing::warn!(
+            expired,
             insufficient_ms = pressure.as_millis(),
             saturated_ms = saturated.as_millis(),
             retry_ms = retry.map(|d| d.as_millis()),
@@ -105,10 +110,16 @@ impl Quality {
     }
 
     pub fn take_pause(&mut self, feedback: &Feedback) -> Option<Duration> {
-        let Feedback::Backlog { saturated, .. } = feedback else {
+        let Feedback::Backlog {
+            saturated, expired, ..
+        } = feedback
+        else {
             return None;
         };
-        if self.level == LOWEST && self.pressure.max(*saturated) >= Duration::from_secs(2) {
+        if self.level == LOWEST
+            && ((*expired && self.video_limit.is_some())
+                || self.pressure.max(*saturated) >= Duration::from_secs(2))
+        {
             return Some(std::mem::take(&mut self.pressure));
         }
         None
@@ -165,6 +176,14 @@ impl Quality {
         }
         let dt = elapsed.min(Duration::from_millis(200));
         match feedback {
+            // 静止窗口只有补帧时才会再采样。限码后仍发不完一帧，逐档降低分辨率。
+            Feedback::Backlog { expired: true, .. } if self.video_limit.is_some() => {
+                self.lower(now, visible, false);
+                (
+                    "限码后分片仍过期，降低分辨率",
+                    bork_core::room::VIDEO_MAX_AGE,
+                )
+            }
             Feedback::Backlog { budget, audio, .. } => {
                 self.backlog(now, visible, dt, budget, audio)
             }
@@ -332,6 +351,7 @@ mod tests {
     use super::*;
 
     const BACKLOG: Feedback = Feedback::Backlog {
+        expired: false,
         budget: 6_000,
         audio: true,
         saturated: Duration::ZERO,
@@ -343,6 +363,26 @@ mod tests {
             *now += Duration::from_millis(100);
             q.observe(*now, q.size(), feedback);
         }
+    }
+
+    #[test]
+    fn repeated_static_frame_expiry_limits_then_lowers_then_pauses() {
+        let mut q = Quality::default();
+        let mut now = Instant::now();
+        let expiry = Feedback::Backlog {
+            expired: true,
+            budget: 48_000,
+            audio: false,
+            saturated: Duration::ZERO,
+        };
+        for &size in &SIZES {
+            assert!(q.take_pause(&expiry).is_none());
+            now += Duration::from_secs(2);
+            q.observe(now, q.size(), expiry);
+            assert!(q.video_limit.is_some());
+            assert_eq!(q.size(), size);
+        }
+        assert!(q.take_pause(&expiry).is_some());
     }
 
     #[test]
@@ -392,6 +432,7 @@ mod tests {
             q.take_pause(&Feedback::Backlog {
                 budget: 6_000,
                 audio: true,
+                expired: false,
                 saturated: Duration::from_secs(2)
             })
             .is_some()

@@ -420,6 +420,14 @@ impl Endpoint {
     }
 
     #[cfg(windows)]
+    pub fn take_drained_video_loss(&mut self) -> Option<[u8; 16]> {
+        if self.queues[2].packets.is_empty() {
+            return self.upload.lost_video.take();
+        }
+        None
+    }
+
+    #[cfg(windows)]
     pub fn take_video_loss(&mut self, stream: [u8; 16]) -> bool {
         self.upload.lost_video.take() == Some(stream)
     }
@@ -441,19 +449,26 @@ impl Endpoint {
     }
 
     #[cfg(windows)]
-    pub fn video_feedback(&self, room: &Room, stream: [u8; 16], audio: bool) -> Observation {
+    pub fn video_feedback(
+        &self,
+        room: &Room,
+        stream: [u8; 16],
+        audio: bool,
+        expired: bool,
+    ) -> Observation {
         let now = Instant::now();
         let (queued, pending) = self.video_queue(now, stream);
         let paths = room.screen_paths();
         // 只用本流队头分片当时的副本数判定积压。升档时以当前已确认的第一跳为准。
         let copies = pending.unwrap_or(paths.copies);
         let budget = (self.upload.rate / copies.max(1)).min(VIDEO_RATE);
-        let feedback = if pending.is_some() {
+        let feedback = if expired || pending.is_some() {
             let saturated = self
                 .upload
                 .saturated_since
                 .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
             Feedback::Backlog {
+                expired,
                 budget,
                 saturated,
                 audio,
@@ -683,6 +698,24 @@ mod tests {
             );
         }
         assert!(upload.rate > congested);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn expired_static_frame_requests_one_key_after_drain() {
+        let mut endpoint = Endpoint::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        for _ in 0..2 {
+            endpoint.enqueue_video(
+                vec![endpoint.addr].into(),
+                Bytes::from_static(&[7; 100]),
+                Instant::now(),
+            );
+        }
+        endpoint.send(2).unwrap();
+        assert_eq!(endpoint.take_drained_video_loss(), None);
+        endpoint.send(2).unwrap();
+        assert_eq!(endpoint.take_drained_video_loss(), Some([7; 16]));
+        assert_eq!(endpoint.take_drained_video_loss(), None);
     }
 
     #[tokio::test]
