@@ -1,5 +1,5 @@
 use crate::{AudioSettings, AudioStatus, audio};
-use crate::{Locale, Preferences, RecentRoom, profile::Store};
+use crate::{LocalRoom, Locale, Preferences, RecentRoom, profile::Store};
 use crate::{Member, MemberState, NetworkConfig, PeerId, RoomError, Stage, worker};
 use std::io;
 use std::net::SocketAddr;
@@ -126,6 +126,7 @@ impl Subscription {
 #[derive(Default)]
 struct State {
     snapshot: Arc<Snapshot>,
+    room: Weak<LocalRoom>, // 仅供主动分享使用。订阅和历史快照不能延长房间凭证的生命周期。
     observers: Vec<Weak<Observer>>,
 }
 
@@ -137,18 +138,20 @@ impl Shared {
         self.0.lock().unwrap().snapshot.clone()
     }
 
-    pub fn publish(&self, snapshot: Snapshot) {
-        self.notify(Some(snapshot), Event::StateChanged)
+    pub fn publish(&self, snapshot: Snapshot, room: Option<&Arc<LocalRoom>>) {
+        let room = room.map(Arc::downgrade).unwrap_or_default();
+        self.notify(Some((snapshot, room)), Event::StateChanged)
     }
 
     pub fn preferences_not_saved(&self) {
         self.notify(None, Event::PreferencesNotSaved)
     }
 
-    fn notify(&self, snapshot: Option<Snapshot>, event: Event) {
+    fn notify(&self, update: Option<(Snapshot, Weak<LocalRoom>)>, event: Event) {
         let mut state = self.0.lock().unwrap();
-        if let Some(snapshot) = snapshot {
+        if let Some((snapshot, room)) = update {
             state.snapshot = Arc::new(snapshot);
+            state.room = room;
         }
         state.observers.retain(|weak| weak.strong_count() > 0);
         let observers: Vec<_> = state.observers.iter().filter_map(Weak::upgrade).collect();
@@ -163,7 +166,6 @@ impl Shared {
 
 pub(crate) enum Request {
     Run(Command, mpsc::SyncSender<Result<(), Error>>),
-    Invite(mpsc::SyncSender<Result<String, Error>>),
     Diagnostics(mpsc::SyncSender<crate::Diagnostics>),
     Watch(PeerId, mpsc::SyncSender<Result<crate::VideoReader, Error>>),
     Stop,
@@ -205,7 +207,7 @@ impl Engine {
         let config = config.validate()?;
         let shared = Shared::default();
         let initial = store.profile.initial();
-        shared.publish(initial.clone());
+        shared.publish(initial.clone(), None);
         let (commands, rx) = tokio::sync::mpsc::channel(32);
         let notify = shared.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -262,7 +264,9 @@ impl Engine {
     }
 
     pub fn share_invite(&self) -> Result<String, Error> {
-        self.call(Request::Invite)?
+        // 本次入房的邀请不变，界面无需排队等待引擎线程完成网络发现。
+        let room = self.shared.0.lock().unwrap().room.upgrade();
+        Ok(room.ok_or(Error::NotJoined)?.share_invite())
     }
 
     pub fn diagnostics(&self) -> Result<String, Error> {

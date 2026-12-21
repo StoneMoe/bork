@@ -80,7 +80,9 @@ fn preferences_and_history_survive_restart_without_exposing_links() {
     assert_eq!(b.snapshot().recent, snapshot.recent);
     b.execute(Command::Rejoin(id)).unwrap();
     assert_ne!(b.snapshot().room.as_ref().unwrap().id, first);
+    assert_eq!(b.share_invite().unwrap(), link);
     b.execute(Command::Leave).unwrap();
+    assert!(matches!(b.share_invite(), Err(Error::NotJoined)));
     b.execute(Command::ForgetRoom(id)).unwrap();
     drop(b);
     assert_eq!(open().snapshot().recent.len(), 5);

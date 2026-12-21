@@ -40,10 +40,15 @@ impl App {
         let (Some(invite), Some(room)) = (&mut self.invite, &self.state.room) else {
             return;
         };
-        let modal = egui::Modal::new(egui::Id::unique("room-invite"))
+        let id = egui::Id::unique("room-invite");
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).fade_in(false))
             .frame(style::popup_frame(ctx).inner_margin(22).corner_radius(16))
             .backdrop_color(Color32::from_black_alpha(110))
             .show(ctx, |ui| {
+                if ui.is_sizing_pass() {
+                    ctx.request_discard("首次测量邀请面板后在同一帧居中显示");
+                }
                 ui.set_width(264.);
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 heading(ui, lang, &room.name);

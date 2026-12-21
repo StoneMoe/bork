@@ -11,12 +11,13 @@ use bork_core::{
     room::{Action, Input, Room},
 };
 use std::io;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout};
 
 struct Active {
-    local: LocalRoom,
+    local: Arc<LocalRoom>,
     audio: Audio,
     files: Files,
     screens: Screens,
@@ -37,7 +38,7 @@ impl Active {
         let core = Room::new(&local.invite, local.peer_id(), seed, Instant::now());
         let net = Network::start(config, &RoomKeys::derive(&local.invite), local.peer_id())?;
         let mut active = Self {
-            local,
+            local: Arc::new(local),
             audio: Audio::open(mode, &state.settings, &state.local)?,
             files: Files::new(),
             screens: Screens::default(),
@@ -345,7 +346,8 @@ impl Worker {
             // 麦克风启动失败时同步成员状态，防止重新插入设备后在用户不知情时开麦。
             let _ = self.update_member(Command::SetCaptureMuted(true));
         }
-        self.shared.publish(self.snapshot.clone());
+        let room = self.active.as_ref().map(|active| &active.local);
+        self.shared.publish(self.snapshot.clone(), room);
     }
 
     fn join(&mut self, room: LocalRoom) -> Result<(), Error> {
@@ -562,14 +564,6 @@ impl Worker {
                     self.publish();
                 }
                 let _ = reply.send(result);
-            }
-            Request::Invite(reply) => {
-                let invite = self
-                    .active
-                    .as_ref()
-                    .map(|a| a.local.share_invite())
-                    .ok_or(Error::NotJoined);
-                let _ = reply.send(invite);
             }
             Request::Diagnostics(reply) => {
                 let mut report = crate::Diagnostics::new(&self.config);

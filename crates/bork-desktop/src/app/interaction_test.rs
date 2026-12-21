@@ -27,7 +27,7 @@ impl Window {
         window
     }
 
-    fn step(&mut self, events: Vec<Event>) {
+    fn step(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
         self.time += 0.05;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 620.))),
@@ -52,6 +52,7 @@ impl Window {
                 self.copied = Some(text);
             }
         }
+        out.shapes
     }
 
     fn idle(&mut self) {
@@ -122,7 +123,13 @@ fn invite_qr_copies_only_on_request_and_escape_keeps_the_room() {
     let id = w.app.state.room.as_ref().unwrap().id;
     let link = w.app.engine.share_invite().unwrap();
     w.app.open_invite(&w.ctx);
-    w.idle();
+    let first = w.step(vec![]);
+    // 空房间里只有二维码使用独立纹理。首次测量不能留下空白帧。
+    assert!(
+        first
+            .iter()
+            .any(|s| s.shape.texture_id() != egui::TextureId::default())
+    );
     assert!(w.app.invite.is_some());
     assert!(w.copied.is_none());
     w.click(450., 480.);
