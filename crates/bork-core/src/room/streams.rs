@@ -289,9 +289,22 @@ impl Room {
             viewing.stream = [0; 16];
             viewing.codecs = VideoCodecs::default();
         }
+        // 中转者开始观看时，第一跳和转发名单都可能不变，不能只靠分配变更触发关键帧。
+        let relay_started = peer.viewing.stream != viewing.stream
+            && viewing.stream != [0; 16]
+            && self.streams.viewers.contains_key(&id)
+            && !peer.reliable.pending(Channel::Screen);
         let changed =
             peer.viewing.stream != viewing.stream || peer.viewing.codecs != viewing.codecs;
         peer.viewing = viewing;
+        if relay_started
+            && self
+                .streams
+                .screen
+                .is_some_and(|s| !s.paused && peer.decoders().supports(s.format.profile))
+        {
+            out.push(Action::RequestKeyFrame);
+        }
         if changed {
             self.refresh_viewers(out);
             out.push(Action::Changed);

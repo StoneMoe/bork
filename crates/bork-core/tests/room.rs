@@ -915,6 +915,15 @@ fn sharing_only_reaches_viewers_across_a_bridge_and_stops_on_unwatch() {
     assert!(
         matches!(&net.flush()[..], [(2, Action::Video { .. }), (2, Action::Audio(p))] if p.kind == AudioKind::System)
     );
+    assert!(matches!(net.member(0, 2).path, Path::Bridge { .. }));
+    net.feed(1, Input::Watch(Some(identity(0))));
+    assert!(
+        net.flush()
+            .iter()
+            .any(|(id, event)| *id == 0 && matches!(event, Action::RequestKeyFrame))
+    );
+    net.feed(1, Input::Watch(None));
+    net.tick(100);
     net.feed(2, Input::Watch(None));
     net.tick(100);
     net.feed(0, frame(true));
