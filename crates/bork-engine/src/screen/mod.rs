@@ -1,10 +1,10 @@
 use crate::{Error, PeerId, Screen, VideoChunk, VideoFormat};
-use bork_core::room::{AudioKind, Input};
+use bork_core::room::{AudioKind, Input, VideoCodecs};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc as reports;
 
 #[cfg(windows)]
 mod quality;
@@ -59,21 +59,48 @@ pub struct EncodedVideo {
 // 队列只存压缩数据，解码持续落后时按实际等待时间丢弃，播放器在序号中断后等待关键帧。
 const VIDEO_BURST: usize = 24;
 const DECODE_WAIT: Duration = Duration::from_millis(150);
+// 硬解器首次打开偶尔超过 150 ms。起播时保留最初几张预测帧，让解码器逐张追上，
+// 避免一张过期就断开参考链，等两秒才能恢复。没有积压时立即交付。
+const DECODER_START: Duration = Duration::from_millis(350);
 
 /// UI 可销毁并重新挂接。关闭阅读端只取消预览与对应系统声音。
 pub struct VideoReader {
+    initial_format: VideoFormat,
     frames: mpsc::Receiver<(Instant, EncodedVideo)>,
-    _lease: oneshot::Sender<()>,
+    reports: reports::UnboundedSender<DecoderReport>,
+}
+
+enum DecoderReport {
+    Available(VideoCodecs),
+    Failed(Screen),
 }
 
 impl VideoReader {
+    /// 探测解码设备时使用。实际播放以每个新流声明的格式为准。
+    pub fn initial_format(&self) -> VideoFormat {
+        self.initial_format
+    }
+
+    /// 只声明当前播放器实际可以使用的格式。关闭播放器时自动撤回观看请求。
+    pub fn set_codecs(&self, hevc: bool, av1: bool) {
+        let _ = self
+            .reports
+            .send(DecoderReport::Available(VideoCodecs::new(hevc, av1)));
+    }
+
+    pub fn reject_codec(&self, screen: Screen) {
+        if !screen.format.profile.is_h264() {
+            let _ = self.reports.send(DecoderReport::Failed(screen));
+        }
+    }
+
     pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodedVideo, mpsc::RecvTimeoutError> {
         let start = Instant::now();
         loop {
-            let (queued, frame) = self
+            let (deadline, frame) = self
                 .frames
                 .recv_timeout(timeout.saturating_sub(start.elapsed()))?;
-            if queued.elapsed() < DECODE_WAIT {
+            if Instant::now() < deadline {
                 return Ok(frame);
             }
         }
@@ -83,9 +110,33 @@ impl VideoReader {
 struct Viewer {
     peer: PeerId,
     sender: mpsc::SyncSender<(Instant, EncodedVideo)>,
-    lease: oneshot::Receiver<()>,
-    key_needed: bool,
+    reports: reports::UnboundedReceiver<DecoderReport>,
+    codecs: VideoCodecs,
+    startup_until: Option<Instant>, // 尚未交付第一张完整关键帧时为空。
     stream: [u8; 16],
+}
+
+impl Viewer {
+    async fn next(&mut self) -> Signal {
+        while let Some(report) = self.reports.recv().await {
+            let old = self.codecs;
+            match report {
+                DecoderReport::Available(mut next) => {
+                    next.remember_failures(old);
+                    self.codecs = next;
+                }
+                DecoderReport::Failed(s) if s.stream == self.stream => {
+                    self.codecs.reject(s.format.profile);
+                }
+                DecoderReport::Failed(_) => continue,
+            }
+            if old != self.codecs {
+                tracing::info!(peer = %self.peer, codecs = ?self.codecs, "播放器能力变化");
+                return Signal::Decoders;
+            }
+        }
+        Signal::Detached
+    }
 }
 
 #[cfg_attr(
@@ -103,6 +154,7 @@ pub(crate) enum Signal {
         deadline: std::time::Instant,
     },
     Ended(Option<String>),
+    Decoders,
     Detached,
 }
 
@@ -160,20 +212,33 @@ impl Screens {
 
     pub fn watch(&mut self, peer: PeerId, screen: Screen, local: bool) -> VideoReader {
         let (sender, frames) = mpsc::sync_channel(VIDEO_BURST);
-        let (lease, rx) = oneshot::channel();
+        let (reports, rx) = reports::unbounded_channel();
         self.viewer = Some(Viewer {
             peer,
             sender,
-            lease: rx,
-            key_needed: true,
+            reports: rx,
+            codecs: VideoCodecs::default(),
+            startup_until: None,
             stream: screen.stream,
         });
         if local {
             self.request_key();
         }
         VideoReader {
+            initial_format: screen.format,
             frames,
-            _lease: lease,
+            reports,
+        }
+    }
+
+    pub fn decoders(&self) -> VideoCodecs {
+        self.viewer.as_ref().map(|v| v.codecs).unwrap_or_default()
+    }
+
+    #[cfg(windows)]
+    pub fn set_codecs(&mut self, remote: Option<VideoCodecs>, local: Option<VideoCodecs>) {
+        if let Some(capture) = &mut self.capture {
+            capture.set_codecs(remote, local);
         }
     }
 
@@ -196,7 +261,7 @@ impl Screens {
     pub fn follow(&mut self, screen: Screen) {
         if let Some(viewer) = &mut self.viewer {
             viewer.stream = screen.stream;
-            viewer.key_needed = true;
+            viewer.startup_until = None;
         }
     }
 
@@ -219,21 +284,30 @@ impl Screens {
         else {
             return;
         };
-        if viewer.key_needed && !chunk.meta.key {
+        let waiting = viewer.startup_until.is_none();
+        if !viewer.codecs.supports(screen.format.profile) || (waiting && !chunk.meta.key) {
             return;
         }
         // 解码端落后时不能让网络线程等待。丢掉压缩数据后必须从新关键帧恢复。
-        viewer.key_needed = viewer
-            .sender
-            .try_send((
-                Instant::now(),
-                EncodedVideo {
-                    screen,
-                    unit,
-                    chunk,
-                },
-            ))
-            .is_err();
+        let now = Instant::now();
+        let startup = viewer.startup_until.unwrap_or(now + DECODER_START);
+        let deadline = now
+            + if now < startup {
+                DECODER_START
+            } else {
+                DECODE_WAIT
+            };
+        let frame = EncodedVideo {
+            screen,
+            unit,
+            chunk,
+        };
+        let sent = viewer.sender.try_send((deadline, frame)).is_ok();
+        viewer.startup_until = sent.then_some(startup);
+        let waiting_for_key = !sent;
+        if waiting != waiting_for_key {
+            tracing::debug!(%peer, unit, waiting_for_key, "观看队列状态变化");
+        }
     }
 
     pub async fn next(&mut self) -> Signal {
@@ -246,16 +320,15 @@ impl Screens {
         };
         #[cfg(not(windows))]
         let capture = std::future::pending::<Signal>();
-        let detached = async {
+        let reports = async {
             if let Some(viewer) = &mut self.viewer {
-                let _ = (&mut viewer.lease).await;
-                return Signal::Detached;
+                return viewer.next().await;
             }
             std::future::pending().await
         };
         tokio::select! {
             event = capture => event,
-            event = detached => event,
+            event = reports => event,
         }
     }
 
@@ -288,6 +361,7 @@ impl Screens {
                 return Some(Input::Screen(None));
             }
             Signal::Detached => self.detach(),
+            Signal::Decoders => {}
         }
         None
     }

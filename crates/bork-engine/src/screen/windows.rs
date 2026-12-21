@@ -1,6 +1,6 @@
 use super::{quality::Quality, *};
 use crate::{Profile, VideoMeta};
-use bork_core::room::{MAX_CHUNK, VideoCodecs};
+use bork_core::room::MAX_CHUNK;
 use bork_media::{FRAME_SAMPLES, STEREO_SILENCE, SystemEncoder};
 use bytes::Bytes;
 use std::{
@@ -90,12 +90,31 @@ struct Handles {
     audio: usize,
 }
 
+impl Handles {
+    fn switch(&mut self, mut next: VideoCodecs) {
+        // 等待升级期间，采集线程仍可能发现硬件不可用。
+        next.remember_failures(self.codecs);
+        let old = preferred(self.codecs);
+        self.codecs = next;
+        if old == preferred(next) {
+            return;
+        }
+        tracing::info!(?old, next = ?preferred(next), "更换共享编码器");
+        if self.video != 0 {
+            unsafe {
+                bork_screen_video_capture_stop(self.video as Raw);
+            }
+        }
+    }
+}
+
 type Control = Arc<Mutex<Handles>>;
 
 pub(super) struct Capture {
     handles: Control,
     events: Receiver<Signal>,
     sound: Receiver<Signal>,
+    pending: Option<(tokio::time::Instant, VideoCodecs)>,
 }
 
 impl Capture {
@@ -117,14 +136,63 @@ impl Capture {
             handles,
             events,
             sound,
+            pending: None,
         })
     }
 
     pub async fn next(&mut self) -> Signal {
         // 高频的系统声音不占用画面队列。视频线程结束时，即使声音仍有数据也要退出。
-        tokio::select! {
-            Some(event) = self.sound.recv() => event,
-            event = self.events.recv() => event.unwrap_or(Signal::Ended(None)),
+        loop {
+            let change = async {
+                if let Some((at, _)) = self.pending {
+                    tokio::time::sleep_until(at).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            tokio::select! {
+                Some(event) = self.sound.recv() => return event,
+                event = self.events.recv() => return event.unwrap_or(Signal::Ended(None)),
+                _ = change => {
+                    let (_, next) = self.pending.take().unwrap();
+                    self.handles.lock().unwrap().switch(next);
+                }
+            }
+        }
+    }
+
+    pub fn set_codecs(&mut self, remote: Option<VideoCodecs>, local: Option<VideoCodecs>) {
+        let mut next = remote
+            .into_iter()
+            .chain(local)
+            .reduce(VideoCodecs::common)
+            .unwrap_or_default();
+        let mut h = self.handles.lock().unwrap();
+        next.remember_failures(h.codecs);
+        let active = preferred(h.codecs);
+        if preferred(next) == active || next.failed(active) {
+            // 播放器明确报告解码失败时不用等待其他探测结果。
+            if next.failed(active) {
+                tracing::warn!(?active, ?remote, ?local, next = ?preferred(next), "观看端拒绝当前格式，立即回退");
+            } else if self.pending.is_some() {
+                tracing::debug!(
+                    ?active,
+                    ?remote,
+                    ?local,
+                    "观看能力变化，取消待执行的编码切换"
+                );
+            }
+            h.switch(next);
+            self.pending = None;
+        } else if self.pending.is_none_or(|(_, old)| old != next) {
+            // 观看请求可能略早于播放器探测结果。短暂合并这两次变化，升级另等一秒避免反复重启。
+            let delay = if next.supports(active) { 1200 } else { 150 };
+            tracing::info!(?active, ?remote, ?local, next = ?preferred(next), wait_ms = delay,
+                "共享编码协商，等待观看能力稳定");
+            self.pending = Some((
+                tokio::time::Instant::now() + Duration::from_millis(delay),
+                next,
+            ));
         }
     }
 

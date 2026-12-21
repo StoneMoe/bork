@@ -162,6 +162,8 @@ impl Active {
         if changed {
             self.screens.sync_screen(self.core.screen());
             self.sync_viewer();
+            #[cfg(windows)]
+            self.negotiate();
         }
         changed
     }
@@ -190,7 +192,32 @@ impl Active {
             .selected()
             .filter(|(peer, _)| *peer != self.local.peer_id());
         self.audio.select_screen(remote);
-        self.apply(Input::Watch(remote.map(|(id, _)| id)));
+        self.advertise_viewer();
+        #[cfg(windows)]
+        self.negotiate();
+    }
+
+    fn advertise_viewer(&mut self) {
+        let owner = self.screens.selected().map(|(id, _)| id);
+        self.apply(match owner {
+            Some(id) if id != self.local.peer_id() => {
+                Input::WatchWithCodecs(id, self.screens.decoders())
+            }
+            _ => Input::Watch(None),
+        });
+    }
+
+    #[cfg(windows)]
+    fn negotiate(&mut self) {
+        if self.core.screen().is_none_or(|s| s.paused) {
+            return;
+        }
+        let local = self
+            .screens
+            .selected()
+            .is_some_and(|(id, _)| id == self.local.peer_id())
+            .then(|| self.screens.decoders());
+        self.screens.set_codecs(self.core.viewer_codecs(), local);
     }
 
     fn watch(&mut self, peer: crate::PeerId) -> Result<crate::VideoReader, Error> {
@@ -249,9 +276,30 @@ impl Active {
     }
 
     fn screen_event(&mut self, event: Signal) -> bool {
-        if matches!(event, Signal::Detached) {
-            self.audio.select_screen(None);
-            self.apply(Input::Watch(None));
+        match &event {
+            Signal::AudioReady => tracing::info!("开始共享系统声音"),
+            Signal::AudioFailed(_) => tracing::warn!("系统声音采集失败"),
+            Signal::Detached => {
+                tracing::info!("停止观看共享画面");
+                self.screens.detach();
+                self.select_stream();
+                return true;
+            }
+            Signal::Decoders => {
+                if self
+                    .screens
+                    .selected()
+                    .is_some_and(|(id, _)| id == self.local.peer_id())
+                {
+                    #[cfg(windows)]
+                    self.negotiate();
+                    self.screens.request_key();
+                } else {
+                    self.advertise_viewer();
+                }
+                return false;
+            }
+            _ => {}
         }
         let Some(input) = self.screens.receive(self.local.peer_id(), event) else {
             return true;
