@@ -4,6 +4,7 @@ use crate::network::{Incoming, Network};
 use crate::screen::{Screens, Signal};
 use crate::{
     Command, Error, LocalRoom, MemberState, NetworkConfig, Request, RoomSnapshot, Shared, Snapshot,
+    logging,
 };
 use bork_core::room::{FileCommand, FileError};
 use bork_core::{
@@ -171,8 +172,14 @@ impl Active {
         };
         match self.core.screen_of(peer) {
             Some(screen) if screen.stream == current => return,
-            Some(screen) => self.screens.follow(screen),
-            None => self.screens.detach(),
+            Some(screen) => {
+                tracing::info!(%peer, format = ?screen.format, "跟随新的共享画面");
+                self.screens.follow(screen);
+            }
+            None => {
+                tracing::info!(%peer, "共享已结束，停止观看");
+                self.screens.detach();
+            }
         }
         self.select_stream();
     }
@@ -189,6 +196,7 @@ impl Active {
     fn watch(&mut self, peer: crate::PeerId) -> Result<crate::VideoReader, Error> {
         let screen = self.core.screen_of(peer).ok_or(Error::ScreenUnavailable)?;
         let local = peer == self.local.peer_id();
+        tracing::info!(%peer, local, format = ?screen.format, paused = screen.paused, "开始观看共享画面");
         let reader = self.screens.watch(peer, screen, local);
         self.select_stream();
         Ok(reader)
@@ -328,6 +336,7 @@ impl Worker {
     fn publish(&mut self) {
         self.snapshot.room = self.active.as_ref().map(|active| {
             let room = active.snapshot();
+            logging::room_changed(self.snapshot.room.as_ref(), &room);
             if let Some(old) = &self.snapshot.room
                 && old.members.len() != room.members.len()
             {
@@ -341,15 +350,18 @@ impl Worker {
             }
             room
         });
-        self.snapshot.audio = self
+        let audio = self
             .active
             .as_ref()
             .map(|a| a.audio.status())
             .unwrap_or_default();
+        logging::audio_changed(&self.snapshot.audio, &audio);
+        self.snapshot.audio = audio;
         let audio = &self.snapshot.audio;
         if !self.snapshot.local.muted && !audio.capture && (audio.running || audio.error.is_some())
         {
             // 麦克风启动失败时同步成员状态，防止重新插入设备后在用户不知情时开麦。
+            tracing::warn!("麦克风不可用，自动静音");
             let _ = self.update_member(Command::SetCaptureMuted(true));
         }
         let room = self.active.as_ref().map(|active| &active.local);
@@ -364,10 +376,12 @@ impl Worker {
             self.snapshot.local.muted = true;
         }
         let active = Active::open(room, &self.config, self.mode, &self.snapshot)?;
+        tracing::info!(peer = %active.local.peer_id(), listen = %active.net.endpoint.addr,
+            muted = self.snapshot.local.muted, playback_muted = self.snapshot.local.playback_muted,
+            ptt = self.snapshot.preferences.ptt, "进入房间");
         self.store.remember(&active.local, &mut self.snapshot);
         self.active = Some(active);
         self.bind_ptt();
-        tracing::info!("进入房间");
         self.snapshot.network_error = None;
         Ok(())
     }
@@ -396,6 +410,7 @@ impl Worker {
         let muted = match pressed {
             Ok(down) => !down,
             Err(message) => {
+                tracing::warn!(reason = ?message, "按键说话监听失败");
                 self.snapshot.ptt_error = Some(message);
                 true
             }
@@ -408,17 +423,25 @@ impl Worker {
 
     async fn execute(&mut self, command: Command) -> Result<(), Error> {
         match command {
-            Command::Create(name) => self.join(LocalRoom::create(&name)?),
-            Command::Join(raw) => self.join(LocalRoom::from_invite(&raw)?),
+            Command::Create(name) => {
+                tracing::info!("创建房间");
+                self.join(LocalRoom::create(&name)?)
+            }
+            Command::Join(raw) => {
+                tracing::info!("通过邀请加入房间");
+                self.join(LocalRoom::from_invite(&raw)?)
+            }
             Command::StartScreen {
                 source,
                 system_audio,
-            } => self
-                .active
-                .as_mut()
-                .ok_or(Error::NotJoined)?
-                .screens
-                .start(source, system_audio),
+            } => {
+                tracing::info!(kind = ?source.kind, system_audio, "请求开始屏幕共享");
+                self.active
+                    .as_mut()
+                    .ok_or(Error::NotJoined)?
+                    .screens
+                    .start(source, system_audio)
+            }
             Command::StopScreen => {
                 tracing::info!("收到停止屏幕共享的指令");
                 self.active
@@ -427,7 +450,10 @@ impl Worker {
                     .screen_event(Signal::Ended(None));
                 Ok(())
             }
-            Command::Rejoin(id) => self.join(self.store.rejoin(id)?),
+            Command::Rejoin(id) => {
+                tracing::info!("通过历史记录加入房间");
+                self.join(self.store.rejoin(id)?)
+            }
             Command::ForgetRoom(id) => {
                 self.store.remove(id, &mut self.snapshot);
                 Ok(())
@@ -470,6 +496,7 @@ impl Worker {
         let previous = &self.snapshot.preferences;
         let rebind = previous.ptt != next.ptt || (next.ptt && previous.ptt_key != next.ptt_key);
         if rebind {
+            tracing::info!(enabled = next.ptt, "调整按键说话设置");
             self.update_member(Command::SetCaptureMuted(next.ptt))?;
         }
         if self.snapshot.preferences.language != next.language {
@@ -484,6 +511,10 @@ impl Worker {
     }
 
     fn audio_session(&mut self, active: bool, capture_allowed: bool) -> Result<(), Error> {
+        let previous = &self.snapshot.settings;
+        if (!previous.suspended, previous.allow_capture) != (active, capture_allowed) {
+            tracing::info!(active, capture_allowed, "系统音频会话变化");
+        }
         self.snapshot.settings.allow_capture = capture_allowed;
         self.snapshot.settings.suspended = !active;
         // 中断时先使待发语音失效。恢复设备后由用户显式开启麦克风。
@@ -501,6 +532,26 @@ impl Worker {
         settings.suspended = self.snapshot.settings.suspended;
         settings.capture_gain = settings.capture_gain.min(200);
         settings.playback_gain = settings.playback_gain.min(200);
+        let old = &self.snapshot.settings;
+        if old.input != settings.input || old.output != settings.output {
+            tracing::info!(
+                input_changed = old.input != settings.input,
+                output_changed = old.output != settings.output,
+                default_input = settings.input.is_empty(),
+                default_output = settings.output.is_empty(),
+                "切换音频设备"
+            );
+        }
+        if (old.echo, old.noise, old.normalize)
+            != (settings.echo, settings.noise, settings.normalize)
+        {
+            tracing::info!(
+                echo = settings.echo,
+                noise = settings.noise,
+                normalize = settings.normalize,
+                "调整语音处理"
+            );
+        }
         if let Some(active) = &self.active {
             active.audio.configure(settings.clone(), false);
         }
@@ -521,9 +572,15 @@ impl Worker {
         let previous = muted(&self.snapshot.local);
         self.update_member(command)?;
         let current = muted(&self.snapshot.local);
-        if let Some(active) = &self.active
-            && current != previous
-        {
+        if current == previous {
+            return Ok(());
+        }
+        tracing::info!(
+            muted = self.snapshot.local.muted,
+            playback_muted = self.snapshot.local.playback_muted,
+            "手动切换静音"
+        );
+        if let Some(active) = &self.active {
             active.audio.notify(if current {
                 audio::Cue::Muted
             } else {
@@ -567,8 +624,9 @@ impl Worker {
         match req {
             Request::Run(cmd, reply) => {
                 let result = self.execute(cmd).await;
-                if result.is_ok() {
-                    self.publish();
+                match &result {
+                    Ok(()) => self.publish(),
+                    Err(err) => logging::command_failed(err),
                 }
                 let _ = reply.send(result);
             }
@@ -585,6 +643,9 @@ impl Worker {
                     .as_mut()
                     .ok_or(Error::NotJoined)
                     .and_then(|a| a.watch(id));
+                if result.is_err() {
+                    tracing::warn!(peer = %id, "无法观看共享画面");
+                }
                 let _ = reply.send(result);
             }
             Request::Stop => return false,
@@ -626,6 +687,7 @@ pub(crate) async fn run(
                         Ok(true) => worker.publish(),
                         Ok(false) => {}
                         Err(error) => {
+                            tracing::warn!(kind = ?error.kind(), os_code = error.raw_os_error(), "网络错误，离开房间");
                             worker.snapshot.network_error = Some(error.to_string());
                             worker.leave().await;
                             worker.publish();

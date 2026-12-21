@@ -107,8 +107,10 @@ impl Updater {
             status.received = 0;
             status.release.as_ref().and_then(|r| stable(&r.version))
         };
+        tracing::info!("开始检查更新");
         self.run(Phase::CheckFailed, move |shared| {
             let release = transport::check(&shared.channel, previous)?;
+            tracing::info!(available = release.is_some(), "更新检查完成");
             let mut status = shared.status.lock().unwrap();
             status.phase = if release.is_some() {
                 Phase::Available
@@ -137,11 +139,13 @@ impl Updater {
             status.received = 0;
             release
         };
+        tracing::info!(bytes = release.size, "开始下载更新");
         self.run(Phase::DownloadFailed, move |shared| {
             let file = transport::download(&shared.channel, &release, &shared.dir, |n| {
                 shared.status.lock().unwrap().received = n;
                 (shared.wake)();
             })?;
+            tracing::info!("更新下载完成，校验通过");
             let mut status = shared.status.lock().unwrap();
             status.received = release.size;
             status.file = Some(file);
@@ -158,6 +162,7 @@ impl Updater {
             (status.release.clone()?, file)
         };
         let file = transport::verify_file(&release, file).ok();
+        tracing::info!(verified = file.is_some(), "安装前复核更新包");
         let mut status = self.0.status.lock().unwrap();
         status.received = 0;
         status.phase = if file.is_some() {
@@ -174,11 +179,13 @@ impl Updater {
             .name("bork-update".into())
             .spawn(move || {
                 if work(&shared).is_err() {
+                    tracing::warn!(phase = ?failure, "更新任务失败");
                     shared.status.lock().unwrap().phase = failure;
                 }
                 (shared.wake)();
             });
-        if worker.is_err() {
+        if let Err(err) = worker {
+            tracing::warn!(phase = ?failure, kind = ?err.kind(), os_code = err.raw_os_error(), "无法创建更新线程");
             self.0.status.lock().unwrap().phase = failure;
         }
     }

@@ -93,23 +93,40 @@ fn preferences_and_history_survive_restart_without_exposing_links() {
 fn offline_report_keeps_bork_events_and_excludes_external_logs() {
     init_logging();
     let engine = Engine::new(NetworkConfig::loopback()).unwrap();
+    assert!(
+        engine
+            .execute(Command::Join("private-link".into()))
+            .is_err()
+    );
+    engine
+        .execute(Command::SetNickname("private-name".into()))
+        .unwrap();
     engine
         .execute(Command::Create("private-room".into()))
         .unwrap();
+    engine
+        .execute(Command::SetAudio(AudioSettings {
+            input: "private-device".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    engine.execute(Command::SetCaptureMuted(true)).unwrap();
     tracing::warn!(target: "http_client", "private-query");
     tracing::debug!("diagnostic-debug-event");
     engine.execute(Command::Leave).unwrap();
     let report = engine.diagnostics().unwrap();
     assert!(report.contains("Offline"));
     assert!(report.contains("diagnostic-debug-event"));
+    assert!(report.contains("InvalidInvite"));
+    assert!(report.contains("手动切换静音"));
     assert!(report.contains("离开房间"));
-    assert!(!report.contains("private-room"));
-    assert!(!report.contains("private-query"));
+    assert!(!report.contains("private-"));
 }
 
 #[test]
 fn tracker_hides_credentials_and_unregisters_on_exit() {
     use std::io::{BufRead, BufReader, Write};
+    init_logging();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let server = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -149,6 +166,7 @@ fn tracker_hides_credentials_and_unregisters_on_exit() {
     assert!(first.contains("event=started") && first.contains("access=private-query"));
     let report = engine.diagnostics().unwrap();
     assert!(report.contains(&server.to_string()));
+    assert!(report.contains("Tracker 公告结果"));
     for private in [
         "private-path",
         "private-query",
@@ -230,6 +248,7 @@ fn await_file(watch: &Subscription, status: FileStatus) -> TransferId {
 
 #[test]
 fn offers_survive_detached_ui_and_progress_during_voice() {
+    init_logging();
     let a = talking_peer();
     let b = talking_peer();
     let first = a.subscribe(|| {});
@@ -311,6 +330,10 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
     await_file(&second, FileStatus::Failed(FileError::Integrity));
     await_file(&first, FileStatus::Canceled);
     assert_eq!(std::fs::read(target).unwrap(), b"old");
+    let report = b.diagnostics().unwrap();
+    assert!(report.contains("Failed(Integrity)"));
+    assert!(!report.contains("报告.txt"));
+    assert!(!report.contains("不应覆盖"));
 }
 
 #[test]

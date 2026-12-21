@@ -87,6 +87,7 @@ pub(super) fn select_release(
     {
         return Ok(release);
     }
+    tracing::info!("主站未返回可用的更新清单，检查备用站点");
     mirrors()
         .into_iter()
         .filter_map(|m| read(&format!("{}/bork-update.json", m.origin)).ok())
@@ -119,15 +120,21 @@ pub(super) fn download_from<R: Read>(
     let mut slow = VecDeque::new();
     let mut remaining = urls.iter();
     while let Some(url) = remaining.next().or_else(|| slow.pop_front()) {
-        let Ok(response) = get(url) else { continue };
+        let Ok(response) = get(url) else {
+            tracing::warn!("请求更新包失败");
+            continue;
+        };
         // 不拼接不同来源的内容。临时文件随句柄关闭删除，磁盘错误无需换源。
         let file = tempfile::tempfile_in(dir).map_err(|_| ())?;
         let skip =
             |elapsed, received| remaining.len() > 0 && slow_start(elapsed, received, release.size);
         match receive(response, file, release, skip, &progress)? {
             Transfer::Verified(file) => return Ok(file),
-            Transfer::Slow => slow.push_back(url),
-            Transfer::Failed => {}
+            Transfer::Slow => {
+                tracing::info!("更新下载过慢，稍后重试这个来源");
+                slow.push_back(url);
+            }
+            Transfer::Failed => tracing::warn!("更新下载中断或校验失败"),
         }
         progress(0);
     }
