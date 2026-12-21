@@ -68,6 +68,8 @@ unsafe extern "C" {
         status: *mut i32,
     ) -> Raw;
     fn bork_screen_video_capture_read(handle: Raw, frame: *mut Frame) -> i32;
+    pub(super) fn bork_screen_video_bitrate(width: u32, height: u32, max_width: u32) -> u32;
+    fn bork_screen_video_capture_set_limit(handle: Raw, bitrate: u32) -> i32;
     fn bork_screen_video_capture_force_key_frame(handle: Raw) -> i32;
     fn bork_screen_video_capture_stop(handle: Raw) -> i32;
     fn bork_screen_video_capture_destroy(handle: Raw);
@@ -83,7 +85,7 @@ struct Handles {
     stopped: bool,
     codecs: VideoCodecs,
     quality: Quality,
-    feedback: Option<Feedback>,
+    feedback: Option<Observation>,
     video: usize,
     audio: usize,
 }
@@ -126,11 +128,10 @@ impl Capture {
         }
     }
 
-    pub fn adjust(&self, feedback: Feedback) -> bool {
+    pub fn adjust(&self, sample: Observation) -> Option<Duration> {
         let mut h = self.handles.lock().unwrap();
-        let pause = h.quality.should_pause(&feedback);
-        h.feedback = Some(feedback);
-        pause
+        h.feedback = Some(sample);
+        h.quality.take_pause(&sample.feedback)
     }
 
     pub fn request_key(&self) {
@@ -322,12 +323,22 @@ fn read_video(
     if let Some(audio) = audio.take() {
         start_audio(control, &audio);
     }
-    send_frames(handle, tx, control)
+    send_frames(handle, &info, tx, control)
 }
 
-fn send_frames(handle: Raw, tx: &Sender<Signal>, control: &Control) -> Result<End, String> {
+fn send_frames(
+    handle: Raw,
+    info: &Info,
+    tx: &Sender<Signal>,
+    control: &Control,
+) -> Result<End, String> {
     let mut need_key = true;
     let mut oversized_key = false;
+    let mut last_timestamp = None;
+    let limit = control.lock().unwrap().quality.video_limit;
+    if limit.is_some() {
+        set_video_limit(handle, info, limit);
+    }
     while !tx.is_closed() {
         let mut frame = Frame::default();
         match unsafe { bork_screen_video_capture_read(handle, &mut frame) } {
@@ -349,7 +360,11 @@ fn send_frames(handle: Raw, tx: &Sender<Signal>, control: &Control) -> Result<En
             code => return Err(failure(code)),
         }
         let oversized = frame.repeated_oversize(&mut oversized_key);
-        if resize(control, (frame.width, frame.height), oversized) {
+        // 编码器给出的 duration 是目标周期。用同一流内相邻画面的采集时间估计实际间隔。
+        let capture_gap_us = last_timestamp
+            .replace(frame.timestamp)
+            .map(|last| frame.timestamp.saturating_sub(last));
+        if resize(control, handle, info, &frame, oversized, capture_gap_us) {
             return Ok(End::Resize);
         }
         let sent = frame.try_send(tx, need_key);
@@ -368,21 +383,80 @@ fn send_frames(handle: Raw, tx: &Sender<Signal>, control: &Control) -> Result<En
     Ok(End::Stopped)
 }
 
-fn resize(control: &Control, visible: (u32, u32), oversized: bool) -> bool {
+fn set_video_limit(handle: Raw, info: &Info, limit: Option<u32>) {
+    let status = unsafe { bork_screen_video_capture_set_limit(handle, limit.unwrap_or(0)) };
+    let target_bps = limit.unwrap_or(info.bitrate).min(info.bitrate);
+    let target_fps = if limit.is_some() { 25 } else { info.fps };
+    if status != 0 {
+        tracing::warn!(
+            target_bps,
+            target_fps,
+            hr = format_args!("{status:#010X}"),
+            "编码器未接受动态码率，已调整采样频率"
+        );
+    } else {
+        tracing::info!(target_bps, target_fps, "应用共享编码目标");
+    }
+}
+
+fn resize(
+    control: &Control,
+    handle: Raw,
+    info: &Info,
+    frame: &Frame,
+    oversized: bool,
+    capture_gap_us: Option<u64>,
+) -> bool {
     let mut h = control.lock().unwrap();
-    let feedback = h.feedback.take();
+    let sample = h.feedback.take();
     let previous = h.quality.size();
-    if oversized {
-        h.quality.oversized(visible);
-    } else if let Some(feedback) = feedback {
-        h.quality.observe(Instant::now(), visible, feedback);
-    }
-    let (width, height) = h.quality.size();
-    if previous == (width, height) {
+    let old_limit = h.quality.video_limit;
+    let old_audio = h.quality.bitrate;
+    let now = Instant::now();
+    let visible = (frame.width, frame.height);
+    let (reason, elapsed) = if oversized {
+        h.quality.oversized(now, visible);
+        ("连续两个关键帧超过单帧上限", Duration::ZERO)
+    } else if let Some(sample) = sample {
+        h.quality.observe(now, visible, sample.feedback)
+    } else {
         return false;
+    };
+    let next = h.quality.size();
+    let video_limit = h.quality.video_limit;
+    let audio = h.quality.bitrate;
+    let system_audio = h.audio != 0;
+    let cooldown = h.quality.retry_in(now);
+    let changed = previous != next || old_limit != video_limit || old_audio != audio;
+    let report = h
+        .quality
+        .should_report(now, changed, sample.map_or(0, |s| s.copies));
+    drop(h);
+    if report {
+        let pressure =
+            !oversized && sample.is_some_and(|s| matches!(s.feedback, Feedback::Backlog { .. }));
+        tracing::info!(
+            reason, changed, ?previous, ?next, ?visible,
+            old_limit_bps = ?old_limit, limit_bps = ?video_limit,
+            system_audio, old_system_audio_bps = system_audio.then_some(old_audio),
+            system_audio_bps = system_audio.then_some(audio),
+            copies = sample.map(|s| s.copies), budget_bps = sample.and_then(Observation::budget_bps),
+            queue_ms = sample.map(|s| s.queued.as_millis()), extra_rtt_ms = sample.map(|s| s.extra_rtt.as_millis()),
+            expired_packets = sample.map(|s| s.expired),
+            pressure_ms = pressure.then_some(elapsed.as_millis()),
+            stable_ms = (!pressure && !oversized).then_some(elapsed.as_millis()),
+            cooldown_ms = cooldown.as_millis(),
+            target_frame_us = frame.duration, capture_gap_us, bytes = frame.length, key = frame.key != 0,
+            "共享画质决策"
+        );
     }
-    tracing::info!(width, height, oversized, "调整屏幕共享编码上限");
-    true
+    if previous != next {
+        return true;
+    }
+    if old_limit != video_limit {
+        set_video_limit(handle, info, video_limit);
+    }
+    false
 }
 
 impl Frame {

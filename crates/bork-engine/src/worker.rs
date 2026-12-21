@@ -203,26 +203,30 @@ impl Active {
     }
 
     #[cfg(windows)]
-    fn adjust_share(&mut self) -> bool {
+    fn adjust_share(&mut self, key: bool) -> bool {
         use crate::screen::Feedback;
         let Some(screen) = self.core.screen().filter(|s| !s.paused) else {
             return false;
         };
         let endpoint = &mut self.net.endpoint;
-        let feedback = match endpoint.delayed_video_budget(screen.stream) {
-            Some((budget, saturated)) => Feedback::Backlog {
-                budget,
-                saturated,
-                audio: self.screens.status.system_audio,
-            },
-            None => endpoint
-                .stable_video_budget(self.core.stable_screen_targets())
-                .map_or(Feedback::Hold, Feedback::Stable),
-        };
-        if self.screens.adjust(feedback) {
-            tracing::warn!("最低画质下上行仍拥塞，暂停发送画面和系统声音");
+        let sample =
+            endpoint.video_feedback(&self.core, screen.stream, self.screens.status.system_audio);
+        // 已过期的分片会使后续预测帧失效。同一轮积压只在队列回落后补一次关键帧。
+        if key || matches!(sample.feedback, Feedback::Stable(_)) {
+            let lost = endpoint.take_video_loss(screen.stream);
+            if lost && !key {
+                tracing::debug!(
+                    expired_packets = sample.expired,
+                    "视频分片已过期，队列回落后请求新关键帧"
+                );
+                self.screens.request_key();
+            }
+        }
+        if let Some(pressure) = self.screens.adjust(sample) {
             endpoint.clear_screen(screen.stream);
-            return self.apply(Input::PauseScreen);
+            let changed = self.apply(Input::PauseScreen);
+            sample.log_pause(pressure, self.core.screen_retry_in());
+            return changed;
         }
         false
     }
@@ -255,7 +259,7 @@ impl Active {
         // 在交给本机预览后再决定是否暂停发送，避免预览缺少一张参考帧。
         #[cfg(windows)]
         match &input {
-            Input::Video(_) if self.adjust_share() => return true,
+            Input::Video(frame) if self.adjust_share(frame.meta.key) => return true,
             Input::Screen(next) => self.reconfigure_share(*next),
             _ => {}
         }

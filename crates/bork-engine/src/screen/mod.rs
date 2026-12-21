@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 #[cfg(windows)]
 mod quality;
 #[cfg(windows)]
-pub(crate) use quality::{Feedback, budget_for};
+pub(crate) use quality::{Feedback, Observation, budget_for};
 #[cfg(windows)]
 mod sources;
 #[cfg(windows)]
@@ -151,6 +151,8 @@ impl Screens {
         }
         if self.status.screen.map(|s| s.stream) != screen.map(|s| s.stream) {
             self.unit = 0;
+        } else if let Some(s) = screen.filter(|s| !s.paused) {
+            tracing::info!(format = ?s.format, system_audio = self.status.system_audio, "恢复共享发送，等待确认后请求关键帧");
         }
         self.status.starting = false;
         self.status.screen = screen;
@@ -176,8 +178,8 @@ impl Screens {
     }
 
     #[cfg(windows)]
-    pub fn adjust(&self, feedback: Feedback) -> bool {
-        self.capture.as_ref().is_some_and(|c| c.adjust(feedback))
+    pub fn adjust(&self, sample: Observation) -> Option<Duration> {
+        self.capture.as_ref()?.adjust(sample)
     }
 
     pub fn request_key(&self) {

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::screen::{Feedback, Observation};
 use bork_core::{
     protocol::MAX_DATAGRAM,
     room::{Delivery, Room},
@@ -62,7 +64,7 @@ impl Datagram {
 const BURST: Duration = Duration::from_millis(4);
 
 const FILE_RATE: usize = 3_000_000;
-const VIDEO_RATE: usize = 1_500_000; // 编码上限 8 Mbps，另留协议开销与关键帧追赶余量。
+const VIDEO_RATE: usize = 525_000; // 每份最多 4.2 Mbps，含包头，允许短时追赶 3.2 Mbps 的编码输出。
 
 #[derive(Default)]
 struct Upload {
@@ -71,8 +73,11 @@ struct Upload {
     video_bytes: usize,   // 上一次发文件分片后，已发送的视频字节数。
     recent: Option<(Instant, SocketAddr)>,
     fast_start: bool, // 初始或长停顿刚恢复时，允许比正常通话更快地加速。
+    sent_audio: bool, // 本次探测期间有语音或系统声音需要优先送达。
     last_delay: Duration,
     saturated_since: Option<Instant>, // 后台发送降到最低速后仍明显排队的起点。
+    #[cfg(windows)]
+    lost_video: Option<[u8; 16]>, // 最近因本机分片过期而需要新关键帧的流。
     rate: usize,                      // 每秒字节数，按出口计入每一份转发。
 }
 
@@ -80,7 +85,6 @@ impl Upload {
     const LOW_RATE: usize = 48_000; // 以这个速率送完一个满分片约需 25 ms。
     const SLOW_PROBE_RATE: usize = 16_000;
     const MIN_RATE: usize = 6_000; // 极窄上行也允许文件缓慢前进。
-    const QUEUE_DELAY: Duration = Duration::from_millis(8);
 
     fn sample(&mut self, now: Instant, extra: Duration, ceiling: usize, busy: bool) {
         let idle = self
@@ -88,11 +92,12 @@ impl Upload {
             .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(2));
         if idle {
             // 初次发送还不清楚上行容量。先留出同时发送麦克风和立体声的余量。
-            self.rate = Self::LOW_RATE / 2;
+            self.rate = Self::LOW_RATE;
             self.fast_start = true;
         } else {
             self.adjust(extra, busy);
         }
+        self.sent_audio = false;
         self.last_delay = extra;
         self.rate = self.rate.clamp(Self::MIN_RATE, ceiling);
         // 只看超过正常往返时间的部分。稳定的长路径不代表本机出口已满。
@@ -124,6 +129,16 @@ impl Upload {
         // 成批交付也会出现十几毫秒等待。等待增长时退让，已经在回落时避免反复减速。
         let ms = extra.as_millis();
         let previous = self.last_delay.as_millis();
+        // 讲话时，达到 1.6 Mbps 就结束快速提速。
+        // 否则首张关键帧还在传输，出口速率可能在一次往返内超过上行容量。
+        if self.sent_audio && self.rate >= 200_000 {
+            self.fast_start = false;
+        }
+        // 窗口切换结束后，空队列也测到过零星的 20～30 ms 抖动。
+        // 此时不因孤立样本降速。连续排队或明显的长等待仍需退让。
+        if !self.sent_audio && !busy && previous <= 20 && ms <= 35 {
+            return;
+        }
         if ms > 20 {
             self.back_off(ms, previous);
         } else if self.delay_growing(ms, previous) {
@@ -143,7 +158,8 @@ impl Upload {
     fn delay_growing(&self, ms: u128, previous: u128) -> bool {
         // 在 500 kbps 链路上，单个 1200 字节的分片就要近 20 ms 才能发完。
         // 低速时保留一包的余量。
-        self.rate >= Self::LOW_RATE && ms >= Self::QUEUE_DELAY.as_millis() && ms > previous + 1
+        let threshold = if self.sent_audio { 8 } else { 12 };
+        self.rate >= Self::LOW_RATE && ms >= threshold && ms > previous + 1
     }
 
     fn increase(&mut self, ms: u128, previous: u128) {
@@ -151,13 +167,16 @@ impl Upload {
         // 连续两次都几乎没有排队才大步加速，避免刚退让就再次把队列填满。
         // 极低速时两次测量相隔更久。队列已排空时及时恢复，不让音视频在本机继续积压。
         let slow = self.rate <= Self::SLOW_PROBE_RATE;
+        // 语音每 10 ms 发一包，排队达到半个语音帧时先让网络消化已发数据。
+        if self.sent_audio && ms >= 5 && !self.fast_start {
+            return;
+        }
         let can_probe = if self.fast_start {
             ms <= previous
         } else {
             ms <= 12 && ms < previous
         };
-        let clear_ms = if slow { 5 } else { 2 };
-        if ms > clear_ms && !can_probe {
+        if ms > 6 && !can_probe {
             return;
         }
         let divisor = match (self.fast_start || slow, ms.max(previous)) {
@@ -171,11 +190,18 @@ impl Upload {
     }
 
     fn back_off(&mut self, ms: u128, previous: u128) {
-        // 严重积压后退到低速。同一次排队的尾部可能还有几十毫秒延迟，
-        // 保留快速探测能力，否则网络已经恢复，本机仍会积压到被迫降档。
+        // 一次排队会影响连续几个探测。延迟仍增长时快速退让，回落时避免连续减半，
+        // 否则短时间内连已经编码好的关键帧也送不完。
         if ms > 35 {
             self.fast_start = true;
-            self.rate = (self.rate / 2).min(Self::LOW_RATE);
+            if previous <= 35 || ms > previous + 1 {
+                self.rate /= if ms > 80 { 4 } else { 2 };
+            } else if ms >= previous {
+                self.rate -= self.rate / 8;
+            }
+        } else if self.rate <= Self::LOW_RATE {
+            // 一个满分片就可能占用 25 ms，不能让单包串行发送触发连续减速。
+            self.fast_start = true;
         } else if previous <= 20 {
             self.fast_start = false;
             self.rate = self.rate * 2 / 3;
@@ -190,6 +216,12 @@ impl Upload {
             Destination::Video(targets, _) => {
                 self.video_bytes = self.video_bytes.saturating_add(bytes);
                 VIDEO_RATE * targets.len()
+            }
+            _ if matches!(d.delivery, Delivery::Voice(_) | Delivery::Microphone(_)) => {
+                // 发出语音时减少后台积攒的突发额度，给下一个 10 ms 语音帧留空隙。
+                self.due = self.due.map(|due| due.max(now - BURST / 2));
+                self.sent_audio = true;
+                return;
             }
             _ if matches!(d.delivery, Delivery::Low | Delivery::Prediction) => {
                 self.video_bytes = 0;
@@ -283,9 +315,19 @@ impl Endpoint {
         };
         if let Some(probe) = room.upload_probe(now, target) {
             let extra = probe.extra_rtt;
-            self.upload.sample(now, extra, ceiling, busy);
             if let Some(packet) = probe.packet {
+                // 讲话时小画面可能只用一两个包。发得完这些包，不足以证明还能加速。
+                let small_video = file.is_empty() && video.len() <= 2;
+                let probe_capacity =
+                    busy && (self.upload.fast_start || !self.upload.sent_audio || !small_video);
+                self.upload.sample(now, extra, ceiling, probe_capacity);
                 self.enqueue(target, packet, Delivery::Control);
+            } else if self.upload.next_probe.is_some() {
+                // 同一次探测还没收到回复。让视频和文件短暂停发，给语音让路。
+                // 等完整的往返时间再调速，避免把同一包的等待时间反复当成拥塞。
+                let retry = now + Duration::from_millis(12);
+                self.upload.next_probe = Some(retry);
+                self.upload.due = Some(self.upload.due.unwrap_or(now).max(retry + BURST));
             }
         }
     }
@@ -369,6 +411,7 @@ impl Endpoint {
     #[cfg(windows)]
     pub fn clear_screen(&mut self, stream: [u8; 16]) {
         self.upload.saturated_since = None;
+        self.upload.lost_video = None;
         for index in [0, 2] {
             self.queues[index]
                 .packets
@@ -377,56 +420,104 @@ impl Endpoint {
     }
 
     #[cfg(windows)]
+    pub fn take_video_loss(&mut self, stream: [u8; 16]) -> bool {
+        self.upload.lost_video.take() == Some(stream)
+    }
+
+    #[cfg(windows)]
     pub fn start_video_step(&mut self, bytes_per_second: usize) {
         // 低档的小帧很容易瞬间发完，调度速率可能远高于真实上行。
         // 首张大关键帧沿用较低速率，再用原有的往返延迟反馈逐渐提速。
         let rate = bytes_per_second.max(Upload::LOW_RATE);
         if self.upload.rate > rate {
+            tracing::debug!(
+                previous_bps = self.upload.rate * 8,
+                next_bps = rate * 8,
+                "升档首帧沿用较低的出口速率"
+            );
             self.upload.rate = rate;
             self.upload.fast_start = true;
         }
     }
 
     #[cfg(windows)]
-    pub fn stable_video_budget(&self, targets: usize) -> Option<usize> {
+    pub fn video_feedback(&self, room: &Room, stream: [u8; 16], audio: bool) -> Observation {
         let now = Instant::now();
-        // 暂停、探测中断或仍在消化上一张大帧时，不把空闲时间计入升档等待。
-        let stale =
-            now.saturating_duration_since(self.upload.next_probe?) > Duration::from_millis(400);
-        let queued = self.queues[2].packets.front().is_some_and(|d| {
-            matches!(d.delivery, Delivery::Video(end) if end <= now + Duration::from_millis(550))
-        });
-        if stale || queued || self.upload.last_delay > Duration::from_millis(20) {
-            return None;
+        let (queued, pending) = self.video_queue(now, stream);
+        let paths = room.screen_paths();
+        // 只用本流队头分片当时的副本数判定积压。升档时以当前已确认的第一跳为准。
+        let copies = pending.unwrap_or(paths.copies);
+        let budget = (self.upload.rate / copies.max(1)).min(VIDEO_RATE);
+        let feedback = if pending.is_some() {
+            let saturated = self
+                .upload
+                .saturated_since
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            Feedback::Backlog {
+                budget,
+                saturated,
+                audio,
+            }
+        } else {
+            self.recovery_feedback(now, queued, paths, budget)
+        };
+        Observation {
+            feedback,
+            copies,
+            queued,
+            expired: self.queues[2].expired,
+            extra_rtt: self
+                .upload
+                .last_delay
+                .max(paths.max_extra_rtt.unwrap_or_default()),
         }
-        self.upload.rate.checked_div(targets)
     }
 
-    // 留下切到新编码尺寸的时间。只处理本机共享，其他人的转发不能改变本机画质。
     #[cfg(windows)]
-    pub fn delayed_video_budget(&self, stream: [u8; 16]) -> Option<(usize, Duration)> {
-        // 单次网络停顿后，出口会从很低的速率重新探测。往返时间已经恢复时，
-        // 允许先排空旧分片，避免用探测初值决定整场共享的清晰度。
-        if self.upload.fast_start && self.upload.last_delay < Upload::QUEUE_DELAY {
-            return None;
-        }
-        let front = self.queues[2].packets.front()?;
-        let Destination::Video(targets, _) = &front.to else {
-            return None;
+    fn video_queue(&self, now: Instant, stream: [u8; 16]) -> (Duration, Option<usize>) {
+        let Some(Datagram {
+            to: Destination::Video(targets, _),
+            delivery: Delivery::Video(end),
+            packet,
+            ..
+        }) = self.queues[2].packets.front()
+        else {
+            return (Duration::ZERO, None);
         };
-        let Delivery::Video(end) = front.delivery else {
-            return None;
-        };
-        if end > Instant::now() + Duration::from_millis(180)
-            || front.packet.get(5..21) != Some(stream.as_slice())
-        {
-            return None;
+        let queued = now.saturating_duration_since(*end - bork_core::room::VIDEO_MAX_AGE);
+        let delayed =
+            queued >= Duration::from_millis(150) && packet.get(5..21) == Some(stream.as_slice());
+        (queued, delayed.then_some(targets.len()))
+    }
+
+    #[cfg(windows)]
+    fn recovery_feedback(
+        &self,
+        now: Instant,
+        queued: Duration,
+        paths: bork_core::room::ScreenPaths,
+        budget: usize,
+    ) -> Feedback {
+        if paths.copies == 0 {
+            return Feedback::Hold("暂无发送目标");
         }
-        let saturated = self
+        if paths.max_extra_rtt.is_none() {
+            return Feedback::Hold("等待首跳确认共享参数或取得延迟样本");
+        }
+        if self
             .upload
-            .saturated_since
-            .map_or(Duration::ZERO, |at| at.elapsed());
-        Some((self.upload.rate / targets.len(), saturated))
+            .next_probe
+            .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_millis(400))
+        {
+            return Feedback::Hold("缺少近期上行探测");
+        }
+        if queued >= Duration::from_millis(80) {
+            return Feedback::Hold("视频队列尚未排空");
+        }
+        if !paths.stable() || self.upload.last_delay > Duration::from_millis(20) {
+            return Feedback::Hold("额外往返延迟偏高");
+        }
+        Feedback::Stable(budget)
     }
 
     pub fn clear(&mut self) {
@@ -443,6 +534,10 @@ impl Endpoint {
         };
         let now = Instant::now();
         if d.expired(now) {
+            #[cfg(windows)]
+            if matches!(d.delivery, Delivery::Video(_)) {
+                self.upload.lost_video = d.packet.get(5..21).and_then(|id| id.try_into().ok());
+            }
             queue.expired += d.remaining();
             self.dropped += d.remaining();
             queue.packets.pop_front();
@@ -514,7 +609,7 @@ mod tests {
             rate: 900_000,
             ..Upload::default()
         };
-        // 5 Mbps 复测中一次短时排队的尾部。清空后应在画面发送时限内恢复 720p。
+        // 5 Mbps 复测中一次短时排队的尾部。清空后应在画面发送时限内恢复正常发送。
         let delays = [25, 31, 32, 44, 26, 33]
             .into_iter()
             .chain(std::iter::repeat_n(1, 20));
@@ -526,7 +621,27 @@ mod tests {
                 true,
             );
         }
-        assert!(upload.rate >= 3_000_000 / 8);
+        assert_eq!(upload.rate, VIDEO_RATE);
+    }
+
+    #[test]
+    fn isolated_delays_after_a_window_switch_do_not_collapse_the_rate() {
+        let start = Instant::now();
+        let mut upload = Upload {
+            next_probe: Some(start),
+            rate: 160_000,
+            ..Upload::default()
+        };
+        // 2 Mbps 切窗实测。画面基本静止，个别空闲探测延迟比发送期间还高。
+        for (n, delay) in [24, 3, 27, 3, 22, 5, 23, 2, 26, 3].into_iter().enumerate() {
+            upload.sample(
+                start + Duration::from_millis(n as u64 * 40),
+                Duration::from_millis(delay),
+                VIDEO_RATE,
+                n % 2 == 1,
+            );
+        }
+        assert!(upload.rate >= 160_000);
     }
 
     #[test]
@@ -548,7 +663,7 @@ mod tests {
             );
         }
         let clear = upload.rate;
-        assert!(clear > 1_000_000);
+        assert_eq!(clear, VIDEO_RATE);
         for n in 1..=4 {
             upload.sample(
                 start + Duration::from_millis(1600 + n * 50),
