@@ -22,14 +22,21 @@
 #include <codecapi.h>
 #include <icodecapi.h>
 #include <propvarutil.h>
+#include <wrl/implements.h>
 
 #include "video_capture_windows.h"
+#include "desktop_duplication_windows.h"
 #include "hdr_windows.h"
 
+#include <algorithm>
 #include <atomic>
+#include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <new>
 #include <vector>
+
+EXTERN_C const CLSID CLSID_CMSH264EncoderMFT;
 
 // 这里只声明采集所用的 WinRT ABI，避免要求宿主安装 C++/WinRT 投影工具。
 struct BorkSizeInt32 {
@@ -152,21 +159,19 @@ static const GUID bork_mft_adapter_luid = {
 static const GUID bork_xvp_disable_frc = {
     0x2c0afa19, 0x7a97, 0x4d5a, {0x9e, 0xe8, 0x16, 0xd4, 0xfc, 0x51, 0x8d, 0x8c}};
 
-static constexpr UINT32 bork_frame_rate = 30;
-static constexpr UINT32 bork_frame_duration_us = 1000000 / bork_frame_rate;
-static constexpr LONGLONG bork_frame_duration_hns = 10000000 / bork_frame_rate;
 static constexpr LONGLONG bork_key_frame_interval_hns = 20000000;
-static constexpr UINT32 bork_min_video_bitrate = 3000000;
-static constexpr UINT32 bork_max_video_bitrate = 8000000;
+static constexpr UINT32 bork_max_video_fps = 30;
+static constexpr UINT32 bork_min_video_fps = 25;
+static constexpr UINT32 bork_min_video_bitrate = 1600000;
+static constexpr UINT32 bork_max_video_bitrate = 3200000;
 static constexpr UINT64 bork_min_video_pixels = 1280ULL * 720;
 static constexpr UINT64 bork_max_video_pixels = 2560ULL * 1440;
 
 static constexpr UINT32 bork_video_bitrate(UINT32 width, UINT32 height, UINT32 max_width) {
     UINT64 pixels = static_cast<UINT64>(width) * height;
     // 只有降档到小画布时才降低码率下限。保留正常共享小窗口时的文字清晰度。
-    if (max_width <= 320) return 96000;
-    if (max_width <= 640) return 750000;
-    if (max_width <= 960) return 1600000;
+    if (max_width <= 640) return 480000;
+    if (max_width <= 960) return 960000;
     if (pixels <= bork_min_video_pixels) return bork_min_video_bitrate;
     if (pixels >= bork_max_video_pixels) return bork_max_video_bitrate;
     return bork_min_video_bitrate + static_cast<UINT32>(
@@ -175,8 +180,12 @@ static constexpr UINT32 bork_video_bitrate(UINT32 width, UINT32 height, UINT32 m
         (bork_max_video_pixels - bork_min_video_pixels));
 }
 
-static_assert(bork_video_bitrate(1280, 720, 1280) == 3000000);
-static_assert(bork_video_bitrate(2560, 1440, 2560) == 8000000);
+static_assert(bork_video_bitrate(1280, 720, 1280) == 1600000);
+static_assert(bork_video_bitrate(2560, 1440, 2560) == 3200000);
+
+extern "C" uint32_t bork_screen_video_bitrate(uint32_t width, uint32_t height, uint32_t max_width) {
+    return bork_video_bitrate(width, height, max_width);
+}
 
 static constexpr bool bork_screen_promotion_worthwhile(
     UINT32 current, UINT32 expanded) {
@@ -212,28 +221,24 @@ static HRESULT bork_hresult_from_last_error() {
     return HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_INVALID_FUNCTION : error);
 }
 
-static HRESULT bork_set_capture_frame_interval(
-    BorkGraphicsCaptureSession *session) {
+static void bork_set_capture_frame_interval(
+    BorkGraphicsCaptureSession *session, LONGLONG frame_duration_hns) {
     BorkGraphicsCaptureSession5 *session5 = nullptr;
     HRESULT result = session->QueryInterface(
         bork_iid_capture_session5, reinterpret_cast<void **>(&session5));
-    // Windows before build 26100 has no upstream frame-rate control. Keep the
-    // existing timestamp filter as the compatible fallback on those systems.
-    if (result == E_NOINTERFACE) return S_OK;
     if (SUCCEEDED(result)) {
-        // 合成器按显示器刷新周期采样，预留调度余量。编码端按时间戳限制到 30 fps。
-        result = session5->put_MinUpdateInterval({bork_frame_duration_hns * 3 / 4});
+        // 合成器按显示器刷新周期采样，预留调度余量。即使系统不支持，编码前也会按时间戳限帧。
+        session5->put_MinUpdateInterval({frame_duration_hns * 3 / 4});
     }
     bork_release(session5);
-    return result;
 }
 
 static HRESULT bork_set_common_video_type(
-    IMFMediaType *type, REFGUID subtype, UINT32 width, UINT32 height) {
+    IMFMediaType *type, REFGUID subtype, UINT32 width, UINT32 height, UINT32 fps) {
     HRESULT result = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     if (SUCCEEDED(result)) result = type->SetGUID(MF_MT_SUBTYPE, subtype);
     if (SUCCEEDED(result)) result = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, width, height);
-    if (SUCCEEDED(result)) result = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, bork_frame_rate, 1);
+    if (SUCCEEDED(result)) result = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, fps, 1);
     if (SUCCEEDED(result)) result = MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     if (SUCCEEDED(result)) result = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     return result;
@@ -335,10 +340,77 @@ private:
     HANDLE event_;
 };
 
-struct BorkEncoderEvent {
-    MediaEventType type;
-    HRESULT status;
+// 每次只订阅一个事件。回调独立持有通知句柄，停止共享后到达的回调不访问采集对象。
+class BorkEncoderEvents final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMFAsyncCallback> {
+public:
+    ~BorkEncoderEvents() {
+        if (ready_) CloseHandle(ready_);
+    }
+
+    HANDLE Ready() const { return ready_; }
+
+    HRESULT Start(IMFMediaEventGenerator *source) {
+        ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ready_) return bork_hresult_from_last_error();
+        return source->BeginGetEvent(this, source);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult *result) override {
+        Microsoft::WRL::ComPtr<IMFMediaEventGenerator> source;
+        Microsoft::WRL::ComPtr<IMFMediaEvent> event;
+        status_ = result->GetStateNoAddRef()->QueryInterface(IID_PPV_ARGS(&source));
+        if (SUCCEEDED(status_)) status_ = source->EndGetEvent(result, &event);
+        if (SUCCEEDED(status_)) status_ = event->GetType(&type_);
+        if (SUCCEEDED(status_)) {
+            HRESULT status;
+            HRESULT hr = event->GetStatus(&status);
+            status_ = FAILED(hr) ? hr : status;
+        }
+        SetEvent(ready_);
+        return S_OK;
+    }
+
+    HRESULT Take(IMFMediaEventGenerator *source, MediaEventType *type) {
+        DWORD wait = WaitForSingleObject(ready_, 0);
+        if (wait == WAIT_TIMEOUT) return S_FALSE;
+        if (wait == WAIT_FAILED) return bork_hresult_from_last_error();
+        if (FAILED(status_)) return status_;
+        *type = type_;
+        // 采集线程取走结果后才重新订阅，下一次回调不会覆盖尚未读取的事件。
+        ResetEvent(ready_);
+        return source->BeginGetEvent(this, source);
+    }
+
+private:
+    HANDLE ready_ = nullptr;
+    MediaEventType type_ = MEError;
+    HRESULT status_ = S_OK;
 };
+
+struct BorkEncoderFormat {
+    const GUID &subtype;
+    UINT32 profile;
+    int32_t codec;
+};
+
+static const BorkEncoderFormat bork_h264{
+    MFVideoFormat_H264, eAVEncH264VProfile_Main, BORK_SCREEN_VIDEO_CODEC_H264_MAIN};
+static const BorkEncoderFormat bork_hevc{
+    MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8, BORK_SCREEN_VIDEO_CODEC_HEVC};
+static const BorkEncoderFormat bork_av1{
+    MFVideoFormat_AV1, eAVEncAV1VProfile_Main_420_8, BORK_SCREEN_VIDEO_CODEC_AV1};
+
+static const BorkEncoderFormat *bork_encoder_format(uint32_t options) {
+    switch (options & (BORK_SCREEN_VIDEO_REQUEST_HEVC | BORK_SCREEN_VIDEO_REQUEST_AV1)) {
+    case 0: return &bork_h264;
+    case BORK_SCREEN_VIDEO_REQUEST_HEVC: return &bork_hevc;
+    case BORK_SCREEN_VIDEO_REQUEST_AV1: return &bork_av1;
+    default: return nullptr;
+    }
+}
 
 struct BorkNativeFrame {
     BorkDirect3D11CaptureFrame *frame = nullptr;
@@ -352,21 +424,35 @@ public:
     HRESULT Initialize(
         int32_t source_kind, uintptr_t source_handle,
         uint32_t max_frame_bytes, uint32_t max_width, uint32_t max_height,
-        bool full_output, bork_screen_video_info *info);
+        bool full_output, uint32_t options, bork_screen_video_info *info);
     HRESULT Read(bork_screen_video_frame *frame);
     HRESULT ForceKeyFrame();
+    HRESULT SetVideoLimit(UINT32 bitrate);
     HRESULT Stop();
     ~BorkScreenVideoCapture();
 
 private:
     HRESULT InitializeRuntime();
     HRESULT InitializeEvents();
-    HRESULT InitializeDevice();
-    HRESULT InitializeCaptureItem(int32_t source_kind, uintptr_t source_handle);
+    HRESULT OpenSource(bork_screen_video_info *info);
+    HRESULT CreateDevice(bork_screen_video_info *info);
+    HRESULT InitializeDevice(bork_screen_video_info *info);
+    HRESULT SelectSource(bork_screen_video_info *info);
+    HRESULT InitializeSource();
     HRESULT InitializeFramePool();
-    HRESULT InitializeVideoProcessor();
-    HRESULT InitializeEncoder(int32_t *codec);
-    HRESULT StartTransforms();
+    HRESULT InitializeVideoProcessor(bork_screen_video_info *info);
+    HRESULT StartTransforms(bork_screen_video_info *info);
+    HRESULT ConfigureVideoProcessor();
+    HRESULT InitializeEncoder(bork_screen_video_info *info);
+    HRESULT InitializeH264(bork_screen_video_info *info);
+    void SelectSize(bool limit_to_hd);
+    LONGLONG FrameDuration() const {
+        const UINT32 fps = congested_ ? bork_min_video_fps : frame_rate_;
+        return 10000000 / fps;
+    }
+    UINT32 Bitrate() const {
+        return bork_video_bitrate(output_width_, output_height_, max_output_width_);
+    }
     HRESULT CreateCaptureItem(
         BorkCaptureItemInterop *interop, int32_t kind, uintptr_t handle);
     HRESULT ConfigureVideoProcessorInput(BorkSizeInt32 size);
@@ -374,17 +460,18 @@ private:
     HRESULT CreateProcessorType(
         REFGUID subtype, BorkSizeInt32 size, bool input, IMFMediaType **type);
 
-    HRESULT CreateHardwareEncoder(IMFTransform **encoder);
+    HRESULT TryHardwareEncoders(int32_t *codec);
+    HRESULT BindHardwareEncoder();
+    HRESULT StartEncoder(int32_t *codec);
+    void ReleaseEncoder();
     HRESULT CreateEncoderTypes(UINT32 profile, IMFMediaType **input, IMFMediaType **output);
-    HRESULT ConfigureEncoderTypes(int32_t *codec);
+    HRESULT ConfigureEncoderTypes(UINT32 profile);
     HRESULT ConfigureEncoderCodec();
-    HRESULT ConfigureEncoderOutputSample();
 
-    HRESULT ReadEncoderEvent(BorkEncoderEvent *event);
-    HRESULT RecordEncoderEvent(const BorkEncoderEvent &event);
     HRESULT PumpEncoderEvents();
-    HRESULT WaitForProgress();
+    HRESULT WaitForProgress(DWORD timeout, bool *frame_ready = nullptr);
     HRESULT PollFrame(BorkNativeFrame *frame, bool *found);
+    HRESULT PollDesktop(BorkNativeFrame *frame, bool *found);
     HRESULT TakeReadyFrame(BorkNativeFrame *frame, bool *found);
     HRESULT TakeLatestFrame(BorkNativeFrame *frame);
     HRESULT OpenFrame(BorkDirect3D11CaptureFrame *frame, BorkNativeFrame *value);
@@ -396,15 +483,18 @@ private:
     bool ShouldEncode(INT64 time_hns);
 
     HRESULT PumpOnce(bork_screen_video_frame *output, bool *produced);
+    HRESULT PumpHardwareEncoder(bork_screen_video_frame *output, bool *produced);
     HRESULT SubmitFrame(BorkNativeFrame *frame);
+    HRESULT RepeatWindowFrame();
     HRESULT MakeInputSample(BorkNativeFrame *frame, IMFSample **sample);
     HRESULT ProcessVideoProcessor(IMFSample *input, IMFSample **output);
     HRESULT SubmitEncoderInput(IMFSample *input);
     HRESULT TakeEncoderOutput(bork_screen_video_frame *output);
     HRESULT RequestEncoderKeyFrame(IMFSample *input);
-    HRESULT MakeEncoderOutputBuffer(MFT_OUTPUT_DATA_BUFFER *output);
     HRESULT ReadEncoderOutput(IMFSample *sample, bork_screen_video_frame *output);
     HRESULT CopyEncodedBytes(IMFSample *sample, bool *key_frame);
+    HRESULT PrepareAV1(bool *key_frame);
+    HRESULT PrepareAnnexB(bool *key_frame);
     HRESULT RefreshSequenceHeader();
 
     HMONITOR CurrentMonitor() const;
@@ -428,6 +518,7 @@ private:
     IMFDXGIDeviceManager *device_manager_ = nullptr;
     UINT device_manager_token_ = 0;
     IInspectable *winrt_device_ = nullptr;
+    BorkDesktopDuplication desktop_;
 
     BorkGraphicsCaptureItem *capture_item_ = nullptr;
     BorkDirect3D11CaptureFramePool *frame_pool_ = nullptr;
@@ -445,12 +536,17 @@ private:
     IMFTransform *video_processor_ = nullptr;
     IMFVideoProcessorControl *video_processor_control_ = nullptr;
     IMFTransform *encoder_ = nullptr;
+    const BorkEncoderFormat *format_ = nullptr;
     IMFMediaEventGenerator *encoder_events_ = nullptr;
+    Microsoft::WRL::ComPtr<BorkEncoderEvents> encoder_callback_;
     ICodecAPI *codec_api_ = nullptr;
-    MFT_OUTPUT_STREAM_INFO encoder_output_info_{};
+    IMFSample *processor_output_sample_ = nullptr;
+    Microsoft::WRL::ComPtr<IMFSample> last_window_frame_; // 静止时用已转换的 NV12 画面补关键帧。
     IMFSample *encoder_output_sample_ = nullptr;
     UINT32 encoder_need_input_ = 0;
     UINT32 encoder_have_output_ = 0;
+    UINT32 frame_rate_ = bork_max_video_fps;
+    bool congested_ = false;
 
     UINT32 output_width_ = 0;
     UINT32 output_height_ = 0;
@@ -491,17 +587,31 @@ HRESULT BorkScreenVideoCapture::InitializeEvents() {
     return S_OK;
 }
 
-HRESULT BorkScreenVideoCapture::InitializeDevice() {
+HRESULT BorkScreenVideoCapture::CreateDevice(bork_screen_video_info *info) {
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
     };
-    D3D_FEATURE_LEVEL level{};
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    HRESULT result = D3D11CreateDevice(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-        levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-        &device_, &level, nullptr);
+    const auto create = [&](D3D_DRIVER_TYPE type, UINT flags) {
+        return D3D11CreateDevice(
+            desktop_.Adapter(), type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | flags,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &device_, nullptr, nullptr);
+    };
+    if (!(info->path & BORK_SCREEN_VIDEO_WARP)) {
+        auto type = desktop_.Adapter() ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+        HRESULT result = create(type, D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
+        if (SUCCEEDED(result)) return S_OK;
+        if (info->fallback_hr == 0) info->fallback_hr = result;
+        result = create(type, 0);
+        if (SUCCEEDED(result)) return S_OK;
+    }
+    if (desktop_.Adapter() || format_ != &bork_h264) return DXGI_ERROR_UNSUPPORTED;
+    info->path |= BORK_SCREEN_VIDEO_WARP | BORK_SCREEN_VIDEO_SOFTWARE;
+    return create(D3D_DRIVER_TYPE_WARP, 0);
+}
+
+HRESULT BorkScreenVideoCapture::InitializeDevice(bork_screen_video_info *info) {
+    HRESULT result = CreateDevice(info);
     if (FAILED(result)) return result;
 
     ID3D10Multithread *multithread = nullptr;
@@ -517,6 +627,7 @@ HRESULT BorkScreenVideoCapture::InitializeDevice() {
     }
     if (FAILED(result)) return result;
 
+    if (desktop_.Adapter()) return S_OK;
     IDXGIDevice *dxgi_device = nullptr;
     result = device_->QueryInterface(IID_IDXGIDevice,
         reinterpret_cast<void **>(&dxgi_device));
@@ -542,24 +653,44 @@ HRESULT BorkScreenVideoCapture::CreateCaptureItem(
     return E_INVALIDARG;
 }
 
-HRESULT BorkScreenVideoCapture::InitializeCaptureItem(
-    int32_t source_kind, uintptr_t source_handle) {
+HRESULT BorkScreenVideoCapture::SelectSource(bork_screen_video_info *info) {
+    const bool duplicate = (info->path & BORK_SCREEN_VIDEO_DUPLICATION) != 0;
     BorkCaptureItemInterop *interop = nullptr;
-    HRESULT result = bork_get_activation_factory(
+    HRESULT result = duplicate ? E_NOINTERFACE : bork_get_activation_factory(
         L"Windows.Graphics.Capture.GraphicsCaptureItem",
         bork_iid_capture_item_interop,
         reinterpret_cast<void **>(&interop));
-    if (SUCCEEDED(result)) {
-        result = CreateCaptureItem(interop, source_kind, source_handle);
+    if (FAILED(result)) {
+        // 仅在系统缺少 WGC 接口时改用同一台显示器。权限、策略、来源错误原样返回。
+        if (source_kind_ != BORK_SCREEN_VIDEO_SOURCE_MONITOR) return result;
+        if (result != REGDB_E_CLASSNOTREG && result != E_NOINTERFACE) return result;
+        if (!duplicate && info->fallback_hr == 0) info->fallback_hr = result;
+        info->path |= BORK_SCREEN_VIDEO_DUPLICATION;
+        return desktop_.Select(CurrentMonitor());
     }
+    result = CreateCaptureItem(interop, source_kind_, source_handle_);
     bork_release(interop);
-    if (FAILED(result)) return result;
+    return result;
+}
 
-    result = capture_item_->get_Size(&input_size_);
+HRESULT BorkScreenVideoCapture::InitializeSource() {
+    UpdateDisplay();
+    HRESULT result;
+    if (desktop_.Adapter()) {
+        result = desktop_.Start(device_, CaptureFormat(), &input_size_.Width, &input_size_.Height);
+    } else {
+        result = capture_item_->get_Size(&input_size_);
+    }
     if (FAILED(result)) return result;
     if (input_size_.Width < 2 || input_size_.Height < 2) return E_INVALIDARG;
-    source_kind_ = source_kind;
-    source_handle_ = source_handle;
+    return desktop_.Adapter() ? S_OK : InitializeFramePool();
+}
+
+void BorkScreenVideoCapture::SelectSize(bool limit_to_hd) {
+    if (limit_to_hd) {
+        max_output_width_ = (std::min)(max_output_width_, 1920U);
+        max_output_height_ = (std::min)(max_output_height_, 1080U);
+    }
     if (full_output_) {
         output_width_ = max_output_width_;
         output_height_ = max_output_height_;
@@ -568,11 +699,9 @@ HRESULT BorkScreenVideoCapture::InitializeCaptureItem(
             input_size_, max_output_width_, max_output_height_,
             &output_width_, &output_height_);
     }
-    return S_OK;
 }
 
 HRESULT BorkScreenVideoCapture::InitializeFramePool() {
-    UpdateDisplay();
     BorkFramePoolStatics *statics = nullptr;
     HRESULT result = bork_get_activation_factory(
         L"Windows.Graphics.Capture.Direct3D11CaptureFramePool",
@@ -603,7 +732,7 @@ HRESULT BorkScreenVideoCapture::CreateProcessorType(
     if (SUCCEEDED(result)) {
         result = bork_set_common_video_type(
             value, subtype, static_cast<UINT32>(size.Width),
-            static_cast<UINT32>(size.Height));
+            static_cast<UINT32>(size.Height), frame_rate_);
     }
     if (SUCCEEDED(result)) result = value->SetUINT32(
         MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
@@ -639,7 +768,7 @@ HRESULT BorkScreenVideoCapture::ConfigureVideoProcessorInput(BorkSizeInt32 size)
     return result;
 }
 
-HRESULT BorkScreenVideoCapture::InitializeVideoProcessor() {
+HRESULT BorkScreenVideoCapture::InitializeVideoProcessor(bork_screen_video_info *info) {
     HRESULT result = CoCreateInstance(
         bork_clsid_video_processor, nullptr, CLSCTX_INPROC_SERVER,
         IID_IMFTransform, reinterpret_cast<void **>(&video_processor_));
@@ -657,16 +786,24 @@ HRESULT BorkScreenVideoCapture::InitializeVideoProcessor() {
     bork_release(attributes);
     if (FAILED(result)) return result;
 
+    // WARP 没有 D3D11 视频处理接口。系统软编可直接接收 CPU 转换后的 NV12。
+    if (info->path & BORK_SCREEN_VIDEO_WARP) return S_OK;
     result = video_processor_->ProcessMessage(
         MFT_MESSAGE_SET_D3D_MANAGER,
         reinterpret_cast<ULONG_PTR>(device_manager_));
-    if (FAILED(result)) return result;
+    if (FAILED(result)) {
+        if (info->fallback_hr == 0) info->fallback_hr = result;
+        info->path |= BORK_SCREEN_VIDEO_SOFTWARE;
+    }
+    return S_OK;
+}
 
+HRESULT BorkScreenVideoCapture::ConfigureVideoProcessor() {
     BorkSizeInt32 output_size{
         static_cast<INT32>(output_width_),
         static_cast<INT32>(output_height_)};
     IMFMediaType *output = nullptr;
-    result = CreateProcessorType(MFVideoFormat_NV12, output_size, false, &output);
+    HRESULT result = CreateProcessorType(MFVideoFormat_NV12, output_size, false, &output);
     if (SUCCEEDED(result)) result = output->SetUINT32(
         MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     if (SUCCEEDED(result)) result = output->SetUINT32(
@@ -789,9 +926,11 @@ static void bork_release_activations(IMFActivate **values, UINT32 count) {
     CoTaskMemFree(values);
 }
 
-HRESULT BorkScreenVideoCapture::CreateHardwareEncoder(IMFTransform **encoder) {
+static HRESULT bork_hardware_encoders(
+    ID3D11Device *device, REFGUID subtype, IMFActivate ***activations, UINT32 *count) {
+    // 限定在采集设备上，避免在独显与集显之间逐帧搬运像素。
     LUID adapter_luid{};
-    HRESULT result = bork_device_adapter_luid(device_, &adapter_luid);
+    HRESULT result = bork_device_adapter_luid(device, &adapter_luid);
     if (FAILED(result)) return result;
 
     IMFAttributes *attributes = nullptr;
@@ -804,21 +943,30 @@ HRESULT BorkScreenVideoCapture::CreateHardwareEncoder(IMFTransform **encoder) {
     }
 
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
-    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
-    IMFActivate **activations = nullptr;
-    UINT32 count = 0;
-    UINT32 flags = MFT_ENUM_FLAG_HARDWARE |
-        MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, subtype};
+    UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
     if (SUCCEEDED(result)) {
         result = MFTEnum2(
             MFT_CATEGORY_VIDEO_ENCODER, flags,
-            &input, &output, attributes, &activations, &count);
+            &input, &output, attributes, activations, count);
     }
     bork_release(attributes);
-    if (SUCCEEDED(result) && count == 0) result = MF_E_TOPO_CODEC_NOT_FOUND;
-    if (SUCCEEDED(result)) {
-        result = activations[0]->ActivateObject(
-            IID_IMFTransform, reinterpret_cast<void **>(encoder));
+    return result;
+}
+
+HRESULT BorkScreenVideoCapture::TryHardwareEncoders(int32_t *codec) {
+    IMFActivate **activations = nullptr;
+    UINT32 count = 0;
+    HRESULT result = bork_hardware_encoders(device_, format_->subtype, &activations, &count);
+    if (FAILED(result)) return result;
+    result = MF_E_TOPO_CODEC_NOT_FOUND;
+    for (UINT32 i = 0; i < count; ++i) {
+        result = activations[i]->ActivateObject(
+            IID_IMFTransform, reinterpret_cast<void **>(&encoder_));
+        if (SUCCEEDED(result)) result = BindHardwareEncoder();
+        if (SUCCEEDED(result)) result = StartEncoder(codec);
+        if (SUCCEEDED(result)) break;
+        ReleaseEncoder();
     }
     bork_release_activations(activations, count);
     return result;
@@ -830,7 +978,7 @@ HRESULT BorkScreenVideoCapture::CreateEncoderTypes(
     HRESULT result = MFCreateMediaType(&input_type);
     if (SUCCEEDED(result)) {
         result = bork_set_common_video_type(
-            input_type, MFVideoFormat_NV12, output_width_, output_height_);
+            input_type, MFVideoFormat_NV12, output_width_, output_height_, frame_rate_);
     }
     if (SUCCEEDED(result)) result = input_type->SetUINT32(
         MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
@@ -849,12 +997,11 @@ HRESULT BorkScreenVideoCapture::CreateEncoderTypes(
     result = MFCreateMediaType(&output_type);
     if (SUCCEEDED(result)) {
         result = bork_set_common_video_type(
-            output_type, MFVideoFormat_H264, output_width_, output_height_);
+            output_type, format_->subtype, output_width_, output_height_, frame_rate_);
     }
-    if (SUCCEEDED(result)) result = output_type->SetUINT32(
-        MF_MT_AVG_BITRATE, bork_video_bitrate(output_width_, output_height_, max_output_width_));
+    if (SUCCEEDED(result)) result = output_type->SetUINT32(MF_MT_AVG_BITRATE, Bitrate());
     if (SUCCEEDED(result)) result = output_type->SetUINT32(MF_MT_MPEG2_PROFILE, profile);
-    if (SUCCEEDED(result)) result = output_type->SetUINT32(MF_MT_MPEG2_LEVEL, eAVEncH264VLevel5);
+    // 让编码器按尺寸和帧率选择 Level。固定 Level 5 会排除只支持 1080p 的设备。
     if (FAILED(result)) {
         bork_release(input_type);
         bork_release(output_type);
@@ -865,45 +1012,23 @@ HRESULT BorkScreenVideoCapture::CreateEncoderTypes(
     return S_OK;
 }
 
-HRESULT BorkScreenVideoCapture::ConfigureEncoderTypes(int32_t *codec) {
-    const UINT32 profiles[] = {
-        eAVEncH264VProfile_Main,
-        eAVEncH264VProfile_Base,
-    };
+HRESULT BorkScreenVideoCapture::ConfigureEncoderTypes(UINT32 profile) {
     IMFMediaType *input = nullptr;
     IMFMediaType *output = nullptr;
-    HRESULT result = E_FAIL;
-    UINT32 selected = 0;
-    for (UINT32 profile : profiles) {
-        result = CreateEncoderTypes(profile, &input, &output);
-        if (SUCCEEDED(result)) {
-            result = encoder_->SetOutputType(0, output, MFT_SET_TYPE_TEST_ONLY);
-        }
-        if (SUCCEEDED(result)) {
-            selected = profile;
-            break;
-        }
-        bork_release(input);
-        bork_release(output);
-    }
+    HRESULT result = CreateEncoderTypes(profile, &input, &output);
     if (SUCCEEDED(result)) result = encoder_->SetOutputType(0, output, 0);
     if (SUCCEEDED(result)) result = encoder_->SetInputType(0, input, 0);
     bork_release(input);
     bork_release(output);
-    if (SUCCEEDED(result)) {
-        *codec = selected == eAVEncH264VProfile_Main
-            ? BORK_SCREEN_VIDEO_CODEC_H264_MAIN
-            : BORK_SCREEN_VIDEO_CODEC_H264_BASELINE;
-    }
     return result;
 }
 
-static void bork_try_set_codec_uint32(ICodecAPI *codec, const GUID &key, UINT32 value) {
+static HRESULT bork_try_set_codec_uint32(ICodecAPI *codec, const GUID &key, UINT32 value) {
     VARIANT setting;
     VariantInit(&setting);
     setting.vt = VT_UI4;
     setting.ulVal = value;
-    codec->SetValue(&key, &setting);
+    return codec->SetValue(&key, &setting);
 }
 
 static void bork_try_set_codec_bool(ICodecAPI *codec, const GUID &key, bool value) {
@@ -923,50 +1048,49 @@ HRESULT BorkScreenVideoCapture::ConfigureEncoderCodec() {
     // MF_LOW_LATENCY are authoritative; these standard controls improve the
     // result where the selected driver supports them.
     bork_try_set_codec_bool(codec_api_, CODECAPI_AVLowLatencyMode, true);
+    if (!encoder_events_) {
+        // 限制软编并发，给语音和游戏保留余量。
+        bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncNumWorkerThreads, 2);
+    }
     bork_try_set_codec_uint32(
         codec_api_, CODECAPI_AVEncCommonRateControlMode,
         eAVEncCommonRateControlMode_CBR);
+    bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncCommonMeanBitRate, Bitrate());
+    // 编码器只预留约 100 ms 的码量。协议单帧上限远大于这个缓冲，不能用来控制突发。
+    bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncCommonBufferSize, Bitrate() / 80);
     bork_try_set_codec_uint32(
-        codec_api_, CODECAPI_AVEncCommonMeanBitRate,
-        bork_video_bitrate(output_width_, output_height_, max_output_width_));
-    // 限制静态画面切到复杂画面时的码率突增。硬件缓冲大小不能保证单帧一定不超限。
-    bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncCommonBufferSize, max_frame_bytes_);
-    bork_try_set_codec_uint32(
-        codec_api_, CODECAPI_AVEncMPVGOPSize, bork_frame_rate * 2);
+        codec_api_, CODECAPI_AVEncMPVGOPSize, frame_rate_ * 2);
     bork_try_set_codec_uint32(
         codec_api_, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     return S_OK;
 }
 
-HRESULT BorkScreenVideoCapture::ConfigureEncoderOutputSample() {
-    HRESULT result = encoder_->GetOutputStreamInfo(0, &encoder_output_info_);
+static HRESULT bork_allocate_output_sample(IMFTransform *transform, UINT32 minimum, IMFSample **sample) {
+    MFT_OUTPUT_STREAM_INFO info{};
+    HRESULT result = transform->GetOutputStreamInfo(0, &info);
     if (FAILED(result)) return result;
     DWORD supplied = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES;
-    if ((encoder_output_info_.dwFlags & supplied) != 0) return S_OK;
+    if ((info.dwFlags & supplied) != 0) return S_OK;
 
-    UINT32 capacity = encoder_output_info_.cbSize;
-    if (capacity < max_frame_bytes_) capacity = max_frame_bytes_;
+    UINT32 capacity = std::max<UINT32>(info.cbSize, minimum);
     // MFCreateAlignedMemoryBuffer takes the alignment mask, not the byte count.
-    UINT32 alignment = encoder_output_info_.cbAlignment > 1
-        ? encoder_output_info_.cbAlignment - 1
+    UINT32 alignment = info.cbAlignment > 1
+        ? info.cbAlignment - 1
         : MF_1_BYTE_ALIGNMENT;
     IMFMediaBuffer *buffer = nullptr;
-    result = MFCreateSample(&encoder_output_sample_);
+    result = MFCreateSample(sample);
     if (SUCCEEDED(result)) {
         result = MFCreateAlignedMemoryBuffer(capacity, alignment, &buffer);
     }
-    if (SUCCEEDED(result)) result = encoder_output_sample_->AddBuffer(buffer);
+    if (SUCCEEDED(result)) result = (*sample)->AddBuffer(buffer);
     bork_release(buffer);
     return result;
 }
 
-HRESULT BorkScreenVideoCapture::InitializeEncoder(int32_t *codec) {
-    HRESULT result = CreateHardwareEncoder(&encoder_);
-    if (FAILED(result)) return result;
-
+HRESULT BorkScreenVideoCapture::BindHardwareEncoder() {
     IMFAttributes *attributes = nullptr;
-    result = encoder_->GetAttributes(&attributes);
+    HRESULT result = encoder_->GetAttributes(&attributes);
     UINT32 asynchronous = FALSE;
     if (SUCCEEDED(result)) result = attributes->GetUINT32(MF_TRANSFORM_ASYNC, &asynchronous);
     if (SUCCEEDED(result) && asynchronous == FALSE) result = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -978,10 +1102,6 @@ HRESULT BorkScreenVideoCapture::InitializeEncoder(int32_t *codec) {
     result = encoder_->ProcessMessage(
         MFT_MESSAGE_SET_D3D_MANAGER,
         reinterpret_cast<ULONG_PTR>(device_manager_));
-    // Static CodecAPI settings take effect when the output media type is set.
-    if (SUCCEEDED(result)) result = ConfigureEncoderCodec();
-    if (SUCCEEDED(result)) result = ConfigureEncoderTypes(codec);
-    if (SUCCEEDED(result)) result = ConfigureEncoderOutputSample();
     if (SUCCEEDED(result)) {
         result = encoder_->QueryInterface(
             IID_IMFMediaEventGenerator,
@@ -990,27 +1110,96 @@ HRESULT BorkScreenVideoCapture::InitializeEncoder(int32_t *codec) {
     return result;
 }
 
-HRESULT BorkScreenVideoCapture::StartTransforms() {
-    HRESULT result = video_processor_->ProcessMessage(
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-    if (SUCCEEDED(result)) {
-        result = video_processor_->ProcessMessage(
-            MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+static HRESULT bork_begin_stream(IMFTransform *transform) {
+    HRESULT result = transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    if (SUCCEEDED(result)) result = transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    return result;
+}
+
+HRESULT BorkScreenVideoCapture::StartEncoder(int32_t *codec) {
+    HRESULT result = ConfigureEncoderCodec();
+    if (FAILED(result)) return result;
+    *codec = format_->codec;
+    result = ConfigureEncoderTypes(format_->profile);
+    if (FAILED(result) && format_ == &bork_h264) {
+        *codec = BORK_SCREEN_VIDEO_CODEC_H264_BASELINE;
+        result = ConfigureEncoderTypes(eAVEncH264VProfile_Base);
     }
     if (SUCCEEDED(result)) {
-        result = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        result = bork_allocate_output_sample(encoder_, max_frame_bytes_, &encoder_output_sample_);
     }
+    if (SUCCEEDED(result)) result = bork_begin_stream(encoder_);
+    if (SUCCEEDED(result) && encoder_events_) {
+        encoder_callback_ = Microsoft::WRL::Make<BorkEncoderEvents>();
+        if (!encoder_callback_) return E_OUTOFMEMORY;
+        result = encoder_callback_->Start(encoder_events_);
+    }
+    return result;
+}
+
+void BorkScreenVideoCapture::ReleaseEncoder() {
+    bork_shutdown_transform(encoder_);
+    bork_release(encoder_output_sample_);
+    bork_release(codec_api_);
+    bork_release(encoder_);
+    bork_release(encoder_events_);
+    encoder_callback_.Reset();
+}
+
+HRESULT BorkScreenVideoCapture::InitializeEncoder(bork_screen_video_info *info) {
+    SelectSize(false);
+    if (format_ == &bork_h264) return InitializeH264(info);
+    // 新编码必须在协商好的尺寸上硬编。失败后由房间层选择下一个共同支持的格式并换流。
+    if (info->path & BORK_SCREEN_VIDEO_SOFTWARE) return MF_E_TOPO_CODEC_NOT_FOUND;
+    return TryHardwareEncoders(&info->codec);
+}
+
+HRESULT BorkScreenVideoCapture::InitializeH264(bork_screen_video_info *info) {
+    if (!(info->path & BORK_SCREEN_VIDEO_SOFTWARE)) {
+        HRESULT result = TryHardwareEncoders(&info->codec);
+        if (SUCCEEDED(result)) return S_OK;
+        if (info->fallback_hr == 0) info->fallback_hr = result;
+        if (result != MF_E_TOPO_CODEC_NOT_FOUND && (output_width_ > 1920 || output_height_ > 1080)) {
+            SelectSize(true);
+            if (SUCCEEDED(TryHardwareEncoders(&info->codec))) return S_OK;
+        }
+    }
+    // 软编最高 1080p，使用最低目标帧率，给语音保留 CPU 时间。
+    SelectSize(true);
+    frame_rate_ = bork_min_video_fps;
+    info->path |= BORK_SCREEN_VIDEO_SOFTWARE;
+    HRESULT result = CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_IMFTransform, reinterpret_cast<void **>(&encoder_));
+    if (SUCCEEDED(result)) result = StartEncoder(&info->codec);
+    return result;
+}
+
+HRESULT BorkScreenVideoCapture::OpenSource(bork_screen_video_info *info) {
+    HRESULT result = InitializeRuntime();
+    if (SUCCEEDED(result)) result = InitializeEvents();
+    if (SUCCEEDED(result)) result = SelectSource(info);
+    if (SUCCEEDED(result)) result = InitializeDevice(info);
+    if (SUCCEEDED(result)) result = InitializeSource();
+    return result;
+}
+
+HRESULT BorkScreenVideoCapture::StartTransforms(bork_screen_video_info *info) {
+    // 转换器能否处理显存输入决定可用的编码器。编码器的尺寸和帧率决定转换器输出格式。
+    HRESULT result = InitializeVideoProcessor(info);
+    if (SUCCEEDED(result)) result = InitializeEncoder(info);
+    if (SUCCEEDED(result)) result = ConfigureVideoProcessor();
     if (SUCCEEDED(result)) {
-        result = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        result = bork_allocate_output_sample(video_processor_, 0, &processor_output_sample_);
     }
-    if (SUCCEEDED(result)) transforms_started_ = true;
+    if (SUCCEEDED(result)) result = bork_begin_stream(video_processor_);
+    transforms_started_ = SUCCEEDED(result);
     return result;
 }
 
 HRESULT BorkScreenVideoCapture::Initialize(
     int32_t source_kind, uintptr_t source_handle,
     uint32_t max_frame_bytes, uint32_t max_width, uint32_t max_height,
-    bool full_output, bork_screen_video_info *info) {
+    bool full_output, uint32_t options, bork_screen_video_info *info) {
     if (info == nullptr || max_frame_bytes == 0 ||
         max_width < 2 || max_height < 2) {
         return E_INVALIDARG;
@@ -1019,23 +1208,28 @@ HRESULT BorkScreenVideoCapture::Initialize(
     max_output_width_ = max_width & ~1U;
     max_output_height_ = max_height & ~1U;
     full_output_ = full_output;
+    source_kind_ = source_kind;
+    source_handle_ = source_handle;
+    *info = {};
+    format_ = bork_encoder_format(options);
+    if (!format_) return E_INVALIDARG;
+    info->path = options & (BORK_SCREEN_VIDEO_SOFTWARE | BORK_SCREEN_VIDEO_WARP | BORK_SCREEN_VIDEO_DUPLICATION);
 
-    HRESULT result = InitializeRuntime();
-    if (SUCCEEDED(result)) result = InitializeEvents();
-    if (SUCCEEDED(result)) result = InitializeDevice();
-    if (SUCCEEDED(result)) result = InitializeCaptureItem(source_kind, source_handle);
-    if (SUCCEEDED(result)) result = InitializeFramePool();
-    if (SUCCEEDED(result)) result = InitializeVideoProcessor();
-    int32_t codec = BORK_SCREEN_VIDEO_CODEC_H264_BASELINE;
-    if (SUCCEEDED(result)) result = InitializeEncoder(&codec);
-    if (SUCCEEDED(result)) result = StartTransforms();
-    if (SUCCEEDED(result)) result = bork_set_capture_frame_interval(capture_session_);
-    if (SUCCEEDED(result)) result = capture_session_->StartCapture();
+    HRESULT result = OpenSource(info);
+    if (SUCCEEDED(result)) result = StartTransforms(info);
     if (FAILED(result)) return result;
+    if (capture_session_) {
+        // 固定采集上限。降到 25 fps 时仍由时间戳选帧，避免刷新周期取整后低于目标。
+        bork_set_capture_frame_interval(capture_session_, 10'000'000 / bork_max_video_fps);
+        result = capture_session_->StartCapture();
+        if (FAILED(result)) return result;
+    }
 
     info->width = output_width_;
     info->height = output_height_;
-    info->codec = codec;
+    info->max_width = max_output_width_;
+    info->fps = frame_rate_;
+    info->bitrate = Bitrate();
     return S_OK;
 }
 
@@ -1138,9 +1332,9 @@ bool BorkScreenVideoCapture::ShouldEncode(INT64 time_hns) {
         next_frame_hns_ = time_hns;
     }
     // WGC 的帧时间会在目标时刻前后浮动。以固定节拍推进，避免把略早的帧整帧丢弃。
-    if (time_hns + bork_frame_duration_hns / 4 < next_frame_hns_) return false;
-    if (time_hns - next_frame_hns_ >= bork_frame_duration_hns) next_frame_hns_ = time_hns;
-    next_frame_hns_ += bork_frame_duration_hns;
+    if (time_hns + FrameDuration() / 4 < next_frame_hns_) return false;
+    if (time_hns - next_frame_hns_ >= FrameDuration()) next_frame_hns_ = time_hns;
+    next_frame_hns_ += FrameDuration();
     return true;
 }
 
@@ -1148,7 +1342,11 @@ HRESULT BorkScreenVideoCapture::TakeReadyFrame(
     BorkNativeFrame *frame, bool *found) {
     *found = false;
     HRESULT result = TakeLatestFrame(frame);
-    if (result == S_FALSE) return S_OK;
+    if (result == S_FALSE) {
+        // 窗口静止时 WGC 不再交付新帧，只有显式请求关键帧才复用上次画面。
+        *found = last_window_frame_ && force_key_frame_.load(std::memory_order_acquire);
+        return S_OK;
+    }
     if (FAILED(result)) return result;
 
     // 切换窗口时可能短暂拿不到有效尺寸。S_FALSE 会让读取线程结束整场共享。
@@ -1158,11 +1356,12 @@ HRESULT BorkScreenVideoCapture::TakeReadyFrame(
     }
     bool resized = frame->size.Width != input_size_.Width || frame->size.Height != input_size_.Height;
     if (UpdateDisplay() || resized) {
+        last_window_frame_.Reset();
         BorkSizeInt32 size = frame->size;
         ReleaseFrame(frame);
         return RefreshVideoInput(size, resized);
     }
-    if (!ShouldEncode(frame->time_hns)) {
+    if (!ShouldEncode(frame->time_hns) && !force_key_frame_.load(std::memory_order_acquire)) {
         ReleaseFrame(frame);
         return S_OK;
     }
@@ -1170,16 +1369,38 @@ HRESULT BorkScreenVideoCapture::TakeReadyFrame(
     return S_OK;
 }
 
+// Windows 的 steady_clock 和 WGC 的 SystemRelativeTime 都使用 QPC。
+static INT64 bork_capture_time_hns() {
+    using HundredNanoseconds = std::chrono::duration<INT64, std::ratio<1, 10000000>>;
+    return std::chrono::duration_cast<HundredNanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+HRESULT BorkScreenVideoCapture::PollDesktop(BorkNativeFrame *frame, bool *found) {
+    if (WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0) return S_FALSE;
+    // 在限帧时间到达后再取最新画面。提前取帧并丢弃可能漏掉桌面最后一次更新。
+    const INT64 now = bork_capture_time_hns();
+    if (now < next_frame_hns_) {
+        return WaitForProgress(static_cast<DWORD>((next_frame_hns_ - now + 9999) / 10000));
+    }
+    const bool due = first_time_hns_ >= 0 && now - first_time_hns_ >= next_key_frame_hns_;
+    HRESULT result = desktop_.Acquire(
+        device_, due || force_key_frame_.load(std::memory_order_acquire), &frame->texture);
+    if (result == S_FALSE) return S_OK;
+    if (FAILED(result)) return result;
+    frame->size = input_size_;
+    frame->time_hns = bork_capture_time_hns();
+    *found = ShouldEncode(frame->time_hns);
+    return S_OK;
+}
+
 HRESULT BorkScreenVideoCapture::PollFrame(
     BorkNativeFrame *frame, bool *found) {
     *found = false;
-    HANDLE events[] = {stop_event_, closed_event_, frame_event_};
-    DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 2);
-    if (wait == WAIT_TIMEOUT) return S_OK;
-    if (wait == WAIT_OBJECT_0) return S_FALSE;
-    if (wait == WAIT_OBJECT_0 + 1) return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
-    if (wait == WAIT_FAILED) return bork_hresult_from_last_error();
-    return TakeReadyFrame(frame, found);
+    if (desktop_.Adapter()) return PollDesktop(frame, found);
+    bool ready = false;
+    HRESULT result = WaitForProgress(INFINITE, &ready);
+    return ready ? TakeReadyFrame(frame, found) : result;
 }
 
 HRESULT BorkScreenVideoCapture::MakeInputSample(
@@ -1197,7 +1418,7 @@ HRESULT BorkScreenVideoCapture::MakeInputSample(
     if (SUCCEEDED(result)) result = value->AddBuffer(buffer);
     LONGLONG time = frame->time_hns - first_time_hns_;
     if (SUCCEEDED(result)) result = value->SetSampleTime(time);
-    if (SUCCEEDED(result)) result = value->SetSampleDuration(bork_frame_duration_hns);
+    if (SUCCEEDED(result)) result = value->SetSampleDuration(FrameDuration());
     bork_release(buffer);
     if (FAILED(result)) {
         bork_release(value);
@@ -1207,11 +1428,13 @@ HRESULT BorkScreenVideoCapture::MakeInputSample(
     return S_OK;
 }
 
+static HRESULT bork_prepare_output(IMFSample *sample, MFT_OUTPUT_DATA_BUFFER *output);
+
 HRESULT BorkScreenVideoCapture::ProcessVideoProcessor(
     IMFSample *input, IMFSample **output) {
     HRESULT result = video_processor_->ProcessInput(0, input, 0);
     MFT_OUTPUT_DATA_BUFFER data{};
-    data.dwStreamID = 0;
+    if (SUCCEEDED(result)) result = bork_prepare_output(processor_output_sample_, &data);
     DWORD status = 0;
     if (SUCCEEDED(result)) {
         result = video_processor_->ProcessOutput(0, 1, &data, &status);
@@ -1236,63 +1459,52 @@ HRESULT BorkScreenVideoCapture::ProcessVideoProcessor(
     return S_OK;
 }
 
-HRESULT BorkScreenVideoCapture::ReadEncoderEvent(BorkEncoderEvent *value) {
-    IMFMediaEvent *event = nullptr;
-    HRESULT result = encoder_events_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
-    if (result == MF_E_NO_EVENTS_AVAILABLE) return S_FALSE;
-    if (FAILED(result)) return result;
-
-    value->type = MEError;
-    value->status = S_OK;
-    result = event->GetStatus(&value->status);
-    if (SUCCEEDED(result)) result = event->GetType(&value->type);
-    bork_release(event);
-    return result;
+HRESULT BorkScreenVideoCapture::PumpEncoderEvents() {
+    for (;;) {
+        MediaEventType type;
+        HRESULT result = encoder_callback_->Take(encoder_events_, &type);
+        if (result == S_FALSE) return S_OK;
+        if (FAILED(result)) return result;
+        if (type == MEError) return E_FAIL;
+        if (type == METransformNeedInput) ++encoder_need_input_;
+        if (type == METransformHaveOutput) ++encoder_have_output_;
+    }
 }
 
-HRESULT BorkScreenVideoCapture::RecordEncoderEvent(
-    const BorkEncoderEvent &event) {
-    if (FAILED(event.status)) return event.status;
-    if (event.type == MEError) return E_FAIL;
-    if (event.type == METransformNeedInput) ++encoder_need_input_;
-    if (event.type == METransformHaveOutput) ++encoder_have_output_;
+HRESULT BorkScreenVideoCapture::WaitForProgress(DWORD timeout, bool *frame_ready) {
+    HANDLE events[4] = {stop_event_, closed_event_};
+    DWORD count = 2;
+    if (encoder_callback_) events[count++] = encoder_callback_->Ready();
+    // 编码器还不能接收输入时保留帧通知，避免反复被新画面唤醒。
+    if (frame_ready) events[count++] = frame_event_;
+    // WGC 的 Closed 回调可能通过采集线程的窗口消息投递。
+    DWORD wait = MsgWaitForMultipleObjectsEx(
+        count, events, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    if (wait == WAIT_OBJECT_0 + count) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        return S_OK;
+    }
+    if (wait == WAIT_OBJECT_0) return S_FALSE;
+    if (wait == WAIT_OBJECT_0 + 1) return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    if (wait == WAIT_FAILED) return bork_hresult_from_last_error();
+    if (frame_ready) *frame_ready = wait == WAIT_OBJECT_0 + count - 1;
     return S_OK;
 }
 
-HRESULT BorkScreenVideoCapture::PumpEncoderEvents() {
-    BorkEncoderEvent event{};
-    HRESULT result = ReadEncoderEvent(&event);
-    while (result == S_OK) {
-        result = RecordEncoderEvent(event);
-        if (FAILED(result)) return result;
-        result = ReadEncoderEvent(&event);
-    }
-    return result == S_FALSE ? S_OK : result;
-}
-
-HRESULT BorkScreenVideoCapture::WaitForProgress() {
-    HANDLE events[] = {stop_event_, closed_event_};
-    DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 2);
-    if (wait == WAIT_TIMEOUT) return S_OK;
-    if (wait == WAIT_OBJECT_0) return S_FALSE;
-    if (wait == WAIT_OBJECT_0 + 1) return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
-    return wait == WAIT_FAILED ? bork_hresult_from_last_error() : E_UNEXPECTED;
-}
-
-HRESULT BorkScreenVideoCapture::MakeEncoderOutputBuffer(
-    MFT_OUTPUT_DATA_BUFFER *output) {
+static HRESULT bork_prepare_output(IMFSample *sample, MFT_OUTPUT_DATA_BUFFER *output) {
     *output = {};
     output->dwStreamID = 0;
-    if (encoder_output_sample_ == nullptr) return S_OK;
+    if (sample == nullptr) return S_OK;
 
-    encoder_output_sample_->DeleteAllItems();
+    sample->DeleteAllItems();
     IMFMediaBuffer *buffer = nullptr;
-    HRESULT result = encoder_output_sample_->GetBufferByIndex(0, &buffer);
+    HRESULT result = sample->GetBufferByIndex(0, &buffer);
     if (SUCCEEDED(result)) result = buffer->SetCurrentLength(0);
     bork_release(buffer);
     if (FAILED(result)) return result;
-    encoder_output_sample_->AddRef();
-    output->pSample = encoder_output_sample_;
+    sample->AddRef();
+    output->pSample = sample;
     return S_OK;
 }
 
@@ -1310,6 +1522,7 @@ HRESULT BorkScreenVideoCapture::RequestEncoderKeyFrame(IMFSample *input) {
     force.vt = VT_UI4;
     force.ulVal = 1;
     result = codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &force);
+    if (result == S_FALSE && format_ != &bork_h264) return MF_E_INVALIDREQUEST;
     if (SUCCEEDED(result)) next_key_frame_hns_ = time + bork_key_frame_interval_hns;
     return result;
 }
@@ -1317,14 +1530,14 @@ HRESULT BorkScreenVideoCapture::RequestEncoderKeyFrame(IMFSample *input) {
 HRESULT BorkScreenVideoCapture::SubmitEncoderInput(IMFSample *input) {
     HRESULT result = RequestEncoderKeyFrame(input);
     if (SUCCEEDED(result)) result = encoder_->ProcessInput(0, input, 0);
-    if (SUCCEEDED(result)) --encoder_need_input_;
+    if (SUCCEEDED(result) && encoder_events_) --encoder_need_input_;
     return result;
 }
 
 HRESULT BorkScreenVideoCapture::TakeEncoderOutput(
     bork_screen_video_frame *output) {
     MFT_OUTPUT_DATA_BUFFER data{};
-    HRESULT result = MakeEncoderOutputBuffer(&data);
+    HRESULT result = bork_prepare_output(encoder_output_sample_, &data);
     DWORD status = 0;
     if (SUCCEEDED(result)) result = encoder_->ProcessOutput(0, 1, &data, &status);
     bork_release(data.pEvents);
@@ -1333,7 +1546,7 @@ HRESULT BorkScreenVideoCapture::TakeEncoderOutput(
         return result;
     }
     if (data.pSample == nullptr) return E_UNEXPECTED;
-    --encoder_have_output_;
+    if (encoder_events_) --encoder_have_output_;
     result = ReadEncoderOutput(data.pSample, output);
     bork_release(data.pSample);
     return result;
@@ -1345,14 +1558,30 @@ static bool bork_annex_b_start(const uint8_t *data, size_t size) {
         data[2] == 0 && data[3] == 1;
 }
 
-static bool bork_contains_nal(
-    const uint8_t *data, size_t size, uint8_t wanted_type) {
-    for (size_t index = 0; index + 3 < size; ++index) {
-        if (!bork_annex_b_start(data + index, size - index)) continue;
-        size_t header = index + (data[index + 2] == 1 ? 3 : 4);
-        if (header < size && (data[header] & 0x1f) == wanted_type) return true;
+struct BorkAnnexBHeader {
+    std::bitset<64> types;
+    size_t after_aud = 0; // 参数集应跟在访问单元分隔符之后。
+
+    bool Complete(bool hevc) const {
+        // HEVC 要求 VPS、SPS、PPS。H.264 只需要 SPS、PPS。
+        return hevc ? types[32] && types[33] && types[34] : types[7] && types[8];
     }
-    return false;
+};
+
+// 只需识别首个图像分片和它前面的参数集，不扫描后面的大段压缩像素。
+static BorkAnnexBHeader bork_annex_b_header(const std::vector<uint8_t> &bytes, bool hevc) {
+    BorkAnnexBHeader header;
+    if (!bork_annex_b_start(bytes.data(), bytes.size())) return header;
+    for (size_t i = 2; i + 1 < bytes.size(); ++i) {
+        if (bytes[i] != 1 || bytes[i - 1] || bytes[i - 2]) continue;
+        if (header.types[hevc ? 35 : 9] && !header.after_aud) {
+            header.after_aud = i >= 3 && bytes[i - 3] == 0 ? i - 3 : i - 2;
+        }
+        const auto type = hevc ? (bytes[i + 1] >> 1) & 63 : bytes[i + 1] & 31;
+        header.types.set(type);
+        if (hevc ? type <= 31 : (type >= 1 && type <= 5)) break;
+    }
+    return header;
 }
 
 HRESULT BorkScreenVideoCapture::RefreshSequenceHeader() {
@@ -1369,12 +1598,90 @@ HRESULT BorkScreenVideoCapture::RefreshSequenceHeader() {
     bork_release(type);
     if (FAILED(result)) return result;
     header.resize(written);
-    bool valid = bork_annex_b_start(header.data(), header.size()) &&
-        bork_contains_nal(header.data(), header.size(), 7) &&
-        bork_contains_nal(header.data(), header.size(), 8);
-    if (!valid) return MF_E_INVALIDMEDIATYPE;
+    const bool hevc = format_ == &bork_hevc;
+    if (!bork_annex_b_header(header, hevc).Complete(hevc)) return MF_E_INVALIDMEDIATYPE;
     sequence_header_ = std::move(header);
     return S_OK;
+}
+
+HRESULT BorkScreenVideoCapture::PrepareAnnexB(bool *key_frame) {
+    const bool hevc = format_ == &bork_hevc;
+    const auto header = bork_annex_b_header(encoded_frame_, hevc);
+    const auto &types = header.types;
+    if (types.none()) return MF_E_INVALIDMEDIATYPE;
+    // HEVC 可从 IDR 或 CRA 起播。H.264 保留系统标记的独立画面。
+    *key_frame = hevc ? types[19] || types[20] || types[21] : *key_frame || types[5];
+    if (!*key_frame || header.Complete(hevc)) return S_OK;
+    if (sequence_header_.empty()) {
+        HRESULT result = RefreshSequenceHeader();
+        if (FAILED(result)) return result;
+    }
+    encoded_frame_.insert(encoded_frame_.begin() + header.after_aud,
+                          sequence_header_.begin(), sequence_header_.end());
+    return S_OK;
+}
+
+// AV1 low-overhead 格式中每个 OBU 自带 LEB128 长度，最多八字节。
+static bool bork_obu_size(const std::vector<uint8_t> &bytes, size_t &offset, size_t &size) {
+    uint64_t length = 0;
+    for (int shift = 0; shift < 56 && offset < bytes.size(); shift += 7) {
+        const uint8_t b = bytes[offset++];
+        length |= static_cast<uint64_t>(b & 127) << shift;
+        if (b & 128) continue;
+        if (length > bytes.size() - offset) return false;
+        size = static_cast<size_t>(length);
+        return true;
+    }
+    return false;
+}
+
+struct BorkObu {
+    size_t start = 0;
+    size_t body = 0;
+    size_t end = 0;
+    int type = 0;
+
+    bool Next(const std::vector<uint8_t> &bytes) {
+        start = end;
+        const uint8_t header = bytes[start];
+        // forbidden_bit 和保留位必须为零，obu_has_size_field 必须置位。
+        if ((header & 0x83) != 2) return false;
+        type = (header >> 3) & 15;
+        body = start + ((header & 4) ? 2 : 1);
+        size_t size = 0;
+        if (!bork_obu_size(bytes, body, size)) return false;
+        end = body + size;
+        return true;
+    }
+};
+
+HRESULT BorkScreenVideoCapture::PrepareAV1(bool *key_frame) {
+    auto &bytes = encoded_frame_;
+    size_t insert = 0;
+    bool sequence = false;
+    BorkObu obu;
+    while (obu.end < bytes.size() && obu.Next(bytes)) {
+        switch (obu.type) {
+        case 1: // OBU_SEQUENCE_HEADER
+            if (obu.body == obu.end) return MF_E_INVALIDMEDIATYPE;
+            sequence_header_.assign(bytes.begin() + obu.start, bytes.begin() + obu.end);
+            sequence = true;
+            break;
+        case 2: // OBU_TEMPORAL_DELIMITER
+            insert = obu.end;
+            break;
+        case 3: // OBU_FRAME_HEADER
+        case 6: // OBU_FRAME
+            if (obu.body == obu.end) return MF_E_INVALIDMEDIATYPE;
+            // 连续视频的帧头以 show_existing_frame、frame_type、show_frame 开始。
+            *key_frame = (bytes[obu.body] & 0xf0) == 0x10;
+            if (!*key_frame || sequence) return S_OK;
+            if (sequence_header_.empty()) return MF_E_INVALIDMEDIATYPE;
+            bytes.insert(bytes.begin() + insert, sequence_header_.begin(), sequence_header_.end());
+            return S_OK;
+        }
+    }
+    return MF_E_INVALIDMEDIATYPE;
 }
 
 HRESULT BorkScreenVideoCapture::CopyEncodedBytes(
@@ -1385,29 +1692,12 @@ HRESULT BorkScreenVideoCapture::CopyEncodedBytes(
     DWORD size = 0;
     if (SUCCEEDED(result)) result = buffer->Lock(&bytes, nullptr, &size);
     bool locked = SUCCEEDED(result);
-    std::vector<uint8_t> payload;
-    if (locked && size != 0) payload.assign(bytes, bytes + size);
+    encoded_frame_.clear();
+    if (locked && size != 0) encoded_frame_.assign(bytes, bytes + size);
     if (locked) buffer->Unlock();
     bork_release(buffer);
     if (FAILED(result)) return result;
-    if (!bork_annex_b_start(payload.data(), payload.size())) return MF_E_INVALIDMEDIATYPE;
-
-    if (bork_contains_nal(payload.data(), payload.size(), 5)) *key_frame = true;
-    bool has_parameter_sets =
-        bork_contains_nal(payload.data(), payload.size(), 7) &&
-        bork_contains_nal(payload.data(), payload.size(), 8);
-    if (*key_frame && !has_parameter_sets && sequence_header_.empty()) {
-        result = RefreshSequenceHeader();
-        if (FAILED(result)) return result;
-    }
-
-    encoded_frame_.clear();
-    if (*key_frame && !has_parameter_sets) {
-        encoded_frame_.insert(
-            encoded_frame_.end(), sequence_header_.begin(), sequence_header_.end());
-    }
-    encoded_frame_.insert(encoded_frame_.end(), payload.begin(), payload.end());
-    return S_OK;
+    return format_ == &bork_av1 ? PrepareAV1(key_frame) : PrepareAnnexB(key_frame);
 }
 
 HRESULT BorkScreenVideoCapture::ReadEncoderOutput(
@@ -1427,43 +1717,74 @@ HRESULT BorkScreenVideoCapture::ReadEncoderOutput(
     output->display_width = display_width_;
     output->display_height = display_height_;
     output->timestamp_us = static_cast<UINT64>(time / 10);
-    output->duration_us = bork_frame_duration_us;
+    output->duration_us = static_cast<UINT32>(FrameDuration() / 10);
     output->key_frame = key_frame ? 1 : 0;
     return S_OK;
 }
 
+HRESULT BorkScreenVideoCapture::RepeatWindowFrame() {
+    // 共享缓冲区，单独设置时间戳。异步编码器可能仍持有原始样本。
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> buffer;
+    Microsoft::WRL::ComPtr<IMFSample> sample;
+    HRESULT result = last_window_frame_->GetBufferByIndex(0, &buffer);
+    if (SUCCEEDED(result)) result = MFCreateSample(&sample);
+    if (SUCCEEDED(result)) result = sample->AddBuffer(buffer.Get());
+    if (SUCCEEDED(result)) result = sample->SetSampleTime(bork_capture_time_hns() - first_time_hns_);
+    if (SUCCEEDED(result)) result = sample->SetSampleDuration(FrameDuration());
+    return FAILED(result) ? result : SubmitEncoderInput(sample.Get());
+}
+
 HRESULT BorkScreenVideoCapture::SubmitFrame(BorkNativeFrame *frame) {
-    IMFSample *capture_sample = nullptr;
-    HRESULT result = MakeInputSample(frame, &capture_sample);
-    IMFSample *converted_sample = nullptr;
-    if (result == S_OK) {
-        result = ProcessVideoProcessor(capture_sample, &converted_sample);
-    }
-    if (result == S_OK) result = SubmitEncoderInput(converted_sample);
-    bork_release(converted_sample);
-    bork_release(capture_sample);
+    if (!frame->texture) return RepeatWindowFrame();
+    last_window_frame_.Reset();
+    Microsoft::WRL::ComPtr<IMFSample> input;
+    HRESULT result = MakeInputSample(frame, &input);
+    if (result != S_OK) return result;
+    Microsoft::WRL::ComPtr<IMFSample> converted;
+    result = ProcessVideoProcessor(input.Get(), &converted);
+    if (result != S_OK) return result;
+    result = SubmitEncoderInput(converted.Get());
+    if (SUCCEEDED(result) && !desktop_.Adapter()) last_window_frame_.Swap(converted);
     return result;
+}
+
+static HRESULT bork_retry_encoder(bork_screen_video_frame *output, HRESULT error) {
+    output->error_hr = error;
+    return BORK_SCREEN_VIDEO_READ_RETRY_ENCODER;
+}
+
+HRESULT BorkScreenVideoCapture::PumpHardwareEncoder(
+    bork_screen_video_frame *output, bool *produced) {
+    // 异步硬编可以先要求多帧输入。输入和输出事件单独计数。
+    HRESULT result = PumpEncoderEvents();
+    if (FAILED(result)) return bork_retry_encoder(output, result);
+    if (encoder_have_output_) {
+        result = TakeEncoderOutput(output);
+        if (FAILED(result)) return bork_retry_encoder(output, result);
+        *produced = true;
+        return S_OK;
+    }
+    return encoder_need_input_ ? S_OK : WaitForProgress(INFINITE);
 }
 
 HRESULT BorkScreenVideoCapture::PumpOnce(
     bork_screen_video_frame *output, bool *produced) {
     *produced = false;
-    // Async encoders can ask for several inputs before producing one output.
-    // Treat the events as independent counts instead of pairing them up.
-    HRESULT result = PumpEncoderEvents();
-    if (FAILED(result)) return result;
-    if (encoder_have_output_ != 0) {
-        result = TakeEncoderOutput(output);
-        if (SUCCEEDED(result)) *produced = true;
-        return result;
+    if (encoder_events_) {
+        HRESULT result = PumpHardwareEncoder(output, produced);
+        if (result != S_OK || *produced || !encoder_need_input_) return result;
     }
-    if (encoder_need_input_ == 0) return WaitForProgress();
-
     BorkNativeFrame frame;
     bool found = false;
-    result = PollFrame(&frame, &found);
-    if (result == S_OK && found) result = SubmitFrame(&frame);
+    HRESULT result = PollFrame(&frame, &found);
+    if (result != S_OK || !found) return result;
+    result = SubmitFrame(&frame);
     ReleaseFrame(&frame);
+    if (encoder_events_) return FAILED(result) ? bork_retry_encoder(output, result) : result;
+    if (FAILED(result)) return result;
+    result = TakeEncoderOutput(output);
+    if (result == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
+    *produced = SUCCEEDED(result);
     return result;
 }
 
@@ -1479,7 +1800,14 @@ HRESULT BorkScreenVideoCapture::Read(bork_screen_video_frame *frame) {
 
 HRESULT BorkScreenVideoCapture::ForceKeyFrame() {
     force_key_frame_.store(true, std::memory_order_release);
-    return S_OK;
+    return SetEvent(frame_event_) ? S_OK : bork_hresult_from_last_error();
+}
+
+HRESULT BorkScreenVideoCapture::SetVideoLimit(UINT32 bitrate) {
+    // 只在采集线程调节。驱动不支持动态码率时，仍按时间戳限帧，保留当前编码器和参考帧。
+    congested_ = bitrate != 0;
+    const UINT32 target = congested_ ? std::min(bitrate, Bitrate()) : Bitrate();
+    return bork_try_set_codec_uint32(codec_api_, CODECAPI_AVEncCommonMeanBitRate, target);
 }
 
 HRESULT BorkScreenVideoCapture::Stop() {
@@ -1509,14 +1837,13 @@ BorkScreenVideoCapture::~BorkScreenVideoCapture() {
         video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     }
-    bork_shutdown_transform(encoder_);
-    bork_release(encoder_output_sample_);
-    bork_release(codec_api_);
-    bork_release(encoder_);
-    bork_release(encoder_events_);
+    ReleaseEncoder();
+    last_window_frame_.Reset();
+    bork_release(processor_output_sample_);
     bork_release(video_processor_control_);
     bork_release(video_processor_);
 
+    desktop_ = {};
     bork_release(device_manager_);
     bork_release(device_);
     if (frame_handler_ != nullptr) frame_handler_->Release();
@@ -1530,7 +1857,7 @@ BorkScreenVideoCapture::~BorkScreenVideoCapture() {
 
 extern "C" bork_screen_video_capture *bork_screen_video_capture_start(
     int32_t source_kind, uintptr_t source_handle, uint32_t max_frame_bytes,
-    uint32_t max_width, uint32_t max_height, int32_t full_output,
+    uint32_t max_width, uint32_t max_height, int32_t full_output, uint32_t options,
     bork_screen_video_info *info_out, int32_t *result_out) {
     if (result_out == nullptr) return nullptr;
     BorkScreenVideoCapture *capture = new (std::nothrow) BorkScreenVideoCapture();
@@ -1540,7 +1867,7 @@ extern "C" bork_screen_video_capture *bork_screen_video_capture_start(
     }
     HRESULT result = capture->Initialize(
         source_kind, source_handle, max_frame_bytes,
-        max_width, max_height, full_output != 0, info_out);
+        max_width, max_height, full_output != 0, options, info_out);
     if (FAILED(result)) {
         delete capture;
         capture = nullptr;
@@ -1565,6 +1892,12 @@ extern "C" int32_t bork_screen_video_capture_stop(
     bork_screen_video_capture *capture) {
     if (capture == nullptr) return static_cast<int32_t>(S_OK);
     return static_cast<int32_t>(capture->Stop());
+}
+
+extern "C" int32_t bork_screen_video_capture_set_limit(
+    bork_screen_video_capture *capture, uint32_t bitrate) {
+    if (capture == nullptr) return static_cast<int32_t>(E_INVALIDARG);
+    return static_cast<int32_t>(capture->SetVideoLimit(bitrate));
 }
 
 extern "C" void bork_screen_video_capture_destroy(

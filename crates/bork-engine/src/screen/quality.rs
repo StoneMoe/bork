@@ -57,6 +57,17 @@ impl Quality {
         SIZES[self.level]
     }
 
+    pub fn limit_encoder(&mut self, max_width: u32, changed: bool) {
+        // 上一种编码器的尺寸限制不适用于新编码器。保留当前档位，仍按网络反馈逐步升档。
+        if changed {
+            self.ceiling = 0;
+        }
+        while self.level < LOWEST && self.size().0 > max_width {
+            self.level += 1;
+            self.ceiling = self.level;
+        }
+    }
+
     pub fn should_pause(&self, feedback: &Feedback) -> bool {
         self.level == LOWEST
             && matches!(feedback, Feedback::Backlog { saturated, .. }

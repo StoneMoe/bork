@@ -209,13 +209,16 @@ fn footer(ui: &mut Ui, lang: Text, enabled: bool) -> bool {
                 ui.add_space(20.);
                 let (_, icon) = ui.allocate_space(vec2(16., 16.));
                 Icon::Speaker.paint(ui.painter(), icon.center(), 16., p.muted);
-                ui.label(
-                    RichText::new(lang.t(
-                        "系统支持时分享其他应用的声音",
-                        "Includes other apps’ audio when supported",
-                    ))
-                    .size(11.)
-                    .color(p.muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(lang.t(
+                            "系统支持时，其他应用播放的声音也会一起分享",
+                            "If supported, audio from all other apps is shared too.",
+                        ))
+                        .size(11.)
+                        .color(p.muted),
+                    )
+                    .wrap(),
                 );
             });
             start

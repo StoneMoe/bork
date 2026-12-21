@@ -4,6 +4,7 @@ use super::{Decoder, gpu::TestTarget};
 use bork_engine::{Command, Engine, NetworkConfig, Stage, VideoReader};
 use eframe::wgpu;
 use std::time::{Duration, Instant};
+
 fn wait(engine: &Engine, f: impl Fn(&bork_engine::RoomSnapshot) -> bool) {
     let watch = engine.subscribe(|| {});
     let start = Instant::now();
@@ -33,22 +34,51 @@ fn reader(sender: &Engine, receiver: &Engine) -> VideoReader {
         .unwrap()
 }
 
+fn share_window(a: &Engine, b: &Engine) -> std::sync::mpsc::Sender<()> {
+    a.execute(Command::Create("屏幕测试".into())).unwrap();
+    b.execute(Command::Join(a.share_invite().unwrap())).unwrap();
+    wait(a, |r| r.stage == Stage::Connected);
+    let (source, window) = test_source();
+    a.execute(Command::StartScreen {
+        source,
+        system_audio: false,
+    })
+    .unwrap();
+    wait(a, |r| r.share.screen.is_some());
+    window
+}
+
+#[test]
+#[ignore = "需要交互式 Windows 会话和 WGC"]
+fn still_window_replays_keyframe_and_closes_without_more_frames() {
+    let engine = Engine::new(NetworkConfig::loopback()).unwrap();
+    engine.execute(Command::Create("静止窗口".into())).unwrap();
+    let (source, window) = super::fixture::test_window(false);
+    engine
+        .execute(Command::StartScreen {
+            source,
+            system_audio: false,
+        })
+        .unwrap();
+    wait(&engine, |r| r.share.screen.is_some());
+    let id = engine.snapshot().room.as_ref().unwrap().id;
+    // 首帧已经取走，重新预览时窗口没有继续绘制。
+    for _ in 0..2 {
+        let reader = engine.watch_video(id).unwrap();
+        let frame = reader.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(frame.chunk.meta.key);
+    }
+    drop(window);
+    wait(&engine, |r| r.share.screen.is_none());
+}
+
 #[test]
 #[ignore = "需要交互式 Windows 会话、WGC 和硬件 H.264 编码器"]
 fn window_through_udp() {
     let (device, queue) = super::tests::graphics();
     let a = Engine::new(NetworkConfig::loopback()).unwrap();
     let b = Engine::new(NetworkConfig::loopback()).unwrap();
-    a.execute(Command::Create("屏幕测试".into())).unwrap();
-    b.execute(Command::Join(a.share_invite().unwrap())).unwrap();
-    wait(&a, |r| r.stage == Stage::Connected);
-    let (source, _window) = test_source();
-    a.execute(Command::StartScreen {
-        source,
-        system_audio: false,
-    })
-    .unwrap();
-    wait(&a, |r| r.share.screen.is_some());
+    let _window = share_window(&a, &b);
     let remote = reader(&a, &b);
     let local = a
         .watch_video(a.snapshot().room.as_ref().unwrap().id)

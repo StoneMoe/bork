@@ -1,6 +1,6 @@
 use super::{quality::Quality, *};
 use crate::{Profile, VideoMeta};
-use bork_core::room::MAX_CHUNK;
+use bork_core::room::{MAX_CHUNK, VideoCodecs};
 use bork_media::{FRAME_SAMPLES, STEREO_SILENCE, SystemEncoder};
 use bytes::Bytes;
 use std::{
@@ -13,6 +13,21 @@ use std::{
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 type Raw = *mut c_void;
+const SOFTWARE: u32 = 1;
+const WARP: u32 = 2;
+const DUPLICATION: u32 = 4;
+const HEVC: u32 = 8;
+const AV1: u32 = 16;
+
+fn preferred(codecs: VideoCodecs) -> Profile {
+    if codecs.supports(Profile::Av1) {
+        Profile::Av1
+    } else if codecs.supports(Profile::Hevc) {
+        Profile::Hevc
+    } else {
+        Profile::Main
+    }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -20,6 +35,11 @@ struct Info {
     width: u32,
     height: u32,
     codec: i32,
+    path: u32,
+    fallback_hr: i32,
+    max_width: u32,
+    fps: u32,
+    bitrate: u32,
 }
 
 #[repr(C)]
@@ -32,6 +52,7 @@ struct Frame {
     timestamp: u64,
     duration: u32,
     key: i32,
+    error_hr: i32,
 }
 
 unsafe extern "C" {
@@ -42,6 +63,7 @@ unsafe extern "C" {
         max_width: u32,
         max_height: u32,
         full: i32,
+        options: u32,
         info: *mut Info,
         status: *mut i32,
     ) -> Raw;
@@ -59,6 +81,7 @@ unsafe extern "C" {
 #[derive(Default)]
 struct Handles {
     stopped: bool,
+    codecs: VideoCodecs,
     quality: Quality,
     feedback: Option<Feedback>,
     video: usize,
@@ -141,11 +164,18 @@ fn failure(status: i32) -> String {
 
 enum End {
     Stopped,
+    Restart,
     LargerWindow,
     Resize,
+    EncoderFailed,
 }
 
-fn open_video(source: &ScreenSource, limit: (u32, u32), full: bool) -> Result<(Raw, Info), String> {
+fn open_video(
+    source: &ScreenSource,
+    limit: (u32, u32),
+    full: bool,
+    options: u32,
+) -> Result<(Raw, Info), String> {
     let mut info = Info::default();
     let mut status = 0;
     let handle = unsafe {
@@ -156,6 +186,7 @@ fn open_video(source: &ScreenSource, limit: (u32, u32), full: bool) -> Result<(R
             limit.0,
             limit.1,
             i32::from(full),
+            options,
             &mut info,
             &mut status,
         )
@@ -166,38 +197,93 @@ fn open_video(source: &ScreenSource, limit: (u32, u32), full: bool) -> Result<(R
     Ok((handle, info))
 }
 
+#[derive(Default)]
+struct Encoder {
+    previous: Option<(Profile, (u32, u32))>,
+    full: bool,
+    h264: u32, // 换高级编码后仍记住 H.264 需要的兼容路径。
+}
+
+impl Encoder {
+    fn open(
+        &mut self,
+        source: &ScreenSource,
+        control: &Control,
+        limit: (u32, u32),
+        codec: Profile,
+    ) -> Result<Option<(Raw, Info)>, String> {
+        let options = match codec {
+            Profile::Av1 => AV1,
+            Profile::Hevc => HEVC,
+            _ => self.h264,
+        };
+        let (handle, info) = match open_video(source, limit, self.full, options) {
+            Err(error)
+                if self
+                    .previous
+                    .is_some_and(|(last, old)| last == codec && limit > old) =>
+            {
+                tracing::warn!(%error, ?codec, requested = ?limit, "无法打开更高画质的编码器，退回上一档");
+                control.lock().unwrap().quality.reject_upgrade();
+                return Ok(None);
+            }
+            Err(error) if !codec.is_h264() => {
+                tracing::warn!(?codec, %error, "无法启动硬件编码器，尝试下一种编码");
+                control.lock().unwrap().codecs.reject(codec);
+                return Ok(None);
+            }
+            result => result?,
+        };
+        if codec.is_h264() {
+            self.h264 = info.path & (SOFTWARE | WARP);
+        }
+        let mut h = control.lock().unwrap();
+        let changed = self.previous.is_some_and(|(last, _)| last != codec);
+        h.quality.limit_encoder(info.max_width, changed);
+        self.previous = Some((codec, h.quality.size()));
+        Ok(Some((handle, info)))
+    }
+}
+
 fn video(
     source: &ScreenSource,
     control: &Control,
     tx: &Sender<Signal>,
     mut audio: Option<Sender<Signal>>,
 ) -> Result<(), String> {
-    let mut previous = None;
-    let mut full = false;
+    let mut encoder = Encoder::default();
     loop {
-        let limit = control.lock().unwrap().quality.size();
-        let (handle, info) = match open_video(source, limit, full) {
-            Err(error) if previous.is_some_and(|old| limit > old) => {
-                tracing::warn!(%error, "无法打开更高画质的编码器，退回上一档");
-                control.lock().unwrap().quality.reject_upgrade();
-                continue;
+        let (limit, codec) = {
+            let h = control.lock().unwrap();
+            if h.stopped {
+                return Ok(());
             }
-            result => result?,
+            (h.quality.size(), preferred(h.codecs))
         };
-        previous = Some(limit);
-        tracing::info!(kind = ?source.kind, width = info.width, height = info.height, "开始采集共享画面");
-        let result = read_video(handle, info, control, tx, audio.take());
+        let Some((handle, info)) = encoder.open(source, control, limit, codec)? else {
+            continue;
+        };
+        tracing::info!(kind = ?source.kind, ?codec, requested = ?limit, width = info.width, height = info.height,
+            capture = if info.path & DUPLICATION != 0 { "DXGI" } else { "WGC" },
+            warp = info.path & WARP != 0, software = info.path & SOFTWARE != 0,
+            base_fps = info.fps, base_bps = info.bitrate, fallback = format_args!("{:#010X}", info.fallback_hr),
+            "开始采集共享画面");
+        let result = read_video(handle, info, codec, control, tx, &mut audio);
         control.lock().unwrap().video = 0;
         unsafe {
             bork_screen_video_capture_destroy(handle);
         }
-        if control.lock().unwrap().stopped {
-            return Ok(());
+        if !codec.is_h264() && matches!(result, Err(_) | Ok(End::EncoderFailed)) {
+            tracing::warn!(?codec, error = ?result.err(), "共享编码失败，尝试下一种编码");
+            control.lock().unwrap().codecs.reject(codec);
+            continue;
         }
         match result? {
             End::Stopped => return Ok(()),
-            End::LargerWindow => full = true,
-            End::Resize => full = false,
+            End::Restart => continue,
+            End::LargerWindow => encoder.full = true,
+            End::Resize => encoder.full = false,
+            End::EncoderFailed => encoder.h264 |= SOFTWARE,
         }
     }
 }
@@ -205,31 +291,35 @@ fn video(
 fn read_video(
     handle: Raw,
     info: Info,
+    codec: Profile,
     control: &Control,
     tx: &Sender<Signal>,
-    audio: Option<Sender<Signal>>,
+    audio: &mut Option<Sender<Signal>>,
 ) -> Result<End, String> {
+    let profile = match info.codec {
+        0 => Profile::Baseline,
+        1 => Profile::Main,
+        2 => Profile::Hevc,
+        3 => Profile::Av1,
+        _ => return Err("无法识别共享编码器".into()),
+    };
     {
         let mut h = control.lock().unwrap();
-        if h.stopped {
-            return Ok(End::Stopped);
+        if h.stopped || preferred(h.codecs) != codec {
+            return Ok(End::Restart);
         }
         h.video = handle as usize;
         h.feedback = None;
     }
     let format = VideoFormat {
-        profile: if info.codec == 0 {
-            Profile::Baseline
-        } else {
-            Profile::Main
-        },
+        profile,
         width: info.width as u16,
         height: info.height as u16,
     };
     if tx.blocking_send(Signal::Ready(format)).is_err() {
         return Ok(End::Stopped);
     }
-    if let Some(audio) = audio {
+    if let Some(audio) = audio.take() {
         start_audio(control, &audio);
     }
     send_frames(handle, tx, control)
@@ -242,8 +332,16 @@ fn send_frames(handle: Raw, tx: &Sender<Signal>, control: &Control) -> Result<En
         let mut frame = Frame::default();
         match unsafe { bork_screen_video_capture_read(handle, &mut frame) } {
             0 => {}
-            1 => return Ok(End::Stopped),
+            // stop_event 唤醒原生读取。回到循环后按当前状态退出或换编码器。
+            1 => return Ok(End::Restart),
             2 => return Ok(End::LargerWindow),
+            3 => {
+                tracing::warn!(
+                    hr = format_args!("{:#010X}", frame.error_hr),
+                    "硬件编码中断"
+                );
+                return Ok(End::EncoderFailed);
+            }
             code if code as u32 == 0x80070026 => {
                 tracing::info!("共享来源已关闭");
                 return Ok(End::Stopped);
@@ -255,6 +353,9 @@ fn send_frames(handle: Raw, tx: &Sender<Signal>, control: &Control) -> Result<En
             return Ok(End::Resize);
         }
         let sent = frame.try_send(tx, need_key);
+        if sent && need_key {
+            tracing::debug!(bytes = frame.length, "共享画面从关键帧开始发送");
+        }
         // 超限和队列满都会丢帧。只在首次丢帧时请求关键帧。
         // 若关键帧也超限，等编码器的下一次定期请求，避免每帧都强制编码为关键帧。
         if !sent && !need_key {
@@ -298,10 +399,18 @@ impl Frame {
             return false;
         }
         if self.length as usize > MAX_CHUNK {
-            tracing::warn!(bytes = self.length, "共享画面超过单帧上限，等待关键帧");
+            tracing::warn!(
+                bytes = self.length,
+                key = self.key != 0,
+                "共享画面超过单帧上限，等待关键帧"
+            );
             return false;
         }
-        tx.try_send(Signal::Frame(self.copy())).is_ok()
+        let sent = tx.try_send(Signal::Frame(self.copy())).is_ok();
+        if !sent && !need_key {
+            tracing::warn!("采集队列已满，等待关键帧");
+        }
+        sent
     }
 
     fn copy(&self) -> VideoChunk {

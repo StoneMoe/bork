@@ -43,6 +43,10 @@ fn draw(handle: windows_sys::Win32::Foundation::HWND, n: i32) {
 }
 
 pub(crate) fn test_source() -> (ScreenSource, mpsc::Sender<()>) {
+    test_window(true)
+}
+
+pub(super) fn test_window(animated: bool) -> (ScreenSource, mpsc::Sender<()>) {
     let name = format!("Bork-Test-{}", std::process::id());
     let title: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let (tx, rx) = mpsc::channel();
@@ -84,8 +88,10 @@ pub(crate) fn test_source() -> (ScreenSource, mpsc::Sender<()>) {
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 DispatchMessageW(&message);
             }
-            draw(handle, n);
-            n += 1;
+            if animated {
+                draw(handle, n);
+                n += 1;
+            }
         }
         DestroyWindow(handle);
     });
