@@ -2,7 +2,7 @@
 mod dx12;
 use super::{Crop, Frame, gpu::Target};
 use bork_engine::{Profile, VideoChunk, VideoFormat};
-use std::{mem::ManuallyDrop, ptr};
+use std::{cell::LazyCell, mem::ManuallyDrop, ptr};
 use windows::{
     Win32::{
         Foundation::HMODULE,
@@ -105,6 +105,19 @@ fn require_hardware(device: &ID3D11Device, format: VideoFormat) -> Result<()> {
         return Err(MF_E_UNSUPPORTED_D3D_TYPE.into());
     }
     Ok(())
+}
+
+fn probe_dxva(device: &ID3D11Device, format: VideoFormat, path: &str) -> bool {
+    match require_hardware(device, format) {
+        Ok(()) => {
+            tracing::debug!(?format, path, "找到可用的 DXVA 解码配置");
+            true
+        }
+        Err(error) => {
+            tracing::debug!(?format, path, hr = ?error.code(), "当前尺寸没有可用的 DXVA 解码配置");
+            false
+        }
+    }
 }
 
 struct Layout {
@@ -226,6 +239,60 @@ impl Decoder {
             .device
             .features()
             .contains(eframe::wgpu::Features::TEXTURE_FORMAT_NV12)
+    }
+
+    fn probe_shared(target: &Target) -> Option<ID3D11Device> {
+        if !Self::can_share(target) {
+            tracing::debug!("渲染设备未启用 NV12 纹理，改用 D3D11 探测");
+            return None;
+        }
+        match dx12::Output::open(target) {
+            Ok((device, _)) => Some(device),
+            Err(error) => {
+                tracing::debug!(hr = ?error.code(), "无法建立 DX12 共享路径，改用 D3D11 探测");
+                None
+            }
+        }
+    }
+
+    pub(super) fn codecs(format: VideoFormat, target: &Target) -> (bool, bool) {
+        let _mf = match MediaFoundation::open() {
+            Ok(mf) => mf,
+            Err(error) => {
+                tracing::warn!(hr = ?error.code(), "无法初始化 Media Foundation，跳过硬解探测");
+                return (false, false);
+            }
+        };
+        // 同一显卡的两种接口也可能支持不同格式。双显卡机器还需保留默认设备的能力。
+        let shared = Self::probe_shared(target);
+        let native = LazyCell::new(|| Self::hardware_device(Some(target)).ok());
+        let default = LazyCell::new(|| {
+            Self::hardware_device(None)
+                .inspect_err(|e| {
+                    tracing::debug!(hr = ?e.code(), "无法建立 D3D11 硬件解码设备");
+                })
+                .ok()
+        });
+        let supports = |profile| {
+            let candidate = VideoFormat { profile, ..format };
+            let hardware = shared
+                .as_ref()
+                .is_some_and(|d| probe_dxva(d, candidate, "D3D11On12"))
+                || (Self::can_share(target)
+                    && native
+                        .as_ref()
+                        .is_some_and(|d| probe_dxva(d, candidate, "D3D11/DX12")))
+                || default
+                    .as_ref()
+                    .is_some_and(|d| probe_dxva(d, candidate, "D3D11"));
+            if !hardware {
+                return false;
+            }
+            transform(profile).inspect_err(|e| {
+                tracing::debug!(?profile, hr = ?e.code(), "找不到可用的 Media Foundation 解码器");
+            }).is_ok()
+        };
+        (supports(Profile::Hevc), supports(Profile::Av1))
     }
 
     // Media Foundation 只有在设置 DXGI 管理器后才可用 D3D11 解码。设备由解码线程和系统工作线程共用。

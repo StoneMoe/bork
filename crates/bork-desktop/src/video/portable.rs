@@ -8,6 +8,10 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    pub(super) fn codecs(_format: VideoFormat, _target: &Target) -> (bool, bool) {
+        (false, false)
+    }
+
     pub fn open(format: VideoFormat, _target: Option<&Target>) -> Result<Self, openh264::Error> {
         Ok(Self {
             decoder: openh264::decoder::Decoder::new()?,

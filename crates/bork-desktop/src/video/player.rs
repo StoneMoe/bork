@@ -128,15 +128,42 @@ impl Stream {
     }
 }
 
-fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context, target: Target) {
+#[cfg(all(test, windows))]
+pub(super) fn test_decoder(target: &Target) -> impl FnMut(EncodedVideo) -> Option<Frame> {
     let mut stream = Stream::default();
     let mut picture = Picture::default();
+    move |packet| {
+        stream
+            .decode(packet, &mut picture, target)
+            .unwrap()
+            .then(|| std::mem::take(&mut picture.data))
+    }
+}
+
+fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context, target: Target) {
+    let format = reader.initial_format();
+    let (hevc, av1) = Decoder::codecs(format, &target);
+    tracing::info!(
+        width = format.width,
+        height = format.height,
+        hevc,
+        av1,
+        "已探测共享解码能力"
+    );
+    reader.set_codecs(hevc, av1);
+    let mut stream = Stream::default();
+    let mut picture = Picture::default();
+    let mut rejected = None;
     while output.strong_count() > 0 {
         let packet = match reader.recv_timeout(Duration::from_millis(50)) {
             Ok(packet) => packet,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        let screen = packet.screen;
+        if rejected == Some(screen.stream) {
+            continue;
+        }
         if crate::app::hidden(&ctx) {
             // 继续消耗压缩帧以保留所选共享的声音。窗口恢复后从下一张关键帧开始。
             stream = Stream::default();
@@ -145,6 +172,13 @@ fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context, ta
         match stream.decode(packet, &mut picture, &target) {
             Ok(false) => continue,
             Ok(true) => (),
+            Err(error) if !screen.format.profile.is_h264() => {
+                tracing::warn!(%error, profile = ?screen.format.profile, "共享解码失败，等待兼容格式");
+                rejected = Some(screen.stream);
+                stream = Stream::default();
+                reader.reject_codec(screen);
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(%error, "共享解码失败，等待关键帧");
                 stream = Stream::default();

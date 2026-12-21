@@ -1,7 +1,7 @@
 //! 仅采集本测试创建的色块窗口，关闭声音采集并禁用公网发现。
 use super::fixture::test_source;
 use super::{Decoder, gpu::TestTarget};
-use bork_engine::{Command, Engine, NetworkConfig, Stage, VideoReader};
+use bork_engine::{Command, Engine, NetworkConfig, Profile, Screen, Stage, VideoReader};
 use eframe::wgpu;
 use std::time::{Duration, Instant};
 
@@ -168,4 +168,81 @@ fn has_marker(target: &TestTarget) -> bool {
         .0
         .iter()
         .any(|p| p[0] > 200 && p[1] > 155 && p[2] < 60)
+}
+
+fn switched_stream(remote: &VideoReader, previous: Screen, target: &TestTarget) -> Screen {
+    // 接收队列里可能还有上一个流的尾帧。第一个新流的首包必须能让新解码器独立起播。
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(6);
+    let recv = || {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("换流超时");
+        remote.recv_timeout(remaining).expect("换流后没有收到画面")
+    };
+    let mut packet = recv();
+    while packet.screen.stream == previous.stream {
+        packet = recv();
+    }
+    let screen = packet.screen;
+    assert!(packet.chunk.meta.key);
+    eprintln!(
+        "{:?} → {:?}，收到新流关键帧耗时 {:?}",
+        previous.format.profile,
+        screen.format.profile,
+        start.elapsed()
+    );
+    // 首次打开硬解器有时会超过接收端的排队上限，使用播放器自己的断帧恢复逻辑。
+    let mut decode = super::player::test_decoder(&target.output);
+    let mut decoded = 0;
+    loop {
+        assert_eq!(packet.screen.stream, screen.stream);
+        if let Some(frame) = decode(packet) {
+            decoded += 1;
+            if decoded >= 8 {
+                draw(target, &frame);
+                if has_marker(target) {
+                    eprintln!(
+                        "{:?} 绘制通过，使用共享纹理 {}",
+                        screen.format.profile,
+                        frame.surface.is_some()
+                    );
+                    return screen;
+                }
+                assert!(decoded < 10, "换流后没有看到测试窗口中的黄色色块");
+            }
+        }
+        packet = recv();
+    }
+}
+
+#[test]
+#[ignore = "需要交互式 Windows 会话、WGC 和 AV1、HEVC、H.264 编解码支持"]
+fn negotiate_codecs_through_udp() {
+    bork_engine::init_logging();
+    let (device, queue) = super::tests::graphics();
+    let target = TestTarget::new(&device, &queue, 1920, 1080);
+    let a = Engine::new(NetworkConfig::loopback()).unwrap();
+    let b = Engine::new(NetworkConfig::loopback()).unwrap();
+    let _window = share_window(&a, &b);
+    let remote = reader(&a, &b);
+    let first = remote.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first.screen.format.profile.is_h264());
+    let (hevc, av1) = Decoder::codecs(remote.initial_format(), &target.output);
+    assert!(hevc && av1);
+    remote.set_codecs(hevc, av1);
+    let av1 = switched_stream(&remote, first.screen, &target);
+    assert_eq!(av1.format.profile, Profile::Av1);
+    remote.reject_codec(av1);
+    let hevc = switched_stream(&remote, av1, &target);
+    assert_eq!(hevc.format.profile, Profile::Hevc);
+    remote.reject_codec(hevc);
+    let h264 = switched_stream(&remote, hevc, &target);
+    assert!(h264.format.profile.is_h264());
+    a.execute(Command::StopScreen).unwrap();
+    wait(&b, |r| r.members.iter().all(|p| p.screen.is_none()));
+    let report = a.diagnostics().unwrap();
+    let (_, after_offer) = report.split_once("共享编码协商").expect("缺少协商记录");
+    assert_eq!(after_offer.matches("观看端拒绝当前格式").count(), 2);
+    assert!(report.contains("共享画质决策"));
 }
