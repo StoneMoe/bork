@@ -8,6 +8,7 @@ mod startup;
 mod style;
 mod update;
 mod video;
+mod window;
 
 use bork_engine::{Engine, config_dir, init_logging};
 use eframe::egui;
@@ -74,34 +75,28 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .with_decorations(!cfg!(windows) || engine.is_err())
         .with_inner_size([900.0, 620.0])
         .with_min_inner_size([800.0, 600.0]);
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         centered: true,
-        wgpu_options: graphics(),
         ..Default::default()
     };
-    eframe::run_native(
-        "Bork",
-        options,
-        Box::new(move |cc| {
-            Ok(match engine {
-                Ok(engine) => Box::new(app::App::new(cc, engine)) as Box<dyn eframe::App>,
-                Err(error) => {
-                    style::install(&cc.egui_ctx);
-                    Box::new(startup::Recovery::Failed(error))
-                }
-            })
-        }),
-    )?;
+    // 保留 eframe 的低延迟显示设置，减少输入反馈在显示队列中等待的时间。
+    configure_graphics(&mut options.wgpu_options);
+    window::run(options, move |cc| match engine {
+        Ok(engine) => Box::new(app::App::new(cc, engine)),
+        Err(error) => {
+            style::install(&cc.egui_ctx);
+            Box::new(startup::Recovery::Failed(error))
+        }
+    })?;
     Ok(())
 }
 
-fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+fn configure_graphics(config: &mut eframe::WgpuConfiguration) {
     use eframe::{egui_wgpu, wgpu};
     use std::sync::Arc;
-    let mut config = egui_wgpu::WgpuConfiguration::default();
     let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup else {
-        return config;
+        return;
     };
     setup.power_preference =
         wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
@@ -115,5 +110,4 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
         // 只初始化一个图形后端，避免同时保留 GL 和 DX12 的驱动资源。
         setup.instance_descriptor.backends = wgpu::Backends::DX12;
     }
-    config
 }

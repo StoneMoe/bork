@@ -359,16 +359,20 @@ fn waiting(ui: &mut Ui, lang: Text, stage: Stage) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.;
         ui.add_space(11.);
-        let phase = ui.input(|i| i.time) * std::f64::consts::TAU / 2.4;
-        let opacity = egui::lerp(0.58..=1., (1. + phase.cos() as f32) * 0.5);
+        let animate = ui.input(|i| i.focused) && !crate::app::hidden(ui.ctx());
+        let opacity = if animate {
+            let phase = ui.input(|i| i.time) * std::f64::consts::TAU / 2.4;
+            egui::lerp(0.58..=1., (1. + phase.cos() as f32) * 0.5)
+        } else {
+            1.
+        };
         let heading = ui.label(
             RichText::new(title)
                 .font(bold(12.))
                 .variation("wght", 580.)
                 .color(colors(ui).text.gamma_multiply(opacity)),
         );
-        // 仅在等待标题可见时低频刷新，避免空房间按显示器刷新率重绘。
-        if ui.is_rect_visible(heading.rect) && !crate::app::hidden(ui.ctx()) {
+        if animate && ui.is_rect_visible(heading.rect) {
             ui.ctx().request_repaint_after_secs(0.1);
         }
         ui.label(

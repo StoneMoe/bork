@@ -117,7 +117,6 @@ fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context) {
         };
         // 保留最新的完整画面。UI 上传纹理时不占用解码锁。
         std::mem::swap(&mut *latest.lock().unwrap(), &mut picture);
-        // egui 会为立即刷新补画一帧。视频已经就绪，短延迟只安排一次绘制。
-        ctx.request_repaint_after(Duration::from_millis(1));
+        crate::window::repaint_once(&ctx);
     }
 }

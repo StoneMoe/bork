@@ -1,0 +1,126 @@
+use eframe::{UserEvent, egui};
+use std::{
+    cell::OnceCell,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    event::{DeviceEvent, DeviceId, StartCause, TouchPhase, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop},
+    window::WindowId,
+};
+
+pub fn repaint_once(ctx: &egui::Context) {
+    // egui 会为立即刷新补画一帧。引擎快照和视频画面已经就绪，只需绘制一次。
+    ctx.request_repaint_after(Duration::from_millis(1));
+}
+
+pub fn run(
+    options: eframe::NativeOptions,
+    create: impl FnOnce(&eframe::CreationContext<'_>) -> Box<dyn eframe::App>,
+) -> eframe::Result {
+    let event_loop = EventLoop::with_user_event().build()?;
+    let ctx = OnceCell::new();
+    let app = eframe::create_native(
+        "Bork",
+        options,
+        Box::new(|cc| {
+            ctx.set(cc.egui_ctx.clone()).unwrap();
+            Ok(create(cc))
+        }),
+        &event_loop,
+    );
+    event_loop.run_app(&mut Window {
+        app,
+        ctx: &ctx,
+        last_frame: Instant::now(),
+        interval: Duration::ZERO,
+    })?;
+    // 使用独立事件循环时，eframe 在创建窗口或图形设备失败后会直接退出循环。
+    if ctx.get().is_none() {
+        return Err(eframe::Error::AppCreation(
+            "无法初始化桌面窗口或图形设备".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct Window<'a> {
+    app: eframe::EframeWinitApplication<'a>,
+    ctx: &'a OnceCell<egui::Context>,
+    last_frame: Instant,
+    interval: Duration,
+}
+
+impl Window<'_> {
+    fn redraw(&mut self, events: &ActiveEventLoop, id: WindowId, ctx: &egui::Context) {
+        let now = Instant::now();
+        let when = self.last_frame + self.interval;
+        if now < when {
+            // 输入和系统事件能绕过 egui 直接请求重绘。交给 eframe 合并到同一时刻，
+            // 保留已收到的输入，等待期间不阻塞事件循环。
+            self.app.user_event(
+                events,
+                UserEvent::RequestRepaint {
+                    viewport_id: egui::ViewportId::ROOT,
+                    when,
+                    cumulative_pass_nr: ctx.cumulative_pass_nr(),
+                },
+            );
+            return;
+        }
+        self.app
+            .window_event(events, id, WindowEvent::RedrawRequested);
+        self.last_frame = now;
+        self.interval = Duration::from_secs(1) / ctx.input(|i| if i.focused { 30 } else { 10 });
+    }
+}
+
+impl ApplicationHandler<UserEvent> for Window<'_> {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        use WindowEvent::*;
+        // 只提前有输入的这一帧。鼠标停在控件上不会让共享和动画持续以 60 FPS 绘制。
+        match &event {
+            RedrawRequested if let Some(ctx) = self.ctx.get() => {
+                return self.redraw(events, id, ctx);
+            }
+            Focused(_) | Resized(_) | MouseInput { .. } | Ime(_) | CloseRequested => {
+                self.interval = Duration::ZERO;
+            }
+            KeyboardInput { event, .. } if !event.repeat => self.interval = Duration::ZERO,
+            Touch(t) if t.phase != TouchPhase::Moved => self.interval = Duration::ZERO,
+            CursorMoved { .. } | CursorLeft { .. } | MouseWheel { .. } | Touch(_) => {
+                self.interval = self.interval.min(Duration::from_secs(1) / 60);
+            }
+            _ => {}
+        }
+        self.app.window_event(events, id, event);
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, mut event: UserEvent) {
+        if let UserEvent::RequestRepaint { when, .. } = &mut event {
+            *when = (*when).max(self.last_frame + self.interval);
+        }
+        self.app.user_event(events, event);
+    }
+
+    fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+        self.app.new_events(events, cause);
+    }
+
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        self.app.resumed(events);
+    }
+
+    fn suspended(&mut self, events: &ActiveEventLoop) {
+        self.app.suspended(events);
+    }
+
+    fn device_event(&mut self, events: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.app.device_event(events, id, event);
+    }
+
+    fn exiting(&mut self, events: &ActiveEventLoop) {
+        self.app.exiting(events);
+    }
+}

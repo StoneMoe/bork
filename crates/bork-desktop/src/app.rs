@@ -49,7 +49,7 @@ impl App {
         let state = engine.snapshot();
         style::set_theme(&ctx, state.preferences.theme);
         let wake = ctx.clone();
-        let subscription = engine.subscribe(move || wake.request_repaint());
+        let subscription = engine.subscribe(move || crate::window::repaint_once(&wake));
         let app = Self {
             engine,
             state,
