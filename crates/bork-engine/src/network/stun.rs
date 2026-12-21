@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-const PERIOD: Duration = Duration::from_secs(20);
+pub(super) const PERIOD: Duration = Duration::from_secs(20);
 const RTO: Duration = Duration::from_millis(500);
 const SERVERS_PER_FAMILY: usize = 4;
 

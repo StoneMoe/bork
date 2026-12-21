@@ -70,7 +70,7 @@ pub(crate) struct Network {
     tx: Events,
     tasks: JoinSet<()>,
     registrations: JoinSet<()>,
-    refresh: tokio::time::Interval,
+    stun_refresh: Option<tokio::time::Interval>,
     check_stun: bool,
     gateway_network: Option<watch::Sender<Vec<SocketAddr>>>,
 }
@@ -130,6 +130,7 @@ impl Network {
         let addr = endpoint.addr;
         let (tx, rx) = mpsc::channel(256);
         let local_only = addr.ip().is_loopback();
+        let check_stun = !local_only && !config.stun_servers.is_empty();
         let mut network = Self {
             endpoint,
             local: local_addresses(addr).unwrap_or_default(),
@@ -148,11 +149,13 @@ impl Network {
             rx,
             tasks: JoinSet::new(),
             registrations: JoinSet::new(),
-            refresh: tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_secs(5),
-                Duration::from_secs(20),
-            ),
-            check_stun: !local_only && !config.stun_servers.is_empty(),
+            stun_refresh: check_stun.then(|| {
+                tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    stun::PERIOD,
+                )
+            }),
+            check_stun,
             gateway_network: None,
         };
         network.discover_interfaces();
@@ -334,10 +337,16 @@ impl Network {
                 Ok(Incoming::Sent)
             }
             Some(event) = self.rx.recv() => Ok(self.handle(event)),
-            _ = self.refresh.tick() => {
-                if self.stun.expire() { return Ok(self.addresses_changed()); }
+            Some(_) = async { Some(self.stun_refresh.as_mut()?.tick().await) } => {
+                if self.stun.expire() {
+                    tracing::info!(remaining = self.stun.mapped.len(), "STUN 映射过期");
+                    return Ok(self.addresses_changed());
+                }
                 if self.check_stun {
                     self.check_stun=false;
+                    if self.stun.mapped.is_empty() {
+                        tracing::warn!("首次 STUN 探测未取得公网端点");
+                    }
                     self.update_trackers();
                     return Ok(Incoming::Status);
                 }

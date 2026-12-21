@@ -60,7 +60,7 @@ pub(super) async fn same_host(
 ) -> io::Result<()> {
     let socket = multicast()?;
     let message = announce(tag, id, addr);
-    let mut timer = tokio::time::interval(Duration::from_millis(500));
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
     let mut buf = [0; 200];
     loop {
         tokio::select! {

@@ -255,7 +255,15 @@ impl Active {
         changed || reconfigure
     }
 
-    async fn process(&mut self) -> io::Result<bool> {
+    fn stage_changed(&self, snapshot: &Snapshot) -> bool {
+        // Tracker 续期仍更新候选和诊断。已连接时，路径变化由核心单独通知。
+        snapshot.room.as_ref().is_some_and(|room| {
+            room.stage != crate::Stage::Connected
+                && room.stage != self.net.stage(false, !self.core.hints().is_empty())
+        })
+    }
+
+    async fn process(&mut self, snapshot: &Snapshot) -> io::Result<bool> {
         let mut buf = [0; MAX_DATAGRAM + 1];
         let deadline = self.core.next_deadline();
         tokio::select! {
@@ -269,12 +277,8 @@ impl Active {
             result = self.files.next() => Ok(self.apply(result)),
             result = self.net.wait(&mut buf) => match result? {
                 Incoming::Packet(from, n) => Ok(self.apply(Input::Packet { from, data: &buf[..n] })),
-                Incoming::Discovery(input) => {
-                    let before = self.core.hints().is_empty();
-                    let changed = self.apply(input);
-                    Ok(changed || before != self.core.hints().is_empty())
-                }
-                Incoming::Status => Ok(true),
+                Incoming::Discovery(input) => Ok(self.apply(input) || self.stage_changed(snapshot)),
+                Incoming::Status => Ok(self.stage_changed(snapshot)),
                 Incoming::Sent => {
                     self.net.endpoint.probe_upload(&mut self.core);
                     Ok(false)
@@ -614,7 +618,7 @@ pub(crate) async fn run(
                     continue;
                 }
                 request = commands.recv() => request,
-                result = active.process() => {
+                result = active.process(&worker.snapshot) => {
                     match result {
                         Ok(true) => worker.publish(),
                         Ok(false) => {}
