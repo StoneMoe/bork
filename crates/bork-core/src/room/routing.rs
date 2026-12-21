@@ -2,6 +2,7 @@ use super::*;
 use protocol::{BRIDGE, BRIDGE_LOW, HELLO, PROBE, RELIABLE, Session};
 
 const SEND_BUDGET: usize = 32;
+const SEND_INTERVAL: Duration = Duration::from_millis(1);
 
 impl Room {
     pub(super) fn flush_outbound(&mut self, out: &mut Actions) {
@@ -222,7 +223,16 @@ impl Room {
         {
             out.push(Action::RequestKeyFrame);
         }
-        self.next_reliable.get_or_insert(self.now);
+        // 纯 ACK 也可能释放发送额度或使下一份状态入队。合并同批到达的确认，
+        // 避免逐包遍历整个房间，同时不能一直等到旧的重传时间。
+        if let Some(due) = peer.reliable.next_send(self.now) {
+            self.next_reliable = Some(match self.next_reliable {
+                Some(old) => old.min(due.max(self.now + SEND_INTERVAL)),
+                None => due,
+            });
+        } else if !self.peers.values().any(|p| p.reliable.busy()) {
+            self.next_reliable = None;
+        }
         let Some((channel, messages)) = result else {
             return;
         };
@@ -278,9 +288,17 @@ impl Room {
         }
         let full = self.outbound.len() == SEND_BUDGET;
         self.flush_outbound(out);
-        if ids.iter().any(|id| self.peers[id].reliable.busy()) {
-            self.next_reliable = Some(self.now + Duration::from_millis(if full { 1 } else { 10 }));
-        }
+        self.next_reliable = ids
+            .iter()
+            .filter_map(|id| self.peers[id].reliable.next_send(self.now))
+            .min()
+            .map(|at| {
+                if full {
+                    at.max(self.now + SEND_INTERVAL)
+                } else {
+                    at
+                }
+            });
     }
 
     fn poll_peer(&mut self, id: PeerId) -> Option<Outbound> {

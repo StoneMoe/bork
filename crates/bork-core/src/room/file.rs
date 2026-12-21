@@ -417,6 +417,7 @@ impl Room {
             .unwrap()
             .reliable
             .discard_file(true);
+        self.next_reliable = Some(self.now);
         t.transferred += t.remaining() as u64;
         if t.transferred == t.size {
             self.finish_file(i, FileStatus::Completed, out);
@@ -513,6 +514,7 @@ impl Room {
         let active = e.info.status.uses_data_channel();
         if active && let Some(peer) = self.peers.get_mut(&e.info.peer) {
             peer.reliable.discard_file(e.info.outgoing);
+            self.next_reliable = Some(self.now);
         }
         e.change(self.now, status, out);
         e.working = false;

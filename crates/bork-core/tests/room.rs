@@ -372,6 +372,27 @@ fn upload_feedback_backs_off_before_a_late_reply_and_ignores_stale_samples() {
 }
 
 #[test]
+fn lost_member_state_waits_for_retransmit_then_ack_releases_latest() {
+    let mut net = Network::new(2);
+    net.hint(0, 1);
+    net.tick(20);
+    let update = |name| Input::Member(MemberState::new(name, false, false).unwrap());
+    net.feed(0, update("先发"));
+    assert_eq!(net.queue.len(), 1);
+    net.queue.clear();
+    net.feed(0, update("最新"));
+    // 虚拟网络的 RTT 为零，重传超时取下限。中间无需每 10 ms 唤醒。
+    assert_eq!(
+        net.rooms[0].next_deadline() - net.now,
+        Duration::from_millis(100)
+    );
+    net.tick(100);
+    assert_eq!(net.member(1, 0).state.nickname(), "先发");
+    net.tick(1);
+    assert_eq!(net.member(1, 0).state.nickname(), "最新");
+}
+
+#[test]
 fn screen_ack_requests_a_fresh_keyframe() {
     let mut net = Network::new(2);
     net.hint(0, 1);

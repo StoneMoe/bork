@@ -277,19 +277,24 @@ impl Flow {
         });
     }
 
+    fn send_window(&self) -> impl Iterator<Item = &Outgoing> {
+        let oldest = self.outbound.front().map_or(0, |p| p.data.seq);
+        // 不让最新发送的分片把仍在等待 ACK 的分片挤出对端的 64 位窗口。
+        self.outbound
+            .iter()
+            .take_while(move |p| p.data.seq - oldest < 64)
+    }
+
     fn next(
         &mut self,
         channel: Channel,
         now: Instant,
         congestion: &mut Congestion,
     ) -> Option<Vec<u8>> {
-        let oldest = self.outbound.front().map_or(0, |p| p.data.seq);
-        // 不让最新发送的分片把仍在等待 ACK 的分片挤出对端的 64 位窗口。
-        let part = self
-            .outbound
-            .iter_mut()
-            .take_while(|p| p.data.seq - oldest < 64)
-            .find(|p| congestion.can_send(p, now));
+        let index = self
+            .send_window()
+            .position(|p| congestion.send_at(p, now).is_some_and(|at| at <= now));
+        let part = index.map(|i| &mut self.outbound[i]);
         if part.is_none() && !self.ack_pending {
             return None;
         }
@@ -327,10 +332,11 @@ impl Default for Congestion {
 }
 
 impl Congestion {
-    fn can_send(&self, item: &Outgoing, now: Instant) -> bool {
+    fn send_at(&self, item: &Outgoing, now: Instant) -> Option<Instant> {
         match item.sent {
-            Some(sent) => now - sent >= self.rto,
-            None => self.inflight + item.data.bytes.len() <= self.window,
+            Some(sent) => Some(sent + self.rto),
+            None if self.inflight + item.data.bytes.len() <= self.window => Some(now),
+            None => None,
         }
     }
 
@@ -416,6 +422,17 @@ impl Reliable {
 
     pub fn busy(&self) -> bool {
         self.queued.parts > 0 || self.flows.iter().any(|f| f.ack_pending)
+    }
+
+    pub fn next_send(&self, now: Instant) -> Option<Instant> {
+        if self.flows.iter().any(|flow| flow.ack_pending) {
+            return Some(now);
+        }
+        self.flows
+            .iter()
+            .flat_map(Flow::send_window)
+            .filter_map(|part| self.congestion.send_at(part, now))
+            .min()
     }
 
     pub fn poll(&mut self, now: Instant) -> Option<(Channel, Vec<u8>)> {
