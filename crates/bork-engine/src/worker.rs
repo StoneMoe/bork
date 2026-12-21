@@ -62,6 +62,7 @@ impl Active {
             transfers: self.core.transfers().cloned().collect(),
             share: self.screens.status.clone(),
             stage: self.net.stage(connected, !self.core.hints().is_empty()),
+            via_tunnel: self.net.via_tunnel,
         }
     }
 

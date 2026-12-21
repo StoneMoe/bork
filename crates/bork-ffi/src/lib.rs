@@ -34,6 +34,11 @@ fn mobile_updater(cache_dir: String) -> Option<Updater> {
 }
 
 #[uniffi::export]
+pub fn public_route_uses_tunnel() -> Option<bool> {
+    bork_engine::public_route_uses_tunnel()
+}
+
+#[uniffi::export]
 pub fn update_state(cache_dir: String, action: String) -> Option<String> {
     let updater = UPDATER.get_or_init(|| mobile_updater(cache_dir)).as_ref()?;
     match action.as_str() {

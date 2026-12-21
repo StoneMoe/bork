@@ -63,6 +63,7 @@ data class Room(
     val id: String,
     val name: String,
     val stage: String,
+    val viaTunnel: Boolean,
     val members: List<Member>,
     val files: List<Transfer>,
 )
@@ -129,6 +130,18 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     val inRoom get() = roomId != null
     val audioFailed get() = state.issue == "audio"
     val isChinese get() = state.chinese
+    private var tunnelDismissed by mutableStateOf(false)
+    val showTunnelWarning get() = state.room?.viaTunnel == true && !tunnelDismissed
+    val tunnelTitle get() = state.t("入房时检测到公网隧道", "Tunnel detected when joining")
+    val tunnelDetail get() = state.t(
+        "VPN 或代理可能影响直连或增加通话延迟。如遇问题，可尝试在分流设置中让 Bork 直连。",
+        "A VPN or proxy may prevent direct connections or increase call latency. If needed, try excluding Bork from the tunnel.",
+    )
+
+    fun dismissTunnelWarning() {
+        tunnelDismissed = true
+        changed?.invoke()
+    }
 
     fun screenPauseMessage(peer: String): String? {
         if (state.room?.members?.find { it.id == peer }?.screenPaused != true) return null
@@ -139,6 +152,7 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
         val previous = state
         state = Json.decodeFromString<State>(snapshot)
         if (roomId != previous.room?.id) {
+            tunnelDismissed = false
             keepCall = false
             waitingForMic = false
             exports.clear()

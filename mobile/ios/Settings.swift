@@ -23,10 +23,14 @@ struct SettingsView: View {
 
     @ObservedObject var app: BorkAppModel
     @SwiftUI.State private var tab = Tab.voice
+    @SwiftUI.State private var viaTunnel: Bool?
 
     var body: some View {
         Form {
-            Picker(app.t("设置", "Settings"), selection: $tab) {
+            Picker(app.t("设置", "Settings"), selection: Binding(get: { tab }, set: { next in
+                if next == .diagnostics && tab != next { viaTunnel = publicRouteUsesTunnel() }
+                tab = next
+            })) {
                 Text(app.t("语音", "Voice")).tag(Tab.voice)
                 Text(app.t("偏好", "Preferences")).tag(Tab.preferences)
                 Text(app.t("诊断", "Diagnostics")).tag(Tab.diagnostics)
@@ -124,6 +128,7 @@ struct SettingsView: View {
     private var diagnostics: some View {
         Section(app.t("当前状态", "Status")) {
             LabeledContent(app.t("房间连接", "Room connections"), value: connections)
+            LabeledContent(app.t("公网出口", "Internet route"), value: tunnelStatus)
             LabeledContent(app.t("音频设备", "Audio devices"), value: audioStatus)
             if let issue = app.state.issue {
                 Text(app.message(issue)).foregroundStyle(.red)
@@ -139,6 +144,11 @@ struct SettingsView: View {
             Text(app.t("报告包含近期日志、本机和其他成员的 IP 地址。请仅与可信的人分享。",
                        "The report includes recent logs and IP addresses for you and other members. Share it only with people you trust."))
         }
+    }
+
+    private var tunnelStatus: String {
+        guard let viaTunnel else { return app.t("无法判断", "Unknown") }
+        return viaTunnel ? app.t("检测到隧道", "Tunnel detected") : app.t("未检测到隧道", "No tunnel detected")
     }
 
     private var connections: String {

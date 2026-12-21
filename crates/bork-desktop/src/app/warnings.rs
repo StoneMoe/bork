@@ -155,6 +155,16 @@ impl App {
                     e,
                 )
             }),
+            state.room.as_ref().filter(|room| room.via_tunnel).map(|_| {
+                Warning::new(
+                    Icon::Warning,
+                    lang.t("入房时检测到公网隧道", "Tunnel detected when joining"),
+                    lang.t(
+                        "VPN 或代理可能影响直连或增加通话延迟。如遇问题，可尝试在分流设置中让 Bork 直连。",
+                        "A VPN or proxy may prevent direct connections or increase call latency. If needed, try excluding Bork from the tunnel.",
+                    ),
+                )
+            }),
             state.ptt_error.map(|e| Warning::ptt(lang, e)),
             Warning::audio(lang, &state.audio),
             share.and_then(|s| s.video_error.as_ref()).map(|e| {

@@ -95,10 +95,10 @@ private fun Header(model: Model, page: Page, invite: () -> Unit) = with(model.st
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             return@Row
         }
-        Text("Bork", Modifier.padding(start = 6.dp), fontFamily = FontFamily.Monospace,
+        Text("Bork", Modifier.weight(1f).padding(start = 6.dp), maxLines = 1, fontFamily = FontFamily.Monospace,
             fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp)
-        Spacer(Modifier.weight(1f))
         if (room != null) {
+            if (model.showTunnelWarning) TunnelWarning(model)
             Action(Glyph.Share, t("邀请朋友加入", "Invite friends"), onClick = invite)
             val incoming = room.files.count { it.incoming }
             BadgedBox(badge = { if (incoming > 0) Badge { Text(incoming.toString()) } }) {
@@ -107,6 +107,25 @@ private fun Header(model: Model, page: Page, invite: () -> Unit) = with(model.st
         }
         UpdateIndicator(model)
         Action(Glyph.Settings, t("设置", "Settings")) { model.host.open(Page.Settings) }
+    }
+}
+
+@Composable
+private fun TunnelWarning(model: Model) {
+    var open by remember(model.roomId) { mutableStateOf(false) }
+    Action(Glyph.Warning, model.tunnelTitle, MaterialTheme.colorScheme.error) { open = true }
+    if (open) {
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text(model.tunnelTitle) },
+            text = { Text(model.tunnelDetail) },
+            confirmButton = {
+                TextButton({ open = false }) { Text(model.state.t("关闭", "Close")) }
+            },
+            dismissButton = {
+                TextButton(model::dismissTunnelWarning) { Text(model.state.t("忽略此条", "Dismiss")) }
+            },
+        )
     }
 }
 

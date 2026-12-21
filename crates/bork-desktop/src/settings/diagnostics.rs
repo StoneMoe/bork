@@ -16,6 +16,9 @@ impl Settings {
     pub(super) fn diagnostics(&mut self, ui: &mut Ui, app: &mut App) {
         let lang = app.lang();
         let second = Duration::from_secs(1);
+        if self.refreshed.is_none() {
+            self.via_tunnel = bork_engine::public_route_uses_tunnel();
+        }
         if self.refreshed.is_none_or(|last| last.elapsed() >= second) {
             self.report = app.engine.diagnostic_snapshot().unwrap_or_default();
             self.refreshed = Some(Instant::now());
@@ -33,6 +36,16 @@ impl Settings {
         ui.add_space(14.);
         ui.separator();
         ui.add_space(14.);
+        title_row(ui, lang.t("公网出口", "Internet route"), |ui| {
+            note(
+                ui,
+                match self.via_tunnel {
+                    Some(true) => lang.t("检测到隧道", "Tunnel detected"),
+                    Some(false) => lang.t("未检测到隧道", "No tunnel detected"),
+                    None => lang.t("无法判断", "Unknown"),
+                },
+            );
+        });
         title_row(ui, lang.t("本机端点", "Local endpoint"), |ui| {
             if let Some(listen) = d.listen {
                 code(ui, format!("{listen}  ·  UDP"));

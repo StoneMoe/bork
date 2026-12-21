@@ -23,6 +23,7 @@ internal enum class Glyph(val path: String) {
     Join("M3 12 H15 M10 7 L15 12 L10 17 M14 3 H19 Q21 3 21 5 V19 Q21 21 19 21 H14"),
     Back("M20 12 H4 M11 5 L4 12 L11 19"),
     Close("M6 6 L18 18 M6 18 L18 6"),
+    Warning("M12 3 L22 21 H2 Z M12 9 V14 M12 17 V17.2"),
     Download("M12 3 V15 M7 10 L12 15 L17 10 M4 15 V18 Q4 21 7 21 H17 Q20 21 20 18 V15"),
     Verified("M12 3 L20 6 V11 Q20 17 12 21 Q4 17 4 11 V6 Z M8.5 11.5 L11 14 L15.5 9.5"),
     Settings("M4 7 H9 M15 7 H20 M4 17 H11 M17 17 H20 M15 7 A3 3 0 1 1 9 7 A3 3 0 1 1 15 7 M17 17 A3 3 0 1 1 11 17 A3 3 0 1 1 17 17"),

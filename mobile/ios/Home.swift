@@ -107,6 +107,9 @@ struct BorkRoot: View {
             }
         }
         ToolbarItemGroup(placement: .navigationBarTrailing) {
+            if app.model.showTunnelWarning {
+                TunnelWarning(app: app)
+            }
             if app.model.updateInfo?.visible == true {
                 Button { app.showingUpdate = true } label: {
                     Label(app.t("发现新版本", "Update available"), systemImage: "arrow.up.circle.fill")
@@ -130,6 +133,24 @@ struct BorkRoot: View {
                     do { try await Task.sleep(for: .seconds(3)) } catch { return }
                     app.notice = nil
                 }
+        }
+    }
+}
+
+private struct TunnelWarning: View {
+    @ObservedObject var app: BorkAppModel
+    @SwiftUI.State private var open = false
+
+    var body: some View {
+        Button { open = true } label: {
+            Label(app.model.tunnelTitle, systemImage: "exclamationmark.triangle.fill")
+        }
+        .tint(.orange)
+        .alert(app.model.tunnelTitle, isPresented: $open) {
+            Button(app.t("忽略此条", "Dismiss")) { app.model.dismissTunnelWarning() }
+            Button(app.t("关闭", "Close"), role: .cancel) {}
+        } message: {
+            Text(app.model.tunnelDetail)
         }
     }
 }

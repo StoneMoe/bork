@@ -74,6 +74,7 @@ pub struct RoomSnapshot {
     pub id: PeerId,
     pub listen: SocketAddr,
     pub stage: Stage,
+    pub via_tunnel: bool, // 入房时的系统公网出口。
     pub members: Vec<Member>,
     pub transfers: Vec<crate::Transfer>,
     pub share: crate::ShareStatus,

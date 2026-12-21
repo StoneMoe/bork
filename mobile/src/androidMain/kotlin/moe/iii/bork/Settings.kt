@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import moe.iii.bork.bindings.publicRouteUsesTunnel
 
 @Composable
 internal fun Settings(model: Model) = with(model.state) {
@@ -151,6 +152,7 @@ private fun Options(value: String, choices: List<Pair<String, String>>, choose: 
 
 @Composable
 private fun Diagnostics(model: Model) = with(model.state) {
+    val viaTunnel = remember { publicRouteUsesTunnel() }
     Panel {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(t("房间连接", "Room connections"), style = MaterialTheme.typography.titleMedium)
@@ -159,6 +161,12 @@ private fun Diagnostics(model: Model) = with(model.state) {
             val relayed = peers.size - direct
             Text(if (room == null) t("未加入房间", "Outside a room")
                 else t("直连 $direct · 转发 $relayed", "$direct direct · $relayed via peers"))
+            Text(t("公网出口", "Internet route"), style = MaterialTheme.typography.titleMedium)
+            Text(when (viaTunnel) {
+                true -> t("检测到隧道", "Tunnel detected")
+                false -> t("未检测到隧道", "No tunnel detected")
+                null -> t("无法判断", "Unknown")
+            })
             Text(t("音频设备", "Audio devices"), style = MaterialTheme.typography.titleMedium)
             Text(when {
                 audio.capture -> t("已启动采集和播放", "Capture and playback active")

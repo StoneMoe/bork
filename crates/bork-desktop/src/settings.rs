@@ -31,6 +31,7 @@ pub struct Settings {
     scan_failed: bool,
     capturing: bool,
     report: bork_engine::Diagnostics,
+    via_tunnel: Option<bool>, // 打开诊断页时的结果，不跟随其他诊断数据刷新。
     refreshed: Option<Instant>,
     report_saved: Option<Instant>,
 }
@@ -48,6 +49,7 @@ impl Settings {
             scan_failed: false,
             capturing: false,
             report: Default::default(),
+            via_tunnel: None,
             refreshed: None,
             report_saved: None,
         }
@@ -197,6 +199,7 @@ impl Settings {
             if tab != self.tab {
                 self.save_name(app);
                 self.tab = tab;
+                self.refreshed = None;
                 self.capturing = false;
             }
             self.focus_tab = true;

@@ -4,6 +4,8 @@ mod local;
 mod mdns;
 mod stun;
 pub(crate) mod tracker;
+mod tunnel;
+pub use tunnel::public_route_uses_tunnel;
 
 use crate::{NetworkConfig, PeerId};
 use bork_core::{
@@ -58,6 +60,7 @@ pub(crate) struct Network {
     local: BTreeMap<SocketAddr, String>,
     stun: stun::Bindings,
     stun_servers: Vec<String>,
+    pub via_tunnel: bool, // 仅记录入房时的公网出口，诊断页单独检查。
     mapping: Option<SocketAddr>,
     gateway: Option<portmapper::ProbeOutput>,
     trackers: Vec<Arc<tracker::Tracker>>,
@@ -151,6 +154,7 @@ impl Network {
         let check_stun = !local_only && !config.stun_servers.is_empty();
         let mut network = Self {
             endpoint,
+            via_tunnel: !local_only && tunnel::check(&interfaces) == Some(true),
             local: local_addresses(addr, interfaces),
             stun: Default::default(),
             stun_servers: config.stun_servers.clone(),

@@ -39,7 +39,10 @@ pub(super) fn snapshot(state: &Snapshot) -> String {
 fn room(state: &Snapshot, room: &RoomSnapshot) -> Value {
     let members: Vec<_> = room.members.iter().map(|m| member(state, m)).collect();
     let files: Vec<_> = room.transfers.iter().map(file).collect();
-    json!({"id":room.id.to_string(),"name":room.name,"stage":format!("{:?}",room.stage),"members":members,"files":files})
+    json!({
+        "id":room.id.to_string(),"name":room.name,"stage":format!("{:?}",room.stage),
+        "viaTunnel":room.via_tunnel,"members":members,"files":files
+    })
 }
 
 fn member(state: &Snapshot, m: &Member) -> Value {

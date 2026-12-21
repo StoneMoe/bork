@@ -31,7 +31,7 @@ pub use bork_core::room::{
 };
 pub use bork_core::room::{Member, MemberState, Path as ConnectionPath};
 pub use config::{ConfigFile, ConfigParseError, NetworkConfig, config_dir};
-pub use network::Stage;
+pub use network::{Stage, public_route_uses_tunnel};
 pub use profile::{Language, Locale, Preferences, RecentRoom, Theme, system_language};
 
 use bork_core::Invite;
