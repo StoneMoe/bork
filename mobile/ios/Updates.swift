@@ -86,7 +86,7 @@ struct VersionSheet: View {
                 UpdateWebsiteLink(model: app.model)
                     .controlSize(.large).glassButton(prominent: true).padding(.top, 8)
             } else if info.phase != .checking {
-                let failed = info.phase == .checkFailed
+                let failed = info.phase == .checkfailed
                 Button {
                     if failed { app.model.checkUpdate() } else { dismiss() }
                 } label: {

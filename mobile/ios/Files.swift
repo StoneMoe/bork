@@ -50,8 +50,9 @@ struct FileSummary<Sender: View>: View {
                     Label(app.t("拒绝", "Decline"), systemImage: "xmark")
                 }
             } label: { content }
-        case .cancelSend, .cancelDownload:
-            let title = action == .cancelSend
+        // Kotlin/Native 按下划线分词，CancelSend 会作为一个单词导出。
+        case .cancelsend, .canceldownload:
+            let title = action == .cancelsend
                 ? app.t("取消发送", "Cancel sending") : app.t("取消下载", "Cancel download")
             Menu {
                 Button(role: .destructive) { app.model.send(op: "cancel", value: file.id) } label: {
