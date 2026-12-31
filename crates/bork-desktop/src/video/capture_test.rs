@@ -1,6 +1,6 @@
 //! 仅采集本测试创建的色块窗口，关闭声音采集并禁用公网发现。
 use super::fixture::test_source;
-use super::{Decoder, gpu::TestTarget};
+use super::{Decoder, gpu::tests::TestTarget};
 use bork_engine::{Command, Engine, NetworkConfig, Profile, Screen, Stage, VideoReader};
 use eframe::wgpu;
 use std::time::{Duration, Instant};
@@ -221,7 +221,7 @@ fn switched_stream(remote: &VideoReader, previous: Screen, target: &TestTarget) 
         start.elapsed()
     );
     // 首次打开硬解器有时会超过接收端的排队上限，使用播放器自己的断帧恢复逻辑。
-    let mut decode = super::player::test_decoder(&target.output);
+    let mut decode = super::player::tests::test_decoder(&target.output);
     let mut decoded = 0;
     loop {
         assert_eq!(packet.screen.stream, screen.stream);

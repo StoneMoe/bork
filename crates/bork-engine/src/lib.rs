@@ -23,6 +23,7 @@ pub use screen::{
     EncodedVideo, ScreenSource, ShareStatus, SourceKind, VideoReader, screen_sources,
 };
 #[cfg(test)]
+#[path = "lib_test.rs"]
 mod tests;
 mod worker;
 pub use api::*;

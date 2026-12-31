@@ -1,6 +1,7 @@
 //! 正式版的发布渠道。检查和下载按需在后台执行，不持有房间、配置或设备标识。
 mod manifest;
 #[cfg(test)]
+#[path = "lib_test.rs"]
 mod tests;
 mod transport;
 

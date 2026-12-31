@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { calendarVersion, checkBuild, directDownloads, keyHex, seal } from './release.mjs'
+import { calendarVersion, checkBuild, directDownloads, keyHex, seal } from '../release.mjs'
 
 test('按 UTC+8 切换发布日，跨年后日期无前导零', () => {
   const midnight = Date.parse('2026-12-31T16:00:00Z')

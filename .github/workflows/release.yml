@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/release
       - name: 测试版本递增和签名校验
-        run: node --test scripts/release/release.test.mjs
+        run: node --test scripts/release/test/release.test.mjs
       - name: 检查签名配置并生成版本号和构建号
         id: plan
         env:

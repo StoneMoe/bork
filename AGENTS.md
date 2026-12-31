@@ -31,6 +31,7 @@
 
 ### 验证与测试
 
+- 测试和测试专用的辅助代码放在独立的测试目录或 `*_test.rs` 文件中。
 - 默认不添加任何测试用例，除非评估有明显收益，或是已确认的回归问题。
 - 避免“验证表演”，避免无意义的长程E2E测试、技术账本建立、SHA256检查。使用逻辑进行验证，检查哈希值并不能证明逻辑正确性。
 
@@ -118,7 +119,7 @@ cargo fmt --all --check
 ```
 
 - GNU Make 提供 `make dev`、`make test`、`make check` 和 `make build`。发布产物在 `build/bin`。版本默认取自 Git，可指定 `VERSION`。
-- `make test` 包含双人丢包恢复和三人同时下载的首片选择。调整语音、文件调速或转发策略时，可用 `make test-network` 单独运行[四人弱网回归](crates/bork-engine/src/network/endpoint/calls.rs)和[大房间负载测试](crates/bork-core/tests/room.rs)。用相同场景和种子对比改动前后的逐路延迟、缺帧、码率恢复和文件交付。模拟使用虚拟时钟和内存文件，结果不含设备与磁盘等待。
+- `make test` 包含双人丢包恢复和三人同时下载的首片选择。调整语音、文件调速或转发策略时，可用 `make test-network` 单独运行[四人弱网回归](crates/bork-engine/src/network/endpoint/calls_test.rs)和[大房间负载测试](crates/bork-core/tests/room.rs)。用相同场景和种子对比改动前后的逐路延迟、缺帧、码率恢复和文件交付。模拟使用虚拟时钟和内存文件，结果不含设备与磁盘等待。
 - Windows 的 `make build` 会检查 EXE 的 x64 架构和 DLL 导入表。通过后只输出 `build/bin/bork.exe`。
 - Windows 默认使用 DX12。排查图形驱动问题时，可以在启动前指定 `WGPU_BACKEND=vulkan` 或 `WGPU_BACKEND=gl`。
 - Linux 的最低 glibc 版本取决于构建环境。要兼容较旧的发行版，使用对应的系统库构建，并用 `readelf --version-info` 检查产物。本次 x86_64 验证包需要 glibc 2.35 或更高版本。

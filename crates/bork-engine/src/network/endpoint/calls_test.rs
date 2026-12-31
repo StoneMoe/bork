@@ -1,14 +1,16 @@
 //! 用虚拟时间重放弱网实验。按毫秒批处理网络事件，保留真实的组包、调速、加密和解码。
 #[path = "../../../../bork-core/tests/support/files.rs"]
 mod files;
+#[path = "wan_test.rs"]
 mod wan;
 
 use super::{BULK, Endpoint};
 use crate::{audio::Speaker, now};
 use bork_core::{Invite, protocol::PeerId, room::*};
 use bork_media::{Encoder, FRAME_SAMPLES, Mixer};
+use bytes::Bytes;
 use files::TestFiles;
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, io, net::SocketAddr, time::Duration};
 use wan::Wan;
 
 const WARMUP_MS: u64 = 10_000;
@@ -17,6 +19,22 @@ const NORMAL_KBPS: u64 = 6000;
 const LIMITED_KBPS: u64 = 192;
 const MIB: usize = 1 << 20;
 const FILE: TransferId = TransferId([7; 16]);
+
+pub(super) type Packets = Vec<(usize, SocketAddr, Bytes)>;
+
+pub(super) fn send(
+    captured: &mut Option<Packets>,
+    priority: usize,
+    to: SocketAddr,
+    packet: &Bytes,
+    udp: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let Some(packets) = captured else {
+        return udp();
+    };
+    packets.push((priority, to, packet.clone()));
+    Ok(packet.len())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {

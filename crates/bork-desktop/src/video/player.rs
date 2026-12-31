@@ -128,18 +128,6 @@ impl Stream {
     }
 }
 
-#[cfg(all(test, windows))]
-pub(super) fn test_decoder(target: &Target) -> impl FnMut(EncodedVideo) -> Option<Frame> {
-    let mut stream = Stream::default();
-    let mut picture = Picture::default();
-    move |packet| {
-        stream
-            .decode(packet, &mut picture, target)
-            .unwrap()
-            .then(|| std::mem::take(&mut picture.data))
-    }
-}
-
 fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context, target: Target) {
     let format = reader.initial_format();
     let (hevc, av1) = Decoder::codecs(format, &target);
@@ -194,3 +182,7 @@ fn run(reader: VideoReader, output: Weak<Mutex<Picture>>, ctx: egui::Context, ta
         crate::window::repaint_once(&ctx);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "player_test.rs"]
+pub(super) mod tests;
