@@ -12,6 +12,18 @@ Bork is a lightweight, low-latency peer-to-peer voice chat app for gaming. Join 
 
 Bork prioritizes voice traffic and aims to keep calls clear, stable, and responsive while leaving CPU, GPU, and memory resources available for your game.
 
+## Encryption in transit and trust boundaries
+
+**Bork trusts everyone who holds the same room invite.** The [session protocol](openspec/specs/session-protocol/spec.md) aims to prevent anyone without the invite from reading, forging, or modifying content in transit. Receivers also check packet sequence numbers to reject replays.
+
+The [invite link, invite code, and QR code](openspec/specs/rooms/spec.md) all contain the room credential, `RoomSeed`. Room admission verifies only that the peer holds that credential. Members can use the same nickname, and a `PeerID` lasts only until you leave. Bork does not verify real identities or prevent an invite holder from impersonating another member.
+
+- **Control messages, chats, and files** — Each pair of peers establishes a separate session using ephemeral X25519 key exchange. ChaCha20-Poly1305 protects messages, images, and file chunks. A peer acting as a bridge can see handshake and routing information. The invite and the bridge’s own session keys do not let it decrypt private messages or files in transit between the other two peers.
+- **Voice and screen sharing** — Voice, shared video, and system audio use XChaCha20-Poly1305 with a room-wide key derived from `RoomSeed`. Anyone with the invite can decrypt captured media packets. This includes peers that only forward the stream. Group media has no forward secrecy. Someone who gets the invite later can decrypt media packets previously captured from that room.
+- **Connection information** — Peers can learn each other’s IP addresses and ports. LAN discovery advertises a room tag. [STUN](https://www.rfc-editor.org/rfc/rfc8489.html#section-2) servers see the source address of each request. The [tracker](openspec/specs/connectivity/spec.md) sees source and candidate addresses as well as derived room and peer identifiers. Bork does not send these services invites, calls, chats, or files.
+
+**Share invites only with people you trust.** Encryption cannot prevent recipients from recording calls or saving content. The local `preference.yml` file stores complete invites for recent rooms in plain text. Keep it private. Leaving a room or deleting its local history entry does not invalidate the invite. Bork cannot revoke one person’s access. If an invite leaks, create a new room and share the new invite privately.
+
 ## Four-person call tests
 
 **Voice processing** — Median latency from capture to playback readiness was **52 ms**, with 95% of matched speech segments ready within **57 ms**. We tested four synthetic voices on one Windows PC (3 × 30 seconds). Timings include default noise suppression, echo cancellation, encoding, decoding and buffering. They exclude network and device latency.
