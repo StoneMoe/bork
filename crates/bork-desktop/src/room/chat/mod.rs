@@ -124,9 +124,11 @@ impl App {
             .stick_to_bottom(true)
             .animated(false)
             .auto_shrink([false, false])
-            .show(&mut body, |ui| {
-                last.and_then(|_| self.messages(ui, room, lang))
+            .show_viewport(&mut body, |ui, viewport| {
+                let first = last.and_then(|_| self.messages(ui, viewport.height(), room, lang));
+                (first, viewport.top())
             });
+        let (first, offset) = output.inner;
         let remaining =
             output.content_size.y - output.inner_rect.height() - output.state.clamped_offset().y;
         let chat = &mut self.room.chat;
@@ -134,12 +136,18 @@ impl App {
         if last.is_none() {
             empty(ui, rect, peer.is_some(), lang);
         } else if remaining > 2. {
-            chat.active.anchor = output.inner;
+            chat.active.anchor = first;
             if jump_button(ui, rect, chat.unread_in(room, peer), lang) {
                 chat.latest(ui.ctx(), output.id);
             }
-        } else if ui.input(|i| i.focused) && ui.memory(|m| m.top_modal_layer().is_none()) {
-            chat.active.last_read = last;
+        } else {
+            // egui 排完消息才更新贴底偏移。发送或跳转后不要先显示旧位置。
+            if (offset - output.state.unclamped_offset().y).abs() > 0.5 {
+                ui.ctx().request_discard("聊天贴底位置变化");
+            }
+            if ui.input(|i| i.focused) && ui.memory(|m| m.top_modal_layer().is_none()) {
+                chat.active.last_read = last;
+            }
         }
         output.id
     }
@@ -147,26 +155,28 @@ impl App {
     fn messages(
         &mut self,
         ui: &mut Ui,
+        viewport_height: f32,
         room: &RoomSnapshot,
         lang: Text,
     ) -> Option<(MessageId, f32)> {
         ui.spacing_mut().item_spacing.y = 0.;
-        // 短对话靠近输入框。直接复用上一帧的消息高度，避免为了对齐再排版一次。
+        // 按固定视口计算留白。滚动内容的边缘会对齐像素，用它的高度会在非整数缩放下反复偏移。
         let id = ui.scope_id().with("messages");
-        let available = ui.available_height();
-        let gap = |height: f32| (available - height).max(0.);
+        let gap = |height: f32| (viewport_height - height).max(0.);
         let before = ui
             .ctx()
             .read_response(id)
             .map_or(0., |r| gap(r.rect.height()));
-        ui.add_space(before);
-        let list = ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
-            self.rows(ui, room, lang)
-        });
-        if (gap(list.response.rect.height()) - before).abs() > 0.5 {
+        // 上一帧的留白只用于定位，不能和新消息一起撑大滚动范围。
+        let mut rect = ui.max_rect();
+        rect.min.y += before;
+        let mut list = ui.new_child(UiBuilder::new().scope_id(id).max_rect(rect));
+        let first = self.rows(&mut list, room, lang);
+        ui.set_min_size(list.min_size());
+        if (gap(list.min_size().y) - before).abs() > 0.5 {
             ui.ctx().request_discard("聊天高度变化后对齐输入框");
         }
-        list.inner
+        first
     }
 
     fn rows(&mut self, ui: &mut Ui, room: &RoomSnapshot, lang: Text) -> Option<(MessageId, f32)> {

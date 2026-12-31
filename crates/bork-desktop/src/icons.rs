@@ -40,7 +40,6 @@ pub enum Icon {
     Photo,
     Send,
     Down,
-    Enlarge,
     Reduce,
     Expand,
     Shrink,
@@ -343,15 +342,11 @@ impl Icon {
                 line(&[(3., 10.), (21., 3.), (14., 21.), (10.5, 13.5), (3., 10.)]);
                 line(&[(10.5, 13.5), (21., 3.)]);
             }
-            Enlarge | Reduce => {
-                for sign in [-1., 1.] {
-                    let (tip, tail) = if self == Enlarge { (8., 2.) } else { (2., 8.) };
-                    let x = 12. + sign * tip;
-                    let y = 12. - sign * tip;
-                    line(&[(12. + sign * tail, 12. - sign * tail), (x, y)]);
-                    let arm = sign * (tip - tail);
-                    line(&[(x - arm, y), (x, y), (x, y + arm)]);
-                }
+            Reduce => {
+                line(&[(4., 20.), (10., 14.)]);
+                line(&[(4., 14.), (10., 14.), (10., 20.)]);
+                line(&[(20., 4.), (14., 10.)]);
+                line(&[(20., 10.), (14., 10.), (14., 4.)]);
             }
             Expand | Shrink => {
                 for (x, y) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {

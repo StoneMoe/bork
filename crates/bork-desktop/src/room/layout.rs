@@ -8,6 +8,7 @@ use bork_engine::{Command, PeerId, RoomSnapshot};
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, vec2};
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 264.;
+pub(crate) const MIN_TABS_WIDTH: f32 = 265.;
 const FOOTER: f32 = 74.;
 const PREVIEW_WIDTH: f32 = SIDEBAR_WIDTH - 26.;
 
@@ -77,8 +78,14 @@ impl App {
         let p = colors(ui);
         let (side, main) = area.split_left_right_at_x(area.left() + SIDEBAR_WIDTH);
         ui.painter().rect_filled(side, 0, p.surface);
+        // macOS 的长房名和邀请按钮可以跨过侧栏右缘。
+        let top = if cfg!(target_os = "macos") {
+            side.top()
+        } else {
+            tabs.top()
+        };
         ui.painter()
-            .vline(side.right(), tabs.top()..=side.bottom(), p.border);
+            .vline(side.right(), top..=side.bottom(), p.border);
         let mut list = self.call_bar(ui, side, room);
         list.min.y += 10.;
         let mut preview = Rect::NOTHING;
@@ -104,7 +111,8 @@ impl App {
         recipient: Option<PeerId>,
     ) {
         // 并排观看或放大界面时，标签随聊天栏下移，避免与标题栏的更新和窗口按钮重叠。
-        let (mut tabs, body) = if let Some(row) = header.filter(|row| row.width() >= 265.) {
+        let (mut tabs, body) = if let Some(row) = header.filter(|row| row.width() >= MIN_TABS_WIDTH)
+        {
             (row, area)
         } else {
             let (tabs, body) = area.split_top_bottom_at_y(area.top() + 44.);
@@ -202,7 +210,9 @@ impl App {
                     .room
                     .selected
                     .is_some_and(|(owner, _)| owner != room.id)
-                    && toolbar_button(ui, Icon::Expand, lang.t("全屏", "Fullscreen")).clicked()
+                    && Icon::Expand
+                        .sized(ui, lang.t("全屏", "Fullscreen"), colors(ui).muted, 34., 18.)
+                        .clicked()
                 {
                     self.room.set_fullscreen(ui.ctx(), true);
                 }

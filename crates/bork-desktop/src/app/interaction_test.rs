@@ -106,7 +106,7 @@ fn compose_name_then_enter_and_leave() {
     w.idle();
     let room = w.app.state.room.as_ref().expect("提交中文房间名");
     assert_eq!(room.name, "房间");
-    w.click(28., 28.);
+    w.click(if cfg!(target_os = "macos") { 100. } else { 28. }, 28.);
     assert!(w.app.state.room.is_none());
     w.click(285., 435.);
     assert_eq!(
@@ -142,7 +142,7 @@ fn invite_qr_copies_only_on_request_and_escape_keeps_the_room() {
 #[test]
 fn escape_during_key_capture_keeps_settings_open() {
     let mut w = Window::new();
-    w.click(if cfg!(windows) { 729. } else { 846. }, 47.);
+    w.click(if cfg!(windows) { 729. } else { 846. }, 38.);
     assert!(w.app.settings.is_some());
     // 设备刷新失败时上方多一行提示。点击两种布局都落在按钮内的位置。
     w.click(623., 272.);
@@ -189,6 +189,35 @@ fn minimize_coalesces_updates_until_restore() {
     w.idle();
     assert_eq!(w.app.state.local.nickname(), "乙");
     assert!(w.app.state.room.is_some());
+}
+
+#[test]
+fn short_chat_stays_still_at_fractional_scale() {
+    let mut w = Window::new();
+    w.ctx.set_pixels_per_point(1.5);
+    w.app.execute(Command::Create("聊天".into()));
+    w.idle();
+    let room = w.app.state.room.as_ref().unwrap().id;
+    for text in ["第一条", "第二条"] {
+        assert!(w.app.execute(Command::SendChat {
+            room,
+            peer: None,
+            text: text.into(),
+            image: None,
+        }));
+        // 贴底偏移在布局结束后才更新，需要比较连续几帧的实际绘制位置。
+        let mut positions = (0..6).map(|_| {
+            w.step(vec![])
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos.y),
+                    _ => None,
+                })
+                .expect("最新消息可见")
+        });
+        let first = positions.next().unwrap();
+        assert!(positions.all(|y| y == first));
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use crate::{
     icons::Icon,
     lobby::Lobby,
-    room::{RoomUi, RoomView, SIDEBAR_WIDTH},
+    room::{MIN_TABS_WIDTH, RoomUi, RoomView, SIDEBAR_WIDTH},
     settings::Settings,
     style::{self, Text, colors},
     update::Updates,
@@ -141,12 +141,29 @@ impl App {
         self.room.sync(&self.engine, &self.state, ctx);
     }
 
-    fn room_title(&mut self, ui: &mut Ui, bar: Rect, room: &bork_engine::RoomSnapshot) {
+    // 标出房名和邀请按钮实际占用的区域，返回剩余的聊天标签区域。
+    fn room_title(
+        &mut self,
+        ui: &mut Ui,
+        mut space: Rect,
+        room: &bork_engine::RoomSnapshot,
+    ) -> Rect {
+        let sidebar = (ui.max_rect().left() + SIDEBAR_WIDTH).min(space.right());
+        let inline = self.room.view == RoomView::Members;
+        let mut bar = space;
+        if cfg!(target_os = "macos") {
+            // 先留出聊天标签和空白拖动区，剩下的宽度可以借给长房名。
+            let tabs = if inline { MIN_TABS_WIDTH } else { 0. };
+            space.max.x -= (space.right() - sidebar - tabs).clamp(0., 96.);
+            bar.max.x = (space.right() - tabs).max(sidebar);
+        } else {
+            bar.max.x = if inline { sidebar } else { space.right() } - 10.;
+        }
         let lang = self.lang();
         let p = colors(ui);
         let mut title = ui.new_child(
             UiBuilder::new()
-                .max_rect(bar.shrink2(vec2(10., 0.)))
+                .max_rect(bar)
                 .layout(Layout::left_to_right(Align::Center)),
         );
         self.leave_button(&mut title, room);
@@ -166,12 +183,12 @@ impl App {
             ui.add(egui::Label::new(label).selectable(false).truncate());
         });
         title.add_space(INVITE_GAP);
-        if Icon::Invite
-            .button(&mut title, lang.t("分享房间邀请", "Share room invite"))
-            .clicked()
-        {
+        let invite = Icon::Invite.button(&mut title, lang.t("分享房间邀请", "Share room invite"));
+        if invite.clicked() {
             self.open_invite(ui.ctx());
         }
+        space.min.x = sidebar.max(invite.rect.right());
+        space
     }
 
     fn brand(ui: &mut Ui, tail: &str) {
@@ -201,30 +218,19 @@ impl App {
         ui.add_space(spacing);
     }
 
-    fn header(&mut self, ui: &mut Ui) -> Rect {
-        let p = colors(ui);
+    fn header(&mut self, ui: &mut Ui, frame: &eframe::Frame) -> Rect {
         let lang = self.lang();
         let state = self.state.clone();
         let bar = ui.max_rect();
         ui.painter()
-            .hline(bar.x_range(), bar.bottom() - 0.5, p.border);
-        if cfg!(windows) {
-            let drag = ui.interact(
-                bar,
-                ui.scope_id().with("drag"),
-                egui::Sense::CLICK | egui::Sense::DRAG,
-            );
-            if drag.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if drag.double_clicked() {
-                maximize(ui);
-            }
-        }
+            .hline(bar.x_range(), bar.bottom() - 0.5, colors(ui).border);
         ui.spacing_mut().item_spacing.x = 0.;
+        let inset = window_title_bar(ui, frame, bar);
         if state.room.is_none() {
-            ui.add_space(24.);
+            ui.add_space(inset.max(24.));
             Self::brand(ui, "/VOICE");
+        } else {
+            ui.add_space(inset.max(10.));
         }
         let space = ui
             .with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -250,15 +256,7 @@ impl App {
         let Some(room) = &state.room else {
             return space;
         };
-        // 更新和告警随时会出现。先预留右侧按钮，再把空闲的标签区让给长房名。
-        let width = if self.room.view == RoomView::Members {
-            SIDEBAR_WIDTH.min(space.width())
-        } else {
-            space.width()
-        };
-        let (title, tabs) = space.split_left_right_at_x(space.left() + width);
-        self.room_title(ui, title, room);
-        tabs
+        self.room_title(ui, space, room)
     }
 
     fn show_settings(&mut self, ctx: &Context) {
@@ -289,7 +287,7 @@ impl eframe::App for App {
         if !self.room.fullscreen {
             style::paint_background(ui);
         }
-        let (shell, height) = if self.state.room.is_some() {
+        let (shell, height) = if self.state.room.is_some() || cfg!(target_os = "macos") {
             (ui.max_rect(), 56.)
         } else {
             (style::shell(ui), 70.)
@@ -304,6 +302,7 @@ impl eframe::App for App {
                         .max_rect(header)
                         .layout(Layout::left_to_right(Align::Center)),
                 ),
+                frame,
             )
         };
         let content = if self.room.fullscreen {
@@ -333,6 +332,41 @@ impl eframe::App for App {
             resize_border(ui.ctx());
         }
     }
+}
+
+fn window_title_bar(ui: &Ui, frame: &eframe::Frame, mut bar: Rect) -> f32 {
+    let id = ui.scope_id().with("drag");
+    let (background, inset) = if cfg!(target_os = "macos") {
+        if ui.input(|i| i.viewport().fullscreen == Some(true)) {
+            return 0.;
+        }
+        // AppKit 调整窗口时会重新布局原生按钮。按系统点留位，避免缩小界面时遮住返回按钮。
+        let zoom = ui.ctx().zoom_factor();
+        frame.set_traffic_lights_position(ui.ctx(), bar.y_range(), 18. / zoom);
+        let inset = 82. / zoom;
+        bar.min.x += inset;
+        (ui.interact(bar, id, egui::Sense::CLICK), inset)
+    } else if cfg!(windows) {
+        (
+            ui.interact(bar, id, egui::Sense::CLICK | egui::Sense::DRAG),
+            0.,
+        )
+    } else {
+        return 0.;
+    };
+    // AppKit 从按下事件开始拖动。只接收背景点击，避免从按钮或标签上拖走窗口。
+    let start = if cfg!(target_os = "macos") {
+        background.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())
+    } else {
+        background.drag_started()
+    };
+    if start {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if background.double_clicked() {
+        maximize(ui);
+    }
+    inset
 }
 
 fn maximize(ui: &Ui) {

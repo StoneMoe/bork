@@ -79,6 +79,12 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .with_decorations(!cfg!(windows) || engine.is_err())
         .with_inner_size([900.0, 620.0])
         .with_min_inner_size([800.0, 600.0]);
+    // 保留系统窗口按钮，让大厅和房间顶栏占用原生标题栏的空间。
+    #[cfg(target_os = "macos")]
+    let viewport = viewport
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false);
     let mut options = eframe::NativeOptions {
         viewport,
         centered: true,

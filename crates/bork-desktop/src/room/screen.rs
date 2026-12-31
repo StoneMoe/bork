@@ -85,7 +85,12 @@ impl App {
         let preview = !full && self.room.view == RoomView::Members;
         let remote = owner != room.id;
         // 先注册画面，再注册底栏控件。点分享者或全屏按钮不能同时触发放大。
-        let picture = ui.interact(rect, ui.scope_id().with("picture"), Sense::CLICK);
+        let sense = if preview {
+            Sense::click()
+        } else {
+            Sense::CLICK
+        };
+        let picture = ui.interact(rect, ui.scope_id().with("picture"), sense);
         let mut left = control_bar(rect, full);
         let buttons = self.video_buttons(ui, &mut left, preview, remote);
         // 放大后也只让左下角的分享者按钮响应点击，避免空白区域挡住双击全屏。
@@ -117,13 +122,12 @@ impl App {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| self.sharer_menu(ui, room, sharers, owner, opened));
         }
-        let [full_clicked, other_clicked] =
-            buttons.map(|b| b.is_some_and(|b| b.response.clicked()));
+        let [full_clicked, chat_clicked] = buttons.map(|b| b.is_some_and(|b| b.response.clicked()));
         if full_clicked || (remote && !preview && picture.double_clicked()) {
             self.room.set_fullscreen(ui.ctx(), !full);
         } else if preview {
-            self.preview_action(ui, picture, other_clicked);
-        } else if other_clicked {
+            self.preview_action(ui, picture);
+        } else if chat_clicked {
             self.room.toggle_fullscreen_chat(ui.ctx());
         }
     }
@@ -137,14 +141,8 @@ impl App {
     ) -> [Option<VideoButton>; 2] {
         let lang = self.lang();
         let mut button = |icon, label| Some(VideoButton::new(ui, left, icon, label));
-        if preview {
-            let full = if remote {
-                button(Icon::Expand, lang.t("全屏", "Fullscreen"))
-            } else {
-                None
-            };
-            let expand = button(Icon::Enlarge, lang.t("放大", "Expand"));
-            return [full, expand];
+        if preview && remote {
+            return [button(Icon::Expand, lang.t("全屏", "Fullscreen")), None];
         }
         if !self.room.fullscreen {
             return [None, None];
@@ -161,12 +159,16 @@ impl App {
         [exit, chat]
     }
 
-    fn preview_action(&mut self, ui: &Ui, picture: Response, expand: bool) {
-        if expand || picture.clicked() {
+    fn preview_action(&mut self, ui: &Ui, picture: Response) {
+        let label = self
+            .lang()
+            .t("在窗口内放大共享画面", "Expand shared screen in window");
+        accessible(ui, &picture, label);
+        if picture.clicked() {
             self.room.view = RoomView::VideoWithChat;
             ui.ctx().request_discard("在房间窗口内放大共享画面");
         }
-        if picture.hovered() {
+        if picture.hovered() || picture.has_focus() {
             ui.painter().rect_stroke(
                 picture.rect,
                 VIEWER_RADIUS,
@@ -174,9 +176,7 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         }
-        picture
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.lang().t("在窗口内放大", "Expand in window"));
+        picture.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
 
     fn sharer_menu(
@@ -300,26 +300,21 @@ fn controls_visible(ui: &Ui, rect: Rect, bar: Rect) -> bool {
 }
 
 struct VideoButton {
-    icon: Option<Icon>,
-    text: Arc<egui::Galley>,
+    icon: Icon,
+    text: Option<Arc<egui::Galley>>,
     response: Response,
 }
 
 impl VideoButton {
     fn new(ui: &Ui, left: &mut Rect, icon: Icon, label: &str) -> Self {
-        let large = left.height() > 30.;
-        let font = egui::FontId::proportional(if large { 14. } else { 12. });
-        let text = ui
-            .painter()
-            .layout_no_wrap(label.into(), font, Color32::WHITE);
-        // 英文按钮在窄预览中只显示文字，给分享者名称和切换箭头留出位置。
-        let icon = (large || text.size().x <= 32.).then_some(icon);
-        let padding = match (large, icon.is_some()) {
-            (true, _) => 42.,
-            (false, true) => 30.,
-            (false, false) => 14.,
-        };
-        let width = text.size().x + padding;
+        let text = (icon != Icon::Expand).then(|| {
+            ui.painter().layout_no_wrap(
+                label.into(),
+                egui::FontId::proportional(14.),
+                Color32::WHITE,
+            )
+        });
+        let width = text.as_ref().map_or(left.height(), |t| t.size().x + 42.);
         let (rest, target) = left.split_left_right_at_x(left.right() - width);
         *left = rest;
         let response = ui.interact(target, ui.scope_id().with(label), Sense::click());
@@ -337,15 +332,14 @@ impl VideoButton {
             ui.painter()
                 .rect_filled(rect, 6, Color32::from_white_alpha(48));
         }
-        let mut at = rect.center() - self.text.size() / 2.;
-        if let Some(icon) = self.icon {
-            let large = rect.height() > 30.;
-            let (pad, size) = if large { (10., 18.) } else { (5., 16.) };
-            let center = rect.left_center() + vec2(pad + size / 2., 0.);
-            icon.paint(ui.painter(), center, size, Color32::WHITE);
-            at.x = rect.right() - pad - self.text.size().x;
-        }
-        ui.painter().galley(at, self.text.clone(), Color32::WHITE);
+        let center = if let Some(text) = &self.text {
+            let at = rect.right_center() - vec2(10. + text.size().x, text.size().y / 2.);
+            ui.painter().galley(at, text.clone(), Color32::WHITE);
+            rect.left_center() + vec2(19., 0.)
+        } else {
+            rect.center()
+        };
+        self.icon.paint(ui.painter(), center, 18., Color32::WHITE);
     }
 }
 

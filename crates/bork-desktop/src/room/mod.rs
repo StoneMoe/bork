@@ -6,7 +6,7 @@ mod files;
 mod folder;
 mod layout;
 pub(crate) use files::failure as file_failure;
-pub(crate) use layout::SIDEBAR_WIDTH;
+pub(crate) use layout::{MIN_TABS_WIDTH, SIDEBAR_WIDTH};
 mod members;
 #[cfg(windows)]
 mod picker;
