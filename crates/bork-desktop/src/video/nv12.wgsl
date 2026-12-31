@@ -1,4 +1,4 @@
-// NV12 按 BT.709 有限范围采样。直接在浮窗或全屏区域做缩放和颜色转换。
+// NV12 按 BT.709 有限范围采样。直接在画面区域做缩放和颜色转换。
 @group(0) @binding(0) var luma: texture_2d<f32>;
 @group(0) @binding(1) var chroma: texture_2d<f32>;
 @group(0) @binding(2) var linear: sampler;

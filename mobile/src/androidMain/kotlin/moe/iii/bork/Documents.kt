@@ -1,11 +1,14 @@
 package moe.iii.bork
 
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import kotlinx.coroutines.*
+import moe.iii.bork.bindings.ClientException
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 // Android 文档可能来自云盘。发送前复制到只读的私有快照，接收文件通过摘要校验后才写入目标目录。
 internal class Documents(private val app: BorkApplication, private val scope: CoroutineScope) {
@@ -13,8 +16,16 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
     private val work = Dispatchers.IO.limitedParallelism(2)
     private val pending = mutableMapOf<String, Copy>()
     private val retry = mutableMapOf<String, Copy>()
+    private val savedFolders = mutableMapOf<String, Uri>()
     private var report: ByteArray? = null
-    var sendingTo: String? = null
+    private class Target(val room: String, val peer: String?)
+    private var sendingTo: Target? = null
+
+    fun pickSource(room: String, peer: String?) {
+        val activity = app.activity ?: return
+        sendingTo = Target(room, peer)
+        activity.pickFile.launch(arrayOf("*/*"))
+    }
 
     fun saveDiagnostics() {
         // 打开系统选择器会让应用进入后台，先取得用户点击时的诊断信息。
@@ -56,22 +67,33 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         }
     }
 
+    private val transferCache by lazy {
+        // 首次收发在文件线程清理上次进程留下的副本、硬链接和索引。lazy 让并发任务等待同一次清理。
+        val root = app.cacheDir.toPath().resolve("bork-transfers")
+        if (Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+        root
+    }
+
     private fun temp(name: String, tree: Uri? = null): Copy {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
-        val dir = Files.createTempDirectory(app.cacheDir.toPath(), "transfer-").toFile()
+        val dir = Files.createTempDirectory(Files.createDirectories(transferCache), "transfer-").toFile()
         return Copy(File(dir, name), tree)
     }
 
     fun send(uris: List<Uri>) {
-        val peer = sendingTo ?: return
+        val target = sendingTo ?: return
         sendingTo = null
-        if (uris.isEmpty()) return
-        stage(uris) { uri ->
+        if (uris.isEmpty() || app.model.roomId != target.room) return
+        stage(target.room, uris) { uri ->
             val name = displayName(uri) ?: "file"
             val copy = temp(name)
             try {
                 importFile(uri, copy.path)
-                app.client.offerFile(peer, copy.path.absolutePath) to copy
+                app.client.shareFile(target.room, target.peer, copy.path.absolutePath) to copy
             } catch (e: Exception) {
                 copy.clean()
                 throw e
@@ -80,19 +102,14 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
     }
 
     fun receive(tree: Uri?) {
-        val files = app.model.takeFolderSelection()
+        val file = app.model.takeFolderSelection() ?: return
+        val room = app.model.roomId ?: return
         if (tree == null) return
-        val single = files.singleOrNull()
-        if (single != null) {
-            retry.remove(single.id)?.let {
-                save(single.id, it, tree)
-                return
-            }
-        }
-        stage(files) { file ->
-            val copy = temp(file.name, tree)
+        retry.remove(file.id)?.let { return save(file.id, it, tree) }
+        stage(room, listOf(tree)) { destination ->
+            val copy = temp(file.name, destination)
             try {
-                app.client.acceptFile(file.id, copy.path.absolutePath)
+                app.client.acceptFile(room, file.id, copy.path.absolutePath)
                 file.id to copy
             } catch (e: Exception) {
                 copy.clean()
@@ -101,25 +118,32 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         }
     }
 
-    private fun <T> stage(items: List<T>, action: (T) -> Pair<String, Copy>) {
-        val room = app.model.roomId ?: return
+    fun showSavedFile(id: String) {
+        // 只请求文件管理器显示目标目录，不把收到的文件交给其他程序执行。
+        runCatching {
+            val tree = checkNotNull(savedFolders[id])
+            val folder = DocumentsContract.buildDocumentUri(checkNotNull(tree.authority), DocumentsContract.getTreeDocumentId(tree))
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
+            checkNotNull(app.activity).startActivity(intent)
+        }.onFailure { app.model.notifyUser("openFolderFailed") }
+    }
+
+    private fun stage(room: String, uris: List<Uri>, action: (Uri) -> Pair<String, Copy>) {
         scope.launch {
-            var opened = false
-            for (item in items) {
-                if (app.model.roomId != room) break
-                val (id, copy) = runCatching { withContext(work) { action(item) } }
-                    .onFailure { app.model.notifyUser("file") }
+            for (uri in uris) {
+                val before = app.model.state.room
+                if (before?.id != room) break
+                val (id, copy) = runCatching { withContext(work) { action(uri) } }
+                    .onFailure { error ->
+                        if (app.model.roomId == room) app.model.notifyUser((error as? ClientException.File)?.code ?: "file")
+                    }
                     .getOrNull() ?: continue
                 if (app.model.roomId != room) {
                     withContext(work) { copy.clean() }
                     break
                 }
-                pending[id] = copy
-                if (copy.destination == null && !opened) {
-                    app.open(Page.Files)
-                    opened = true
-                }
-                refresh()
+                pending.put(id, copy)?.let { old -> scope.launch(work) { old.clean() } }
+                refresh(before, registering = true)
             }
         }
     }
@@ -140,20 +164,36 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         }
     }
 
-    fun refresh() {
-        if (!app.model.inRoom) {
+    fun refresh(previous: Room?, registering: Boolean = false) {
+        if (previous != null && previous.id != app.model.roomId) {
             sendingTo = null
+            savedFolders.clear()
             retry.values.forEach { copy -> scope.launch(work) { copy.clean() } }
             retry.clear()
+        }
+        if (savedFolders.isNotEmpty() && previous?.files != app.model.state.room?.files) {
+            savedFolders.keys.retainAll(app.model.state.room?.files.orEmpty().map { it.id })
         }
         val iterator = pending.iterator()
         while (iterator.hasNext()) {
             val (id, copy) = iterator.next()
-            val status = app.model.transferStatus(id)
-            if (app.model.inRoom && status !in terminal) continue
+            val status = app.model.transferResult(id, previous, registering) ?: continue
             iterator.remove()
-            if (status == "completed" && copy.destination != null) save(id, copy, copy.destination)
-            else scope.launch(work) { copy.clean() }
+            val tree = copy.destination
+            when {
+                tree != null && status == "completed" -> save(id, copy, tree)
+                tree != null && status == "evicted" && previous != null -> checkDownload(id, copy, tree, previous)
+                else -> scope.launch(work) { copy.clean() }
+            }
+        }
+    }
+
+    private fun checkDownload(id: String, copy: Copy, tree: Uri, previous: Room) {
+        scope.launch {
+            // 引擎校验通过后才将临时文件提交到本次接收的独占路径。
+            val committed = withContext(work) { copy.path.isFile }
+            if (committed && app.model.restoreDownload(id, previous)) save(id, copy, tree)
+            else withContext(work) { copy.clean() }
         }
     }
 
@@ -163,6 +203,7 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         scope.launch {
             val result = runCatching { withContext(work) { export(copy.path, tree) } }
             val current = room == app.model.roomId
+            if (current && result.isSuccess) savedFolders[id] = tree
             if (current) app.model.saveResult(id, result.getOrNull())
             if (current && result.isFailure) retry[id] = copy
             else withContext(work) { copy.clean() }
@@ -187,9 +228,5 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         }
         // 文档提供方可能为重名文件改名。查询失败不影响已写完的文档。
         return runCatching { displayName(uri) }.getOrNull() ?: path.name
-    }
-
-    companion object {
-        private val terminal = setOf("completed", "failed", "rejected", "canceled")
     }
 }

@@ -179,7 +179,7 @@ fn target(executable: &Path) -> Option<Target> {
     let uid = unsafe { libc::geteuid() };
     let file = executable.metadata().ok()?;
     let folder = executable.parent()?.metadata().ok()?;
-    // 只更新用户自己的便携文件。系统目录和包管理器安装的版本交给原渠道。
+    // 程序和所在目录必须归当前用户，目录不能允许其他人写入。
     if uid == 0 || uid != unsafe { libc::getuid() } || file.uid() != uid || folder.uid() != uid {
         return None;
     }

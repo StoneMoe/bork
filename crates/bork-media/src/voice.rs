@@ -1,4 +1,5 @@
 use crate::{Error, Gain, PcmFrame, SAMPLE_RATE, SILENCE, StereoFrame, echo::Echo};
+use bork_core::protocol::MEDIA_PAYLOAD;
 use bytes::Bytes;
 use nnnoiseless::DenoiseState;
 use opus::{Application, Bitrate, Channels};
@@ -8,17 +9,30 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    pub const DEFAULT_KBPS: u8 = 48;
+
     pub fn voice() -> Result<Self, Error> {
         let mut codec = opus::Encoder::new(SAMPLE_RATE as u32, Channels::Mono, Application::Voip)?;
-        // 10 ms 单声道帧在原码率下没有带内纠错数据。保留短帧，为全频语音和冗余留出空间。
-        codec.set_bitrate(Bitrate::Bits(48_000))?;
         codec.set_complexity(5)?;
         codec.set_vbr(true)?;
         codec.set_vbr_constraint(true)?;
         codec.set_inband_fec(true)?;
-        codec.set_packet_loss_perc(5)?;
         codec.set_dtx(true)?;
-        Ok(Self { codec })
+        let mut voice = Self { codec };
+        voice.set_voice_rate(Self::DEFAULT_KBPS)?;
+        Ok(voice)
+    }
+
+    pub fn set_voice_rate(&mut self, kbps: u8) -> Result<(), Error> {
+        // 短帧低码率时，沿用 5% 的丢包预期可能使 Opus 不再提供带内纠错。
+        let loss = match kbps {
+            Self::DEFAULT_KBPS => 5,
+            ..=21 => 15,
+            _ => 10,
+        };
+        self.codec
+            .set_bitrate(Bitrate::Bits(i32::from(kbps) * 1000))?;
+        self.codec.set_packet_loss_perc(loss)
     }
 
     pub fn encode(&mut self, frame: &PcmFrame) -> Result<Option<Bytes>, Error> {
@@ -28,6 +42,24 @@ impl Encoder {
     pub fn reset(&mut self) -> Result<(), Error> {
         self.codec.reset_state()
     }
+}
+
+/// 将相邻的 10 ms 麦克风帧封装成一个包。Opus 模式或带宽不同的帧不能合并。
+pub fn pack_voice(frames: &[&[u8]]) -> Option<Bytes> {
+    if !(2..=crate::MAX_VOICE_FRAMES).contains(&frames.len()) {
+        return None;
+    }
+    let mut out = [0; MEDIA_PAYLOAD];
+    let mut rp = opus::Repacketizer::new().ok()?;
+    let mut packet = rp.begin();
+    for frame in frames {
+        packet.cat(frame).ok()?;
+    }
+    if packet.get_nb_frames() != frames.len() {
+        return None;
+    }
+    let n = packet.out(&mut out).ok()?;
+    Some(Bytes::copy_from_slice(&out[..n]))
 }
 
 pub struct SystemEncoder {
@@ -66,7 +98,7 @@ impl SystemEncoder {
 }
 
 fn encode(codec: &mut opus::Encoder, samples: &[f32]) -> Result<Option<Bytes>, Error> {
-    let mut buffer = [0; 1151];
+    let mut buffer = [0; MEDIA_PAYLOAD];
     let n = codec.encode_float(samples, &mut buffer)?;
     if n == 0 || codec.get_in_dtx()? {
         return Ok(None);

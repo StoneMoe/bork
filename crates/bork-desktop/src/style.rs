@@ -199,6 +199,24 @@ pub fn sync_strokes(ctx: &egui::Context) {
     });
 }
 
+pub fn progress_ring(ui: &Ui, center: egui::Pos2, radius: f32, progress: f32) {
+    let accent = colors(ui).accent;
+    let painter = ui.painter();
+    let track = Stroke::new(2., accent.gamma_multiply(0.22));
+    // egui 在圆周外侧描边，进度弧则沿路径居中描边。
+    painter.circle_stroke(center, radius - track.width * 0.5, track);
+    if progress <= 0. {
+        return;
+    }
+    let points = (0..=32)
+        .map(|i| {
+            let angle = std::f32::consts::TAU * (i as f32 / 32. * progress - 0.25);
+            center + egui::Vec2::angled(angle) * radius
+        })
+        .collect();
+    painter.line(points, Stroke::new(track.width, accent));
+}
+
 pub fn truncated(
     ui: &Ui,
     label: impl Into<egui::RichText>,
@@ -206,14 +224,20 @@ pub fn truncated(
     color: Color,
     width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob {
-        break_on_newline: false,
-        wrap: egui::text::TextWrapping::truncate_at_width(width),
-        ..Default::default()
-    };
+    let mut job = egui::text::LayoutJob::default();
     label
         .into()
         .color(color)
         .append_to(&mut job, ui.style(), font.into(), egui::Align::Center);
+    truncate_job(ui, job, width)
+}
+
+pub fn truncate_job(
+    ui: &Ui,
+    mut job: egui::text::LayoutJob,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    job.break_on_newline = false;
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     ui.painter().layout_job(job)
 }

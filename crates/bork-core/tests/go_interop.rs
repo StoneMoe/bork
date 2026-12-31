@@ -77,14 +77,15 @@ fn go_hello_and_encrypted_ping_pong() {
         "33c22adfc1fa994aa2d1c25982f938e559356ec9d05bc2eb",
     ))
     .unwrap();
-    assert_eq!(responder.pong(sequence).unwrap(), pong);
+    assert_eq!(responder.pong(sequence, None).unwrap(), pong);
     let mut damaged = pong.clone();
     *damaged.last_mut().unwrap() ^= 1;
     assert_eq!(session.open_control(&damaged), None);
     assert_eq!(
         session.open_control(&pong),
         Some(Control::Pong {
-            ping_sequence: sequence
+            ping_sequence: sequence,
+            reception: None,
         })
     );
     assert_eq!(session.open_control(&pong), None);

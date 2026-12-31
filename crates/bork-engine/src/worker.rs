@@ -1,5 +1,5 @@
 use crate::audio::{self, Audio};
-use crate::files::Files;
+use crate::files::{FileCleanup, Files};
 use crate::network::{Incoming, Network};
 use crate::screen::{Screens, Signal};
 use crate::{
@@ -13,9 +13,16 @@ use bork_core::{
 };
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout};
+
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 struct Active {
     local: Arc<LocalRoom>,
@@ -61,6 +68,7 @@ impl Active {
             listen: self.net.endpoint.addr,
             members,
             transfers: self.core.transfers().cloned().collect(),
+            chat: self.core.chat().clone(),
             share: self.screens.status.clone(),
             watching: self.screens.selected(),
             stage: self.net.stage(connected, !self.core.hints().is_empty()),
@@ -96,23 +104,32 @@ impl Active {
 
     fn file_command(&mut self, command: Command) -> Result<(), Error> {
         let (request, attachment) = match command {
-            Command::OfferFile { id, peer, path } => {
+            Command::OfferFile { room, .. } | Command::AcceptFile { room, .. }
+                if room != self.local.peer_id() =>
+            {
+                return Err(Error::NotJoined);
+            }
+            Command::OfferFile { id, peer, path, .. } => {
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or(Error::File(FileError::InvalidName))?
                     .to_owned();
                 (
-                    FileCommand::Offer { id, peer, name },
+                    FileCommand::Offer {
+                        id,
+                        peer,
+                        name,
+                        sent_at: unix_millis(),
+                    },
                     Some((id, path, crate::SaveMode::Create)),
                 )
             }
-            Command::AcceptFile { id, path, mode } => {
+            Command::AcceptFile { id, path, mode, .. } => {
                 (FileCommand::Accept(id), Some((id, path, mode)))
             }
             Command::RejectFile(id) => (FileCommand::Reject(id), None),
             Command::CancelFile(id) => (FileCommand::Cancel(id), None),
-            Command::DismissFile(id) => (FileCommand::Dismiss(id), None),
             _ => unreachable!(),
         };
         self.core
@@ -127,6 +144,7 @@ impl Active {
 
     fn dispatch(&mut self) -> bool {
         let mut changed = false;
+        let mut cleanup = FileCleanup::default();
         for action in self.actions.drain(..) {
             match action {
                 Action::Send {
@@ -138,18 +156,27 @@ impl Active {
                     targets,
                     packet,
                     deadline,
+                    parity,
                 } => {
-                    self.net.endpoint.enqueue_video(targets, packet, deadline);
+                    self.net
+                        .endpoint
+                        .enqueue_video(targets, packet, deadline, parity);
                 }
                 Action::Changed => changed = true,
                 Action::VoiceTargets(available) => self.audio.set_voice_targets(available),
+                // Opus 停讲时仍有心跳。没有音频占用出口时，队列变短不能说明带宽已恢复。
+                Action::VoiceFeedback(_) if !self.net.endpoint.audio_active() => {}
+                Action::VoiceFeedback(feedback) => {
+                    self.audio
+                        .voice_feedback(feedback, self.net.endpoint.bulk_constrained());
+                }
                 Action::RequestKeyFrame => self.screens.request_key(),
                 Action::Forget(id) => {
                     self.audio.forget(id);
                     changed = true;
                 }
                 Action::Audio(packet) => self.audio.receive(packet),
-                Action::FileIo(id, job) => self.files.run(id, job),
+                Action::FileIo(id, job) => self.files.run(id, job, &mut cleanup),
                 Action::Video {
                     source,
                     screen,
@@ -367,7 +394,7 @@ impl Active {
 
     async fn process(&mut self, snapshot: &Snapshot) -> io::Result<bool> {
         let mut buf = [0; MAX_DATAGRAM + 1];
-        let deadline = self.core.next_deadline();
+        let deadline = self.net.endpoint.prepare_bulk(&mut self.core);
         tokio::select! {
             biased;
             _ = sleep_until(deadline.into()) => Ok(self.apply(Input::Tick)),
@@ -381,12 +408,7 @@ impl Active {
                 Incoming::Packet(from, n) => Ok(self.apply(Input::Packet { from, data: &buf[..n] })),
                 Incoming::Discovery(input) => Ok(self.apply(input) || self.stage_changed(snapshot)),
                 Incoming::Status => Ok(self.stage_changed(snapshot)),
-                Incoming::Sent => {
-                    #[cfg(windows)]
-                    if self.recover_static_frame() { return Ok(true); }
-                    self.net.endpoint.probe_upload(&mut self.core);
-                    Ok(false)
-                }
+                Incoming::Flush => Ok(self.dispatch()),
             }
         }
     }
@@ -558,10 +580,25 @@ impl Worker {
                 self.system_language = name;
                 Ok(())
             }
+            Command::SendChat {
+                room,
+                peer,
+                text,
+                image,
+            } => {
+                let active = self
+                    .active
+                    .as_mut()
+                    .filter(|active| active.local.peer_id() == room)
+                    .ok_or(Error::NotJoined)?;
+                active
+                    .core
+                    .send_chat(Instant::now(), unix_millis(), peer, text, image)
+                    .map_err(Error::Chat)
+            }
             file @ (Command::OfferFile { .. }
             | Command::AcceptFile { .. }
             | Command::CancelFile(_)
-            | Command::DismissFile(_)
             | Command::RejectFile(_)) => self
                 .active
                 .as_mut()

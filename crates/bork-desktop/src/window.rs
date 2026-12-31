@@ -5,7 +5,7 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::{DeviceEvent, DeviceId, StartCause, TouchPhase, WindowEvent},
+    event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
     window::WindowId,
 };
@@ -13,6 +13,28 @@ use winit::{
 pub fn repaint_once(ctx: &egui::Context) {
     // egui 会为立即刷新补画一帧。引擎快照和视频画面已经就绪，只需绘制一次。
     ctx.request_repaint_after(Duration::from_millis(1));
+}
+
+#[derive(Clone, Default)]
+struct RemoteVideo;
+
+pub fn mark_remote_video_visible(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, RemoteVideo));
+}
+
+fn next_interval(ctx: &egui::Context) -> Duration {
+    // 每帧取走标记，关闭共享或切回本机预览后自然恢复后台上限。
+    let watching = ctx.data_mut(|data| data.remove_temp::<RemoteVideo>(egui::Id::NULL).is_some());
+    ctx.input(|i| {
+        if i.is_scrolling() {
+            // 一次滚轮输入可以产生多帧平滑滚动。
+            Duration::ZERO
+        } else if i.focused || watching {
+            Duration::from_secs(1) / 30
+        } else {
+            Duration::from_secs(1) / 10
+        }
+    })
 }
 
 pub fn run(
@@ -89,26 +111,30 @@ impl Window<'_> {
         self.app
             .window_event(events, id, WindowEvent::RedrawRequested);
         self.last_frame = now;
-        self.interval = Duration::from_secs(1) / ctx.input(|i| if i.focused { 30 } else { 10 });
+        self.interval = next_interval(ctx);
     }
 }
 
 impl ApplicationHandler<UserEvent> for Window<'_> {
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         use WindowEvent::*;
-        // 只提前有输入的这一帧。鼠标停在控件上不会让共享和动画持续以 60 FPS 绘制。
+        // 交互帧直接交给垂直同步，窗口跨屏时由系统选择同步的显示器。
         match &event {
             RedrawRequested if let Some(ctx) = self.ctx.get() => {
                 return self.redraw(events, id, ctx);
             }
-            Focused(_) | Resized(_) | MouseInput { .. } | Ime(_) | CloseRequested => {
+            Focused(_)
+            | Resized(_)
+            | MouseInput { .. }
+            | Ime(_)
+            | CloseRequested
+            | CursorMoved { .. }
+            | CursorLeft { .. }
+            | MouseWheel { .. }
+            | Touch(_) => {
                 self.interval = Duration::ZERO;
             }
             KeyboardInput { event, .. } if !event.repeat => self.interval = Duration::ZERO,
-            Touch(t) if t.phase != TouchPhase::Moved => self.interval = Duration::ZERO,
-            CursorMoved { .. } | CursorLeft { .. } | MouseWheel { .. } | Touch(_) => {
-                self.interval = self.interval.min(Duration::from_secs(1) / 60);
-            }
             _ => {}
         }
         self.app.window_event(events, id, event);

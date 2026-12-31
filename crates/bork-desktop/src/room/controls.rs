@@ -1,4 +1,4 @@
-use super::{files::file_note, members::slash};
+use super::{RoomView, members::slash};
 use crate::{
     app::App,
     icons::{Icon, accessible},
@@ -10,6 +10,8 @@ use eframe::egui::{
     self, Align, Align2, FontId, Layout, Rect, Sense, StrokeKind, Ui, UiBuilder, vec2,
 };
 
+const GAIN_POPUP_SIZE: egui::Vec2 = vec2(178., 46.);
+
 pub(super) struct Gain {
     capture: bool,
     draft: u16,
@@ -17,53 +19,101 @@ pub(super) struct Gain {
 
 impl App {
     pub(super) fn controls(&mut self, ui: &mut Ui, room: &RoomSnapshot) {
-        let lang = self.lang();
-        let width = 136.5;
-        ui.spacing_mut().item_spacing.x = 7.;
+        let row = Rect::from_center_size(ui.max_rect().center(), vec2(216., 40.));
+        let mut bar = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        bar.spacing_mut().item_spacing.x = 4.;
+        #[cfg(not(windows))]
+        {
+            let _ = room;
+            bar.add_space((row.width() - 84.) / 2.);
+        }
+        self.voice(&mut bar, true);
+        self.voice(&mut bar, false);
         #[cfg(windows)]
         {
-            let sharing = room.share.screen.is_some() || room.share.starting;
-            let (icon, title, note) = if sharing {
-                (
-                    Icon::Share,
-                    lang.t("停止分享", "Stop sharing"),
-                    if room.share.starting {
-                        lang.t("正在启动…", "Starting…")
-                    } else if room.share.screen.is_some_and(|s| s.paused) {
-                        lang.t("等待网络恢复", "Auto-paused")
-                    } else {
-                        lang.t("正在分享画面", "Sharing now")
-                    },
-                )
+            let (divider, _) = bar.allocate_exact_size(vec2(8., 20.), Sense::hover());
+            bar.painter()
+                .vline(divider.center().x, divider.y_range(), colors(&bar).border);
+            self.share_control(&mut bar, room);
+        }
+    }
+
+    #[cfg(windows)]
+    fn share_control(&mut self, ui: &mut Ui, room: &RoomSnapshot) {
+        let lang = self.lang();
+        let sharing = room.share.screen.is_some() || room.share.starting;
+        let title = if sharing {
+            lang.t("停止分享", "Stop sharing")
+        } else {
+            lang.t("分享屏幕", "Share screen")
+        };
+        let status = if room.share.starting {
+            Some(lang.t("正在启动…", "Starting…"))
+        } else if room.share.screen.is_some_and(|s| s.paused) {
+            Some(lang.t("等待网络恢复", "Auto-paused"))
+        } else {
+            None
+        };
+        let hint = status.unwrap_or(if sharing {
+            lang.t("正在分享画面", "Sharing now")
+        } else {
+            lang.t("选择窗口或屏幕", "Pick a source")
+        });
+        let r = share_button(ui, title, hint, status, sharing);
+        if r.clicked() {
+            if sharing {
+                self.execute(Command::StopScreen);
             } else {
-                (
-                    Icon::Share,
-                    lang.t("屏幕分享", "Share screen"),
-                    lang.t("选择窗口或屏幕", "Pick a source"),
-                )
-            };
-            if feature(ui, icon, title, note, sharing, width).clicked() {
-                if sharing {
-                    self.execute(Command::StopScreen);
-                } else {
-                    self.room.picker = Some(super::picker::SourcePicker::open(ui.ctx()));
-                }
+                self.room.picker = Some(super::picker::SourcePicker::open(ui.ctx()));
             }
         }
-        let (note, has_incoming) = file_note(&room.transfers, lang);
-        let file = feature(
-            ui,
-            Icon::File,
-            lang.t("文件分享", "Files"),
-            &note,
-            has_incoming,
-            width,
-        );
-        self.files(&file, room);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            self.voice(ui, false);
-            self.voice(ui, true);
-        });
+    }
+
+    pub(crate) fn chat_toggle(&mut self, ui: &mut Ui, room: &RoomSnapshot) {
+        let lang = self.lang();
+        let p = colors(ui);
+        let collapsed = self.room.view == RoomView::VideoOnly;
+        let chat = &self.room.chat;
+        // 打开聊天时由回到底部按钮显示未读，避免两个入口重复提醒。
+        let unread = if collapsed { chat.unread(room) } else { 0 };
+        let draft = unread == 0 && collapsed && chat.has_draft();
+        let open = lang.t("展开聊天", "Open chat");
+        let hint = if unread > 0 {
+            format!("{open} · {unread} {}", lang.t("条未读消息", "unread"))
+        } else if draft {
+            format!("{open} · {}", lang.t("有未发送的草稿", "Unsent draft"))
+        } else if collapsed {
+            open.into()
+        } else {
+            lang.t("收起聊天", "Hide chat").into()
+        };
+        let icon = if collapsed {
+            Icon::Chat
+        } else {
+            Icon::HideChat
+        };
+        let toggle = icon.button(ui, &hint);
+        if unread > 0 {
+            let count = ui
+                .painter()
+                .layout_no_wrap(unread.to_string(), bold(9.), p.bg);
+            let width = (count.size().x + 6.).max(14.);
+            let badge =
+                Rect::from_min_size(toggle.rect.right_top() - vec2(width, 0.), vec2(width, 14.));
+            ui.painter().rect_filled(badge, 7, p.accent);
+            ui.painter()
+                .galley(badge.center() - count.size() / 2., count, p.bg);
+        } else if draft {
+            ui.painter()
+                .circle_filled(toggle.rect.right_top() + vec2(-7., 7.), 3., p.muted);
+        }
+        if toggle.clicked() {
+            self.room.toggle_video_chat(ui.ctx());
+        }
     }
 
     fn voice(&mut self, ui: &mut Ui, capture: bool) {
@@ -142,9 +192,13 @@ impl App {
                     capture_allowed: settings.allow_capture,
                 });
             }
-            r.on_disabled_hover_text(hint);
+            r.on_hover_text(hint).on_disabled_hover_text(hint);
             return;
         }
+        // 靠近窗口底部时，egui 会将提示放到按钮上方。给音量条留出空间。
+        egui::Tooltip::for_enabled(&r)
+            .gap(GAIN_POPUP_SIZE.y + 4.)
+            .show(|ui| ui.label(hint));
         if r.clicked() {
             self.toggle(capture, muted);
         }
@@ -158,11 +212,8 @@ impl App {
         let Some(editor) = self.room.gain.as_mut().filter(|g| g.capture == capture) else {
             return;
         };
-        let popup = Rect::from_min_size(r.rect.right_top() - vec2(178., 46.), vec2(178., 38.));
-        let slider = gain_slider(ui, popup, label, &mut editor.draft);
-        let mut corridor = popup;
-        corridor.max.y = r.rect.top();
-        let inside = ui.rect_contains_pointer(corridor);
+        let popup = editor.popup(ui, r.rect, label);
+        let slider = popup.inner;
         if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
             let mut audio = settings.clone();
             if capture {
@@ -172,7 +223,8 @@ impl App {
             }
             self.execute(Command::SetAudio(audio));
         }
-        if !active && !inside && !slider.dragged() && !slider.has_focus() {
+        if !active && !popup.response.contains_pointer() && !slider.dragged() && !slider.has_focus()
+        {
             self.room.gain = None;
             ui.ctx().request_repaint();
         }
@@ -192,65 +244,45 @@ impl App {
     }
 }
 
-fn feature(
+#[cfg(windows)]
+fn share_button(
     ui: &mut Ui,
-    icon: Icon,
     title: &str,
-    note: &str,
-    active: bool,
-    width: f32,
+    hint: &str,
+    status: Option<&str>,
+    sharing: bool,
 ) -> egui::Response {
     let p = colors(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 42.), Sense::click());
-    accessible(ui, &r, &format!("{title}  {note}"));
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+    accessible(ui, &r, &format!("{title} · {hint}"));
     let hover = r.hovered() || r.has_focus();
-    let (ink, stroke, fill) = match (active, icon, hover) {
-        (true, Icon::Share, _) => (
-            p.green,
-            p.green.gamma_multiply(0.34),
-            p.green.gamma_multiply(0.045),
-        ),
-        (true, _, _) => (
-            p.warning,
-            p.warning.gamma_multiply(0.50),
-            p.contrast.gamma_multiply(0.025),
-        ),
-        (_, _, true) => (
-            p.strong,
-            p.accent.gamma_multiply(0.52),
-            p.accent.gamma_multiply(0.045),
-        ),
-        _ => (
-            p.text,
-            p.contrast.gamma_multiply(0.11),
-            p.contrast.gamma_multiply(0.025),
-        ),
+    let ink = if sharing {
+        p.danger
+    } else if hover {
+        p.strong
+    } else {
+        p.text
     };
-    ui.painter()
-        .rect(rect, 8, fill, p.hairline(stroke), StrokeKind::Inside);
-    if active && matches!(icon, Icon::File) {
-        ui.painter()
-            .circle_filled(rect.right_top() + vec2(-9., 9.), 3., p.warning);
+    if hover {
+        ui.painter().rect_filled(rect, 8, ink.gamma_multiply(0.08));
     }
-    icon.paint(ui.painter(), rect.left_center() + vec2(19.5, 0.), 19., ink);
-    let text = rect.left_center() + vec2(37., 0.);
-    let painter = ui.painter().with_clip_rect(rect.shrink(5.));
-    painter.text(
-        text - vec2(0., 6.),
-        Align2::LEFT_CENTER,
-        title,
-        bold(11.),
-        ink,
-    );
-    let note = crate::style::truncated(
-        ui,
-        egui::RichText::new(note).variation("wght", 400.),
-        FontId::monospace(9.),
-        p.faint,
-        rect.width() - 44.,
-    );
-    painter.galley(text + vec2(0., 7. - note.size().y / 2.), note, p.faint);
+    let title = ui.painter().layout_no_wrap(title.into(), bold(12.), ink);
+    let center = rect.center() - vec2(0., if status.is_some() { 7. } else { 0. });
+    let icon = center - vec2((title.size().x + 6.) / 2., 0.);
+    Icon::Share.paint(ui.painter(), icon, 20., ink);
+    ui.painter()
+        .galley(icon + vec2(16., -title.size().y / 2.), title, ink);
+    if let Some(status) = status {
+        ui.painter().text(
+            rect.center() + vec2(0., 9.),
+            Align2::CENTER_CENTER,
+            status,
+            FontId::proportional(10.),
+            p.muted,
+        );
+    }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
 }
 
 fn audio_button(
@@ -266,25 +298,20 @@ fn audio_button(
     let (rect, r) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
     accessible(ui, &r, hint);
     let over = r.hovered() || r.has_focus();
-    let (ink, border) = if clipped {
-        (p.danger, p.danger)
-    } else if muted {
-        (
-            p.danger,
-            p.danger.gamma_multiply(if over { 0.52 } else { 0.34 }),
-        )
+    let ink = if clipped || muted {
+        p.danger
     } else if over {
-        (p.strong, p.accent.gamma_multiply(0.58))
+        p.strong
     } else {
-        (p.text, p.contrast.gamma_multiply(0.13))
+        p.text
     };
-    let fill = if over {
-        p.accent.gamma_multiply(0.06)
-    } else {
-        p.contrast.gamma_multiply(0.025)
-    };
-    ui.painter()
-        .rect(rect, 10, fill, p.hairline(border), StrokeKind::Inside);
+    if over {
+        ui.painter().rect_filled(rect, 8, ink.gamma_multiply(0.08));
+    }
+    if clipped {
+        ui.painter()
+            .rect_stroke(rect, 8, p.hairline(p.danger), StrokeKind::Inside);
+    }
     icon.paint(ui.painter(), rect.center(), 22., ink);
     if muted {
         slash(ui, rect.center(), 22.);
@@ -314,7 +341,27 @@ fn audio_button(
         );
     }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hint)
+}
+
+impl Gain {
+    fn popup(&mut self, ui: &Ui, button: Rect, label: &str) -> egui::InnerResponse<egui::Response> {
+        // 浮层连同按钮上方的间隙一起接管鼠标，避免误触下方的成员或分享预览。
+        let size = GAIN_POPUP_SIZE;
+        let left = if self.capture {
+            ui.max_rect().left()
+        } else {
+            ui.max_rect().right() - size.x
+        };
+        egui::Area::new(ui.make_persistent_id(("gain", self.capture)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(left, button.top() - size.y))
+            .default_size(size)
+            .show(ui.ctx(), |ui| {
+                let (mut rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                rect.max.y -= 8.;
+                gain_slider(ui, rect, label, &mut self.draft)
+            })
+    }
 }
 
 fn gain_slider(ui: &mut Ui, rect: Rect, label: &str, value: &mut u16) -> egui::Response {

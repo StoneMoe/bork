@@ -32,6 +32,7 @@ pub struct Candidate {
     pub source: Source,
     pub expires: Instant,
     pub rounds: u8,
+    recent_until: Option<Instant>, // Tracker 续期同一端点时，不能缩短或延长近期重试。
     next: Instant,
     predict_at: Instant,
     interval: Duration,
@@ -127,6 +128,8 @@ impl Room {
         {
             return None;
         }
+        let expires = self.now + hint.ttl;
+        let recent = (hint.source == Source::Recent).then_some(expires);
         if let Some(prev) = self
             .hints
             .get_mut(&address)
@@ -139,7 +142,8 @@ impl Room {
                 || (prev.source == Source::Recent && hint.source == Source::Tracker)
             {
                 prev.source = hint.source;
-                prev.expires = self.now + hint.ttl;
+                prev.expires = expires;
+                prev.recent_until = recent.or(prev.recent_until);
             }
             return None;
         }
@@ -150,7 +154,8 @@ impl Room {
             address,
             Candidate {
                 source: hint.source,
-                expires: self.now + hint.ttl,
+                expires,
+                recent_until: recent,
                 rounds: 0,
                 next: self.now,
                 interval: Duration::ZERO,
@@ -181,7 +186,7 @@ impl Room {
         self.peers.values().any(|peer| {
             peer.active
                 .iter()
-                .filter(|link| link.rtt.is_some())
+                .filter(|link| link.rtt().is_some())
                 .chain(&peer.pending)
                 .any(|link| link.accepts(Path::Direct(addr)))
         })
@@ -296,7 +301,13 @@ impl Room {
                 _ => PROBE_INTERVAL,
             }
         } else {
-            (hint.interval * 2).min(Duration::from_secs(8))
+            // 等待握手时不重复发探测，也不要把下一次机会推到握手超时很久以后。
+            let limit = if hint.recent_until.is_some_and(|until| self.now < until) {
+                PROBE_INTERVAL
+            } else {
+                Duration::from_secs(8)
+            };
+            (hint.interval * 2).min(limit)
         };
         hint.next = self.now + hint.interval;
         if !active {

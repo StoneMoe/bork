@@ -11,8 +11,9 @@ path = "src/main.rs"
 [dependencies]
 bork-engine = { path = "../bork-engine" }
 bork-update = { path = "../bork-update" }
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu", "x11", "wayland"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wgpu", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 fontique = "0.13"
 rfd = "0.18"
 same-file = "1"

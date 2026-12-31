@@ -28,8 +28,9 @@ mod worker;
 pub use api::*;
 pub use audio::{AudioDevice, AudioSettings, AudioStatus, DeviceList, enumerate as audio_devices};
 pub use bork_core::room::{
-    FileError, FileStatus, Profile, Screen, Transfer, TransferId, VideoChunk, VideoFormat,
-    VideoMeta,
+    ChatError, ChatImage, ChatMessage, ClientInfo, FileError, FileStatus, MAX_CHAT_CHARS,
+    MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGE_SIDE, PROTOCOL_VERSION, Profile, Screen, Transfer,
+    TransferId, UpdateRequired, VideoChunk, VideoFormat, VideoMeta,
 };
 pub use bork_core::room::{Member, MemberState, Path as ConnectionPath};
 pub use config::{ConfigFile, ConfigParseError, NetworkConfig, config_dir};

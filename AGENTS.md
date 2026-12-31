@@ -60,6 +60,7 @@
 | 本地发现、NAT、Tracker 和单桥 | [连接](openspec/specs/connectivity/spec.md) |
 | 信任、握手、加密、扇出与可靠消息 | [会话协议](openspec/specs/session-protocol/spec.md) |
 | 通话、静音、PTT 和负载 | [群组语音](openspec/specs/group-voice/spec.md) |
+| 房间文字、图片和临时历史 | [房间聊天](openspec/specs/room-chat/spec.md) |
 | 提议、确认和校验 | [文件传输](openspec/specs/file-transfer/spec.md) |
 | 采集、播放与恢复 | [屏幕共享](openspec/specs/screen-sharing/spec.md) |
 | 发布形式、平台和语言 | [客户端交付](openspec/specs/client-delivery/spec.md) |

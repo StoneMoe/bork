@@ -1,13 +1,14 @@
 //! 仅供本机验证。使用独立的内存配置和回环房间，截图只读取 Bork 的渲染目标。
 use super::{App, Settings};
 use crate::lobby::Page;
-use bork_engine::{Command, Engine, Language, NetworkConfig, Preferences, Theme};
+use bork_engine::{Command, Engine, Language, NetworkConfig, PROTOCOL_VERSION, Preferences, Theme};
 use eframe::egui::{Context, ViewportCommand};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Preview {
     peers: Vec<Engine>,
+    protocol: bool,
     #[cfg(windows)]
     window: Option<std::sync::mpsc::Sender<()>>,
     at: Option<Instant>,
@@ -15,14 +16,27 @@ pub(crate) struct Preview {
 }
 
 impl App {
-    pub(super) fn preview_transfers(&mut self) {
-        use bork_engine::{FileStatus, Transfer, TransferId};
-        if !self.room.preview_files {
+    pub(super) fn preview_room(&mut self) {
+        use bork_engine::{ChatMessage, FileStatus, Transfer, TransferId};
+        if !self.room.preview_files && !self.preview.protocol {
             return;
         }
         let Some(room) = std::sync::Arc::make_mut(&mut self.state).room.as_mut() else {
             return;
         };
+        if self.preview.protocol {
+            room.members
+                .sort_by(|a, b| a.state.nickname().cmp(b.state.nickname()));
+            for member in &mut room.members {
+                member.client.protocol = match member.state.nickname() {
+                    "Maya" | "北岛" => PROTOCOL_VERSION + 1,
+                    "Noah" => PROTOCOL_VERSION - 1,
+                    _ => continue,
+                };
+                member.rtt = None;
+            }
+            return;
+        }
         let files = [
             ("团建计划书.pdf", FileStatus::Completed, 2036787, 2036787),
             ("Preview.png", FileStatus::Transferring, 2036787, 1321023),
@@ -44,15 +58,33 @@ impl App {
             let id = TransferId([i as u8; 16]);
             if status == FileStatus::Completed {
                 // 示例收件使用临时目录，不读取用户的下载记录。
-                self.room.file_paths.insert(
-                    id,
-                    std::sync::Arc::new(std::env::temp_dir().join(name).into()),
-                );
+                self.room
+                    .file_paths
+                    .insert(id, std::env::temp_dir().join(name));
             }
+            let outgoing = status == FileStatus::Transferring;
+            let shared = i % 2 == 0;
+            std::sync::Arc::make_mut(&mut room.chat).push(ChatMessage {
+                sequence: i as u64 + 1,
+                author: if outgoing { room.id } else { peer.id },
+                peer: (!shared).then_some(peer.id),
+                nickname: if outgoing {
+                    "Lake"
+                } else {
+                    peer.state.nickname()
+                }
+                .into(),
+                sent_at: 1_800_000_000_000 + i as i64 * 60_000,
+                file: Some(id),
+                text: "".into(),
+                image: None,
+            });
             room.transfers.push(Transfer {
                 id,
                 peer: peer.id,
-                outgoing: status == FileStatus::Transferring,
+                outgoing,
+                shared,
+                sharing: shared && status == FileStatus::Completed,
                 name: name.into(),
                 status,
                 size,
@@ -67,6 +99,7 @@ impl App {
             return self;
         };
         let engine = &self.engine;
+        self.preview.protocol = scene.contains("protocol");
         if scene.contains("update") {
             self.updates.preview(&scene);
         }

@@ -6,14 +6,14 @@ mod android_updates;
 mod model;
 
 use bork_engine::{
-    Command, Engine, Error, Event, PeerId, Profile, RoomError, Screen, Subscription, TransferId,
-    VideoReader,
+    ChatImage, ChatMessage, Command, Engine, Error, Event, PeerId, Profile, RoomError, Screen,
+    Subscription, TransferId, VideoReader,
 };
 use bork_update::{Target, Updater};
 use data_encoding::HEXLOWER;
 use std::{
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -56,13 +56,25 @@ pub enum ClientError {
     Open,
     #[error("房间已关闭或目标已离开")]
     Unavailable,
-    #[error("无法读取或写入文件")]
-    File,
+    #[error("文件操作未完成（{code}）")]
+    File { code: String },
 }
 
 #[derive(uniffi::Object)]
 pub struct Client {
     engine: Engine,
+}
+
+impl Client {
+    fn dispatch(&self, command: Option<Command>) -> Option<String> {
+        let Some(command) = command else {
+            return Some("unavailable".into());
+        };
+        self.engine
+            .execute(command)
+            .err()
+            .map(|error| reason(error).to_owned())
+    }
 }
 
 #[uniffi::export]
@@ -81,12 +93,15 @@ impl Client {
     }
 
     pub fn snapshot(&self) -> String {
-        model::snapshot(&self.engine.snapshot())
+        model::snapshot(&self.engine.snapshot(), true)
     }
 
     pub fn subscribe(&self) -> Arc<Updates> {
         Arc::new(Updates {
-            subscription: Mutex::new(self.engine.subscribe(|| {})),
+            input: Mutex::new(UpdateInput {
+                subscription: self.engine.subscribe(|| {}),
+                chat: None,
+            }),
         })
     }
 
@@ -95,14 +110,28 @@ impl Client {
         let Ok(intent) = serde_json::from_str::<model::Intent>(&request) else {
             return Some("invalidRequest".into());
         };
-        let command = match intent.command(&self.engine.snapshot()) {
-            Some(command) => command,
-            None => return Some("unavailable".into()),
+        self.dispatch(intent.command(&self.engine.snapshot()))
+    }
+
+    pub fn send_chat_image(
+        &self,
+        room: String,
+        peer: Option<String>,
+        text: String,
+        width: u16,
+        height: u16,
+        data: Vec<u8>,
+    ) -> Option<String> {
+        let image = ChatImage {
+            width,
+            height,
+            data: data.into(),
         };
-        self.engine
-            .execute(command)
-            .err()
-            .map(|error| reason(error).to_owned())
+        self.dispatch(model::send_chat(&room, peer.as_deref(), text, Some(image)))
+    }
+
+    pub fn chat_image(&self, id: String) -> Option<Vec<u8>> {
+        model::chat_image(&self.engine.snapshot(), &id)
     }
 
     pub fn audio_session(&self, active: bool, capture_allowed: bool) -> Result<(), ClientError> {
@@ -133,25 +162,41 @@ impl Client {
     }
 
     /// 仅供平台的文件选择器调用。路径指向用户选中的本地文件或宿主创建的临时副本。
-    pub fn offer_file(&self, peer: String, path: String) -> Result<String, ClientError> {
-        let target = peer
-            .parse::<PeerId>()
+    pub fn share_file(
+        &self,
+        room: String,
+        peer: Option<String>,
+        path: String,
+    ) -> Result<String, ClientError> {
+        let room = room.parse().map_err(|_| ClientError::Unavailable)?;
+        // 只有明确省略收件人才发给全房。无效的定向收件人必须中止发送。
+        let peer = peer
+            .as_deref()
+            .map(str::parse)
+            .transpose()
             .map_err(|_| ClientError::Unavailable)?;
         self.engine
-            .offer_file(target, path.into())
+            .share_file(room, peer, path.into())
             .map(|id| HEXLOWER.encode(&id.0))
-            .map_err(|_| ClientError::File)
+            .map_err(file_error)
     }
 
-    pub fn accept_file(&self, transfer: String, path: String) -> Result<(), ClientError> {
+    pub fn accept_file(
+        &self,
+        room: String,
+        transfer: String,
+        path: String,
+    ) -> Result<(), ClientError> {
+        let room = room.parse().map_err(|_| ClientError::Unavailable)?;
         let id = transfer_id(&transfer).ok_or(ClientError::Unavailable)?;
         self.engine
             .execute(Command::AcceptFile {
+                room,
                 id,
                 path: path.into(),
                 mode: bork_engine::SaveMode::Create,
             })
-            .map_err(|_| ClientError::File)
+            .map_err(file_error)
     }
 
     pub fn watch_video(&self, peer: String) -> Result<Arc<VideoStream>, ClientError> {
@@ -179,11 +224,20 @@ fn transfer_id(raw: &str) -> Option<TransferId> {
     ))
 }
 
+fn file_error(error: Error) -> ClientError {
+    ClientError::File {
+        code: reason(error).into(),
+    }
+}
+
 fn reason(error: Error) -> &'static str {
+    use bork_engine::FileError;
     match error {
         Error::Room(RoomError::Invite(bork_engine::InviteError::InvalidName)) => "invalidName",
         Error::Room(RoomError::Invite(_)) => "invalidInvite",
         Error::InvalidNickname => "invalidNickname",
+        Error::Chat(issue) => model::chat_code(issue),
+        Error::File(FileError::Disconnected) => "disconnected",
         Error::File(_) => "file",
         Error::Io(_) => "network",
         _ => "unavailable",
@@ -192,7 +246,29 @@ fn reason(error: Error) -> &'static str {
 
 #[derive(uniffi::Object)]
 pub struct Updates {
-    subscription: Mutex<Subscription>,
+    input: Mutex<UpdateInput>,
+}
+
+struct UpdateInput {
+    subscription: Subscription,
+    chat: Option<(PeerId, Weak<Vec<ChatMessage>>)>, // 离房后订阅不保留聊天内容。
+}
+
+impl UpdateInput {
+    fn snapshot(&mut self) -> String {
+        let state = self.subscription.snapshot();
+        let chat = state
+            .room
+            .as_ref()
+            .map(|room| (room.id, Arc::downgrade(&room.chat)));
+        // 语音状态频繁变化。只有本订阅已经交付过同一份聊天时，才让宿主沿用上一份。
+        let unchanged = matches!(
+            (&self.chat, &chat),
+            (Some((id, previous)), Some((room, current))) if id == room && previous.ptr_eq(current)
+        );
+        self.chat = chat;
+        model::snapshot(&state, !unchanged)
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -205,7 +281,8 @@ pub struct Change {
 impl Updates {
     /// 必须在宿主的工作线程调用。合并积压的变更，超时后宿主可以取消订阅。
     pub fn wait(&self, timeout_ms: u32) -> Option<Change> {
-        let subscription = self.subscription.lock().unwrap();
+        let mut input = self.input.lock().unwrap();
+        let subscription = &input.subscription;
         let mut event = subscription.wait(Duration::from_millis(timeout_ms.into()))?;
         let mut warning = None;
         loop {
@@ -218,7 +295,7 @@ impl Updates {
             event = next;
         }
         Some(Change {
-            snapshot: model::snapshot(&subscription.snapshot()),
+            snapshot: input.snapshot(),
             warning,
         })
     }

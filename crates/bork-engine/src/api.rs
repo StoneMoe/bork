@@ -20,6 +20,8 @@ pub enum Error {
     NotJoined,
     #[error("昵称最多 32 个字符，不能包含控制字符")]
     InvalidNickname,
+    #[error("消息未发出 {0:?}")]
+    Chat(crate::ChatError),
     #[error("这条最近房间记录已删除")]
     UnknownRoom,
     #[error("当前画面不可用")]
@@ -48,19 +50,26 @@ pub enum Command {
         active: bool,
         capture_allowed: bool,
     },
+    SendChat {
+        room: PeerId,         // 选图或压缩期间可能已换房，发送前核对本次入房的身份。
+        peer: Option<PeerId>, // None 表示房间聊天。
+        text: String,
+        image: Option<crate::ChatImage>,
+    },
     OfferFile {
         id: crate::TransferId,
-        peer: PeerId,
+        room: PeerId,
+        peer: Option<PeerId>,
         path: PathBuf,
     },
     AcceptFile {
+        room: PeerId,
         id: crate::TransferId,
         path: PathBuf,
         mode: crate::SaveMode,
     },
     RejectFile(crate::TransferId),
     CancelFile(crate::TransferId),
-    DismissFile(crate::TransferId),
     StartScreen {
         source: crate::ScreenSource,
         system_audio: bool,
@@ -77,6 +86,7 @@ pub struct RoomSnapshot {
     pub via_tunnel: bool, // 入房时的系统公网出口。
     pub members: Vec<Member>,
     pub transfers: Vec<crate::Transfer>,
+    pub chat: Arc<Vec<crate::ChatMessage>>,
     pub share: crate::ShareStatus,
     pub watching: Option<(PeerId, [u8; 16])>, // 引擎仍在向播放器交付的共享。
 }
@@ -256,12 +266,22 @@ impl Engine {
         self.call(|reply| Request::Run(command, reply))?
     }
 
-    /// 宿主用返回的标识关联系统选取的文件，直到传输结束再释放访问权。
-    pub fn offer_file(&self, peer: PeerId, path: PathBuf) -> Result<crate::TransferId, Error> {
+    /// 打开选择器时确定本次入房身份和接收者。只有明确选择全房时才传入 None。
+    pub fn share_file(
+        &self,
+        room: PeerId,
+        peer: Option<PeerId>,
+        path: PathBuf,
+    ) -> Result<crate::TransferId, Error> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(RoomError::Random)?;
         let id = crate::TransferId(bytes);
-        self.execute(Command::OfferFile { id, peer, path })?;
+        self.execute(Command::OfferFile {
+            id,
+            room,
+            peer,
+            path,
+        })?;
         Ok(id)
     }
 

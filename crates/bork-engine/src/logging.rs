@@ -1,5 +1,5 @@
 //! 只记录 Bork 自己的事件。第三方 HTTP 和设备日志可能含 Tracker 查询参数或本机路径。
-use crate::{AudioStatus, Error, FileStatus, Member, RoomError, RoomSnapshot, Transfer};
+use crate::{AudioStatus, Error, Member, RoomError, RoomSnapshot, Transfer};
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -86,32 +86,21 @@ pub(crate) fn room_changed(previous: Option<&RoomSnapshot>, room: &RoomSnapshot)
 fn transfers_changed(old: &[Transfer], current: &[Transfer]) {
     for (index, file) in current.iter().enumerate() {
         let before = corresponding(old, index, |f| f.id == file.id);
-        let status = transfer_stage(file.status);
-        if before.is_none_or(|old| transfer_stage(old.status) != status) {
+        if before.is_none_or(|old| old.status != file.status) {
             tracing::info!(
                 transfer = %data_encoding::HEXLOWER.encode(&file.id.0[..4]), peer = %file.peer,
-                outgoing = file.outgoing, ?status, bytes = file.transferred, size = file.size,
+                outgoing = file.outgoing, status = ?file.status, bytes = file.transferred, size = file.size,
                 "文件传输状态"
             );
         }
     }
 }
 
-fn transfer_stage(status: FileStatus) -> FileStatus {
-    // 发送端每个数据块都要等一次确认，不能把这些等待当成传输阶段变化。
-    match status {
-        FileStatus::Waiting => FileStatus::Transferring,
-        _ => status,
-    }
-}
-
 fn member_changed(before: Option<&Member>, peer: &Member) {
     let new_session = before.is_none_or(|old| old.session_id != peer.session_id);
-    if let Some(client) = &peer.client
-        && (new_session || before.and_then(|m| m.client.as_ref()) != Some(client))
-    {
-        tracing::info!(peer = %peer.id, version = %client.version,
-            screen_codecs = client.supports(bork_core::room::Capability::ScreenCodecs), "协商客户端能力");
+    if new_session {
+        tracing::info!(peer = %peer.id, version = %peer.client.version,
+            protocol = peer.client.protocol, update = ?peer.update_required(), "成员通信协议");
     }
     if new_session
         || before
@@ -154,6 +143,7 @@ pub(crate) fn command_failed(error: &Error) {
         Error::AlreadyJoined
         | Error::NotJoined
         | Error::InvalidNickname
+        | Error::Chat(_)
         | Error::UnknownRoom
         | Error::ScreenUnavailable
         | Error::Sharing

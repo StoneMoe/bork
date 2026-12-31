@@ -1,150 +1,56 @@
-mod batch;
-
-use super::{
-    card::{self, action},
-    display_name, folder,
-    members::{avatar, connection_status},
-};
+use super::{card, folder, private_issue};
 use crate::{
     app::App,
     icons::{Icon, accessible},
     style::{self, Text, bold, colors, truncated},
 };
-use bork_engine::{
-    Command, FileError, FileStatus, Member, PeerId, RoomSnapshot, SaveMode, Transfer,
-};
-use eframe::egui::{
-    self, Align, Align2, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, vec2,
-};
+use bork_engine::{Command, FileError, FileStatus, PeerId, RoomSnapshot, SaveMode, Transfer};
+use eframe::egui::{self, Align, FontId, Layout, Rect, Sense, Ui, UiBuilder, vec2};
 use rfd::FileDialog;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
-pub(super) struct FileNotice {
-    title: String,
-    detail: String,
+const ICON_SPACE: f32 = 34.;
+
+pub(super) struct FileBubble<'a> {
+    item: &'a Transfer,
+    title: Arc<egui::Galley>,
+    detail: Arc<egui::Galley>,
+    pub(super) size: egui::Vec2,
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+enum FileAction {
+    Save,
+    Reveal,
+    Menu,
 }
 
 impl App {
-    pub(super) fn files(&mut self, r: &egui::Response, room: &RoomSnapshot) {
-        let width = card::width(&r.ctx, 484.);
-        let popup = egui::Popup::from_toggle_button_response(r)
-            .align(egui::RectAlign::TOP_START)
-            .gap(10.)
-            .width(width)
-            .frame(style::popup_frame(&r.ctx))
-            .accessible_name(self.lang().t("文件分享", "Files"))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        #[cfg(feature = "screenshots")]
-        let popup = if self.room.preview_files {
-            popup.open(true)
-        } else {
-            popup
+    pub(super) fn file_notice(&mut self, ui: &mut Ui, content: &mut Rect) {
+        if let Some(error) = &self.room.chat.active.file_error {
+            let (history, area) = content.split_top_bottom_at_y(content.bottom() - 40.);
+            *content = history;
+            let mut notice = ui.new_child(UiBuilder::new().id_salt("file-error").max_rect(area));
+            if show_notice(&mut notice, error, self.lang()) {
+                self.room.chat.active.file_error = None;
+            }
+        }
+    }
+
+    pub(super) fn send_files(&mut self, room: PeerId, peer: Option<PeerId>, title: &str) -> bool {
+        let Some(paths) = FileDialog::new().set_title(title).pick_files() else {
+            return false;
         };
-        popup.show(|ui| {
-            // 重新打开时从待接收文件开始看，不沿用上次浏览历史记录的位置。
-            if r.clicked() {
-                self.room.choosing_recipient = false;
-                self.room.file_error = None;
-            }
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 0.;
-            let picking = room.transfers.is_empty() || self.room.choosing_recipient;
-            ui.add_space(6.);
-            if let Some(error) = &self.room.file_error
-                && error.show(ui, self.lang())
-            {
-                self.room.file_error = None;
-            }
-            if picking && !room.transfers.is_empty() {
-                self.recipient_header(ui);
-            }
-            let batch = !picking && self.batch_header(ui, room);
-            let height =
-                (ui.ctx().content_rect().height() - 210. - ui.min_size().y).clamp(146., 400.);
-            let mut list = egui::ScrollArea::vertical()
-                .max_height(height)
-                .min_scrolled_height(height);
-            if r.clicked() {
-                list = list.vertical_scroll_offset(0.);
-            }
-            let output = list.id_salt(("files", picking)).show(ui, |ui| {
-                if picking {
-                    self.recipients(ui, room);
-                } else {
-                    self.transfers(ui, room, batch);
-                }
-            });
-            if !picking && !room.members.is_empty() && send_button(ui, self.lang()).clicked() {
-                self.room.choosing_recipient = true;
-                self.room.file_error = None;
-                // 从历史记录发起下一次发送后，回到列表顶部查看新文件。
-                egui::scroll_area::State::default().store(ui.ctx(), output.id);
-            }
-            ui.add_space(6.);
-        });
-    }
-
-    fn recipient_header(&mut self, ui: &mut Ui) {
-        let lang = self.lang();
-        let ink = colors(ui).muted;
-        ui.horizontal(|ui| {
-            ui.add_space(8.);
-            if Icon::Back
-                .sized(ui, lang.t("返回", "Back"), ink, 30., 18.)
-                .clicked()
-            {
-                self.room.choosing_recipient = false;
-            }
-            ui.label(
-                RichText::new(lang.t("发送给", "Send to"))
-                    .size(12.)
-                    .color(ink),
-            );
-        });
-    }
-
-    fn recipients(&mut self, ui: &mut Ui, room: &RoomSnapshot) {
-        let lang = self.lang();
-        if room.members.is_empty() {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.), Sense::hover());
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                lang.t("等待成员加入", "Waiting for members"),
-                FontId::proportional(12.),
-                colors(ui).muted,
-            );
-            return;
-        }
-        for peer in &room.members {
-            let name = display_name(room, peer.id, lang);
-            let clicked = ui
-                .push_id(peer.id, |ui| recipient(ui, peer, &name, lang))
-                .inner;
-            if clicked {
-                self.send_files(peer.id, &name);
-            }
-        }
-    }
-
-    fn send_files(&mut self, peer: PeerId, name: &str) {
-        let title = format!("{} {name}", self.lang().t("发送给", "Send to"));
-        if let Some(paths) = FileDialog::new().set_title(title).pick_files() {
-            self.offer_files(peer, paths);
-        }
-    }
-
-    fn offer_files(&mut self, peer: PeerId, paths: Vec<PathBuf>) {
+        let count = paths.len();
         let mut failed = 0;
         let mut first_error = None;
         for path in paths {
-            match self.engine.offer_file(peer, path.clone()) {
+            match self.engine.share_file(room, peer, path.clone()) {
                 Ok(id) => {
-                    self.room.file_paths.insert(id, Arc::new(path.into()));
-                    self.room.choosing_recipient = false;
+                    self.room.file_paths.insert(id, path);
                 }
                 Err(error) => {
                     failed += 1;
@@ -155,71 +61,132 @@ impl App {
                 }
             }
         }
-        self.room.file_error = first_error.map(|detail| FileNotice {
-            title: format!("{failed} {}", self.lang().t("个文件未发出", "not sent")),
-            detail,
+        self.room.chat.active.file_error = first_error.map(|detail| {
+            if failed == 1 {
+                return detail;
+            }
+            let summary = self.lang().t("个文件未发出", "files not sent");
+            format!("{failed} {summary} · {detail}")
         });
+        failed < count
     }
 
-    fn transfers(&mut self, ui: &mut Ui, room: &RoomSnapshot, batch: bool) {
-        // 先处理收到的提议，再看进行中和已结束的传输。组内按时间倒序。
-        let mut rows: Vec<_> = room.transfers.iter().rev().collect();
-        rows.sort_by_key(|item| (item.status.terminal(), !incoming(item)));
-        for item in rows {
-            ui.push_id(item.id, |ui| self.transfer(ui, room, item, batch));
-        }
-    }
-
-    fn transfer(&mut self, ui: &mut Ui, room: &RoomSnapshot, item: &Transfer, batch: bool) {
+    pub(super) fn file_bubble<'a>(
+        &self,
+        ui: &Ui,
+        room: &RoomSnapshot,
+        item: &'a Transfer,
+        max_width: f32,
+        time_space: f32,
+        lang: Text,
+    ) -> FileBubble<'a> {
         let p = colors(ui);
-        let lang = self.lang();
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.), Sense::hover());
-        if transferring(item) {
-            progress_background(ui, row, item);
-        }
-        let row = row.shrink2(vec2(18., 0.));
-        let mut actions = ui.new_child(
-            UiBuilder::new()
-                .max_rect(row)
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        actions.spacing_mut().item_spacing.x = 6.;
-        self.transfer_actions(&mut actions, item, batch);
-        let (mut summary, _) = row.split_left_right_at_x(actions.min_rect().left() - 12.);
-        if batch && incoming(item) {
-            self.file_checkbox(ui, summary, item);
-            summary.min.x += 28.;
-        }
-        let name = self.file_name(item);
-        file_icon(ui, summary, &name);
-        let (_, text) = summary.split_left_right_at_x(summary.left() + 46.);
-        let peer = display_name(room, item.peer, lang);
-        let direction = if item.outgoing {
-            lang.t("发给", "To")
-        } else {
-            lang.t("来自", "From")
+        let available = max_width.min(304.) - ICON_SPACE;
+        let title = truncated(ui, self.file_name(item), bold(13.), p.strong, available);
+        let ink = match item.status {
+            FileStatus::Failed(FileError::Disconnected) if item.shared => p.muted,
+            FileStatus::Failed(_) => p.danger,
+            _ if incoming(item) => p.accent,
+            _ => p.muted,
         };
-        let mut detail = format!("{direction} {peer}");
-        if transferring(item) {
-            detail.push_str(&format!(
-                "  ·  {} / {}",
-                size(item.transferred),
-                size(item.size)
-            ));
-        } else if has_metadata(item) {
-            detail.push_str(&format!("  ·  {}", size(item.size)));
-        }
-        let mut labels = ui.new_child(
-            UiBuilder::new()
-                .max_rect(text)
-                .layout(Layout::top_down(Align::Min)),
+        let detail = truncated(
+            ui,
+            file_detail(room, item, lang),
+            FontId::proportional(11.),
+            ink,
+            available - time_space,
         );
-        labels.add_space(14.);
-        labels.spacing_mut().item_spacing.y = 4.;
-        let name = RichText::new(name).font(bold(13.)).color(p.strong);
-        let meta = RichText::new(detail).size(11.).color(p.muted);
-        for label in [name, meta] {
-            labels.add(egui::Label::new(label).truncate().selectable(false));
+        // 标题用满整行。只有第二行需要在状态和时间之间留空。
+        let width = title.size().x.max(detail.size().x + time_space);
+        FileBubble {
+            item,
+            title,
+            detail,
+            size: vec2(ICON_SPACE + width.ceil(), 38.),
+        }
+    }
+
+    pub(super) fn chat_file(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        at: egui::Pos2,
+        room: &RoomSnapshot,
+        file: FileBubble<'_>,
+        lang: Text,
+    ) {
+        let item = file.item;
+        let action = self.file_action(item);
+        let response = file.interact(ui, rect, action, lang);
+        file.paint(ui, at, &response);
+        match action {
+            Some(FileAction::Save) if response.clicked() => self.accept_file(room.id, item),
+            Some(FileAction::Reveal) if response.clicked() => self.reveal_file(item, lang),
+            Some(FileAction::Menu) => self.file_menu(&response, room, item, lang),
+            _ => {}
+        }
+    }
+
+    fn file_action(&self, item: &Transfer) -> Option<FileAction> {
+        match item.status {
+            _ if (incoming(item) && item.shared) || item.can_retry() => Some(FileAction::Save),
+            FileStatus::Completed => self.file_path(item).map(|_| FileAction::Reveal),
+            status if status.terminal() => None,
+            _ => Some(FileAction::Menu),
+        }
+    }
+
+    fn file_menu(
+        &mut self,
+        response: &egui::Response,
+        room: &RoomSnapshot,
+        item: &Transfer,
+        lang: Text,
+    ) {
+        let align = if item.outgoing {
+            egui::RectAlign::BOTTOM_END
+        } else {
+            egui::RectAlign::BOTTOM_START
+        };
+        egui::Popup::from_toggle_button_response(response)
+            .align(align)
+            .gap(5.)
+            .width(176.)
+            .frame(style::popup_frame(&response.ctx))
+            .accessible_name(&item.name)
+            .show(|ui| {
+                ui.set_width(176.);
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.add_space(5.);
+                if incoming(item) {
+                    let accept = lang.t("接收…", "Accept…");
+                    let enabled = private_issue(room, item.peer, lang).is_none();
+                    if card::option(ui, Icon::Download, accept, enabled) {
+                        ui.close();
+                        self.accept_file(room.id, item);
+                    }
+                    if card::option(ui, Icon::Close, lang.t("拒绝", "Decline"), true) {
+                        ui.close();
+                        self.execute(Command::RejectFile(item.id));
+                    }
+                } else {
+                    let cancel = if item.outgoing {
+                        lang.t("取消发送", "Cancel sending")
+                    } else {
+                        lang.t("取消下载", "Cancel download")
+                    };
+                    if card::option(ui, Icon::Close, cancel, true) {
+                        ui.close();
+                        self.execute(Command::CancelFile(item.id));
+                    }
+                }
+                ui.add_space(5.);
+            });
+    }
+
+    fn reveal_file(&self, item: &Transfer, lang: Text) {
+        if let Some(path) = self.file_path(item) {
+            folder::show_file(path, lang);
         }
     }
 
@@ -234,162 +201,69 @@ impl App {
     }
 
     fn file_path(&self, item: &Transfer) -> Option<&Path> {
-        self.room
-            .file_paths
-            .get(&item.id)?
-            .get()
-            .map(PathBuf::as_path)
+        self.room.file_paths.get(&item.id).map(PathBuf::as_path)
     }
 
-    fn transfer_actions(&mut self, ui: &mut Ui, item: &Transfer, batch: bool) {
-        let lang = self.lang();
-        let p = colors(ui);
-        if incoming(item) {
-            if action(ui, lang.t("接收", "Accept"), !batch).clicked() {
-                self.accept_file(item);
-            }
-            let decline =
-                egui::Button::new(RichText::new(lang.t("拒绝", "Decline")).color(p.muted))
-                    .frame(false)
-                    .min_size(vec2(42., 29.));
-            if ui
-                .add(decline)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.execute(Command::RejectFile(item.id));
-            }
-            return;
-        }
-        let (label, command) = if item.status.terminal() {
-            (lang.t("移除记录", "Dismiss"), Command::DismissFile(item.id))
-        } else {
-            (
-                lang.t("取消传输", "Cancel transfer"),
-                Command::CancelFile(item.id),
-            )
-        };
-        if Icon::Close.sized(ui, label, p.muted, 28., 17.).clicked() {
-            self.execute(command);
-        }
-        if transferring(item) {
-            let percent = item.transferred * 100 / item.size;
-            ui.label(
-                RichText::new(format!("{percent}%"))
-                    .font(FontId::monospace(11.))
-                    .color(p.accent),
-            );
-            return;
-        }
-        self.transfer_status(ui, item);
-    }
-
-    fn transfer_status(&self, ui: &mut Ui, item: &Transfer) {
-        let lang = self.lang();
-        let p = colors(ui);
-        let label = transfer_label(item, lang);
-        match item.status {
-            FileStatus::Completed => {
-                if let Some(path) = self.file_path(item)
-                    && Icon::Folder.sized(ui, label, p.accent, 28., 19.).clicked()
-                {
-                    folder::show_file(path, lang);
-                }
-            }
-            FileStatus::Failed(_) => {
-                ui.label(RichText::new(label).size(12.).color(p.danger));
-            }
-            _ => {
-                ui.label(RichText::new(label).size(11.).color(p.muted));
-            }
-        }
-    }
-
-    fn accept_file(&mut self, item: &Transfer) {
-        let dialog = FileDialog::new()
-            .set_file_name(&item.name)
-            .set_title(self.lang().t("保存接收的文件", "Save received file"));
+    fn accept_file(&mut self, room: PeerId, item: &Transfer) {
+        let title = self.lang().t("保存接收的文件", "Save received file");
+        let dialog = FileDialog::new().set_file_name(&item.name).set_title(title);
         let Some(path) = dialog.save_file() else {
             return;
         };
         let mode = match SaveMode::from_dialog(&path) {
             Ok(mode) => mode,
             Err(error) => {
-                self.room.file_error = Some(FileNotice {
-                    title: failure(error, self.lang()).into(),
-                    detail: item.name.clone(),
-                });
+                self.room.chat.active.file_error =
+                    Some(format!("{} · {}", failure(error, self.lang()), item.name));
                 return;
             }
         };
-        self.room.file_error = None;
+        self.room.chat.active.file_error = None;
         if let Err(e) = self.engine.execute(Command::AcceptFile {
+            room,
             id: item.id,
             path: path.clone(),
             mode,
         }) {
-            self.room.file_error = Some(FileNotice {
-                title: self.error(&e),
-                detail: item.name.clone(),
-            });
+            self.room.chat.active.file_error = Some(format!("{} · {}", self.error(&e), item.name));
         } else {
-            self.room
-                .file_paths
-                .insert(item.id, Arc::new(OnceLock::from(path)));
+            self.room.file_paths.insert(item.id, path);
         }
     }
 }
 
-impl FileNotice {
-    fn show(&self, ui: &mut Ui, lang: Text) -> bool {
-        let p = colors(ui);
-        let (row, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 64.), Sense::hover());
-        let area = row.shrink2(vec2(8., 3.));
-        ui.painter()
-            .rect_filled(area, 8, p.warning.gamma_multiply(0.10));
-        let left = area.left_center();
-        Icon::Warning.paint(ui.painter(), left + vec2(22., 0.), 19., p.warning);
-        let width = area.width() - 82.;
-        let title = truncated(ui, &self.title, bold(13.), p.strong, width);
-        let detail = truncated(ui, &self.detail, FontId::proportional(12.), p.text, width);
-        ui.painter().galley(left + vec2(42., -19.), title, p.strong);
-        ui.painter().galley(left + vec2(42., 2.), detail, p.text);
-        response.on_hover_text(&self.detail);
-        let mut actions = ui.new_child(
-            UiBuilder::new()
-                .max_rect(area.shrink(6.))
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        Icon::Close
-            .sized(
-                &mut actions,
-                lang.t("关闭提示", "Dismiss notice"),
-                p.muted,
-                28.,
-                17.,
-            )
-            .clicked()
-    }
-}
-
-fn send_button(ui: &mut Ui, lang: Text) -> egui::Response {
+fn show_notice(ui: &mut Ui, error: &str, lang: Text) -> bool {
     let p = colors(ui);
-    let label = lang.t("发送文件", "Send files");
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
-    let area = row.shrink2(vec2(8., 3.));
-    let r = ui.interact(area, ui.scope_id().with("send-file"), Sense::click());
-    accessible(ui, &r, label);
-    let over = r.hovered() || r.has_focus();
-    let ink = if over { p.emphasized } else { p.accent };
-    let fill = p.accent.gamma_multiply(if over { 0.15 } else { 0.07 });
-    ui.painter().rect_filled(area, 7, fill);
-    let text = ui.painter().layout_no_wrap(label.into(), bold(12.), ink);
-    let start = area.center() - vec2(text.size().x / 2. + 11., 0.);
-    Icon::Add.paint(ui.painter(), start + vec2(8., 0.), 17., ink);
+    let (row, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let area = row.shrink2(vec2(0., 3.));
     ui.painter()
-        .galley(start + vec2(22., -text.size().y / 2.), text, ink);
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .rect_filled(area, 8, p.warning.gamma_multiply(0.10));
+    let left = area.left_center();
+    Icon::Warning.paint(ui.painter(), left + vec2(15., 0.), 15., p.warning);
+    let message = truncated(
+        ui,
+        error,
+        FontId::proportional(12.),
+        p.text,
+        area.width() - 68.,
+    );
+    ui.painter()
+        .galley(left + vec2(30., -message.size().y / 2.), message, p.text);
+    response.on_hover_text(error);
+    let mut actions = ui.new_child(
+        UiBuilder::new()
+            .max_rect(area.shrink(3.))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    Icon::Close
+        .sized(
+            &mut actions,
+            lang.t("关闭提示", "Dismiss notice"),
+            p.muted,
+            28.,
+            17.,
+        )
+        .clicked()
 }
 
 fn has_metadata(item: &Transfer) -> bool {
@@ -397,156 +271,155 @@ fn has_metadata(item: &Transfer) -> bool {
     !item.outgoing || item.digest != [0; 32]
 }
 
-fn recipient(ui: &mut Ui, peer: &Member, name: &str, lang: Text) -> bool {
-    let p = colors(ui);
-    let ready = peer.rtt.is_some();
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-    let row = row.shrink2(vec2(8., 1.));
-    let sense = if ready {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let r = ui.interact(row, ui.scope_id().with("peer"), sense);
-    let hover = r.hovered() || r.has_focus();
-    if ready && hover {
-        ui.painter()
-            .rect_filled(row, 8, p.accent.gamma_multiply(0.09));
-    }
-    let at = row.left_center() + vec2(25., 0.);
-    let ink = if ready { p.strong } else { p.faint };
-    avatar(ui, at, name, 15.);
-    let text = truncated(ui, name, bold(12.), ink, row.width() - 150.);
-    ui.painter()
-        .galley(at + vec2(27., -text.size().y / 2.), text, ink);
-    let end = row.right_center() - vec2(18., 0.);
-    if !ready {
-        ui.painter().text(
-            end,
-            Align2::RIGHT_CENTER,
-            connection_status(peer, lang),
-            FontId::proportional(11.),
-            p.muted,
-        );
-        return false;
-    }
-    Icon::Forward.paint(
-        ui.painter(),
-        end,
-        16.,
-        if hover { p.accent } else { p.faint },
-    );
-    let hint = format!("{} {name}", lang.t("发送给", "Send to"));
-    accessible(ui, &r, &hint);
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{hint}\n{}", connection_status(peer, lang)))
-        .clicked()
-}
-
-pub(super) fn file_note(transfers: &[Transfer], lang: Text) -> (String, bool) {
-    let received = transfers.iter().filter(|t| incoming(t)).count();
-    if received > 0 {
-        return (
-            format!("{received} {}", lang.t("个待接收", "incoming")),
-            true,
-        );
-    }
-    let pending = transfers
-        .iter()
-        .filter(|t| t.status == FileStatus::Offered)
-        .count();
-    let note = if pending > 0 {
-        format!("{pending} {}", lang.t("个待对方确认", "pending"))
-    } else if transfers.iter().any(|t| !t.status.terminal()) {
-        lang.t("进行中", "In progress").to_owned()
-    } else if transfers.is_empty() {
-        lang.t("选择成员", "Pick a member").to_owned()
-    } else {
-        lang.t("传输记录", "Transfers").to_owned()
-    };
-    (note, false)
-}
-
-pub(super) fn incoming(item: &Transfer) -> bool {
+fn incoming(item: &Transfer) -> bool {
     !item.outgoing && item.status == FileStatus::Offered
 }
 
-fn transferring(item: &Transfer) -> bool {
-    // 发送端每发出一块就进入 Waiting。等待分块确认时保持同一条进度。
-    matches!(item.status, FileStatus::Transferring | FileStatus::Waiting)
-        && item.transferred < item.size
+fn show_progress(item: &Transfer) -> bool {
+    item.transferred < item.size
+        && (item.status == FileStatus::Transferring
+            || (item.transferred > 0
+                && matches!(
+                    item.status,
+                    FileStatus::WaitingForSource | FileStatus::Queued
+                )))
 }
 
-fn progress_background(ui: &Ui, row: Rect, item: &Transfer) {
-    let p = colors(ui);
-    let area = row.shrink2(vec2(8., 2.));
-    let fraction = item.transferred as f32 / item.size as f32;
-    let (done, _) = area.split_left_right_at_fraction(fraction);
-    ui.painter()
-        .rect_filled(area, 8, p.accent.gamma_multiply(0.045));
-    ui.painter()
-        .with_clip_rect(done)
-        .rect_filled(area, 8, p.accent.gamma_multiply(0.14));
+fn reveal_label(lang: Text) -> &'static str {
+    lang.t("在文件夹中显示", "Show in folder")
 }
 
-fn file_icon(ui: &Ui, row: Rect, name: &str) {
-    let p = colors(ui);
-    let center = row.left_center() + vec2(16., 0.);
-    let at = |x, y| center + vec2(x, y);
-    let page = vec![
-        at(-13., -17.),
-        at(4., -17.),
-        at(13., -8.),
-        at(13., 17.),
-        at(-13., 17.),
-    ];
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .map(str::to_ascii_uppercase);
-    let ink = match ext.as_deref() {
-        Some("PNG" | "JPG" | "JPEG" | "WEBP" | "GIF") => p.green,
-        Some("PDF") => p.danger,
-        Some("ZIP" | "7Z" | "RAR" | "GZ") => p.warning,
-        _ => p.accent,
-    };
-    let outline = p.hairline(ink.gamma_multiply(0.55));
-    ui.painter().add(egui::Shape::convex_polygon(
-        page,
-        ink.gamma_multiply(0.10),
-        outline,
-    ));
-    ui.painter()
-        .line(vec![at(4., -17.), at(4., -8.), at(13., -8.)], outline);
-    if let Some(ext) = ext {
-        ui.painter().text(
-            at(0., 5.),
-            Align2::CENTER_CENTER,
-            ext,
-            FontId::monospace(9.),
+impl FileBubble<'_> {
+    fn interact(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        action: Option<FileAction>,
+        lang: Text,
+    ) -> egui::Response {
+        let item = self.item;
+        let sense = if action.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        // 状态改变后，原先的菜单和按下手势不能作用于新的操作。
+        let id = ui.scope_id().with((item.id, action));
+        let mut r = ui.interact(rect, id, sense);
+        let name = self.title.text();
+        let detail = self.detail.text();
+        if let Some(action) = action {
+            let hint = match action {
+                FileAction::Save => lang.t("下载并另存为…", "Download and save as…"),
+                FileAction::Menu => lang.t("文件操作", "File actions"),
+                FileAction::Reveal => reveal_label(lang),
+            };
+            accessible(ui, &r, &format!("{name} · {detail} · {hint}"));
+            r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if self.title.elided || self.detail.elided {
+            r.on_hover_text(format!("{name}\n{detail}"))
+        } else if matches!(action, Some(FileAction::Reveal)) {
+            r.on_hover_text(reveal_label(lang))
+        } else {
+            r
+        }
+    }
+
+    fn paint(self, ui: &Ui, at: egui::Pos2, response: &egui::Response) {
+        let item = self.item;
+        let p = colors(ui);
+        let highlighted = response.sense.senses_click()
+            && (response.hovered()
+                || response.has_focus()
+                || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(response)));
+        let center = at + vec2(12., self.size.y * 0.5);
+        if show_progress(item) {
+            let progress = item.transferred as f32 / item.size as f32;
+            style::progress_ring(ui, center, 8., progress);
+        } else {
+            Icon::Document.paint(
+                ui.painter(),
+                center,
+                27.,
+                if highlighted { p.emphasized } else { p.accent },
+            );
+        }
+        let text = at + vec2(ICON_SPACE, self.size.y * 0.5);
+        let ink = if highlighted { p.emphasized } else { p.strong };
+        file_title(
+            ui,
+            text - vec2(0., 18.),
+            self.title,
+            self.size.x - ICON_SPACE,
             ink,
         );
-    } else {
         ui.painter()
-            .line_segment([at(-6., 1.), at(6., 1.)], p.hairline(p.soft));
-        ui.painter()
-            .line_segment([at(-6., 7.), at(3., 7.)], p.hairline(p.soft));
+            .galley(text + vec2(0., 5.), self.detail, p.muted);
     }
 }
 
-fn transfer_label(item: &Transfer, lang: Text) -> &'static str {
+fn file_title(
+    ui: &Ui,
+    at: egui::Pos2,
+    mut title: Arc<egui::Galley>,
+    width: f32,
+    ink: egui::Color32,
+) {
+    if title.elided {
+        // 把末尾编号和扩展名留在一起，便于区分同一文件的多个版本。
+        let name = title.text();
+        let stem = name
+            .rsplit_once('.')
+            .filter(|(_, ext)| (1..=10).contains(&ext.len()))
+            .map_or(name, |(stem, _)| stem);
+        let split = stem
+            .char_indices()
+            .nth_back(2)
+            .map_or(stem.len(), |(i, _)| i);
+        let (start, end) = name.split_at(split);
+        let suffix = ui.painter().layout_no_wrap(end.to_owned(), bold(13.), ink);
+        if suffix.size().x + 30. < width {
+            title = truncated(ui, start, bold(13.), ink, width - suffix.size().x);
+            ui.painter()
+                .galley(at + vec2(title.size().x, 0.), suffix, ink);
+        }
+    }
+    ui.painter().galley_with_override_text_color(at, title, ink);
+}
+
+fn file_detail(room: &RoomSnapshot, item: &Transfer, lang: Text) -> String {
+    let status = transfer_label(room, item, lang);
+    if item.can_retry() {
+        return format!("{status} · {}", lang.t("重试", "Retry"));
+    }
+    if matches!(item.status, FileStatus::Failed(_)) || !has_metadata(item) {
+        return status.into();
+    }
+    format!("{} · {status}", size(item.size))
+}
+
+fn transfer_label(room: &RoomSnapshot, item: &Transfer, lang: Text) -> &'static str {
     match item.status {
+        FileStatus::Failed(FileError::Disconnected) if item.shared => {
+            lang.t("暂无来源", "No source available")
+        }
         FileStatus::Preparing => lang.t("准备中", "Preparing"),
-        FileStatus::Offered if item.outgoing => lang.t("等待对方确认", "Awaiting acceptance"),
-        FileStatus::Offered => lang.t("待接收", "Incoming"),
+        FileStatus::Offered if item.outgoing => lang.t("等待确认", "Waiting"),
+        FileStatus::Offered if item.shared => lang.t("点击下载", "Download"),
+        FileStatus::Offered => {
+            private_issue(room, item.peer, lang).unwrap_or(lang.t("待接收", "Incoming"))
+        }
         FileStatus::Queued => lang.t("排队中", "Queued"),
+        FileStatus::WaitingForSource => lang.t("等待来源", "Waiting for source"),
         FileStatus::Accepting => lang.t("准备保存", "Saving"),
         FileStatus::Transferring if !item.outgoing && item.transferred == item.size => {
             lang.t("校验中", "Verifying")
         }
-        FileStatus::Transferring | FileStatus::Waiting => lang.t("传输中", "Transferring"),
-        FileStatus::Completed => lang.t("在文件夹中显示", "Show in folder"),
+        FileStatus::Transferring if item.outgoing => lang.t("发送中", "Sending"),
+        FileStatus::Transferring => lang.t("下载中", "Downloading"),
+        FileStatus::Completed if item.outgoing => lang.t("已发送", "Sent"),
+        FileStatus::Completed => lang.t("已保存", "Saved"),
         FileStatus::Rejected => lang.t("已拒绝", "Declined"),
         FileStatus::Canceled => lang.t("已取消", "Cancelled"),
         FileStatus::Failed(FileError::Io) if item.outgoing => lang.t("读取失败", "Read failed"),

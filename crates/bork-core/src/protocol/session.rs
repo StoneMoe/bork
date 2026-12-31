@@ -5,10 +5,29 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use x25519_dalek::SharedSecret;
 
+const CLUSTERED: u8 = 1 << 7; // 缺包数至多 48。最高位表示窗口中只有成组缺包。
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceLoss {
+    pub missing: u8,     // 观测窗口内的语音缺包数。
+    pub clustered: bool, // 每个缺包都与至少一个其他缺包相邻。
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reception {
+    pub elapsed_ms: u32, // 收到 Ping 时，本次会话的单调时钟读数。
+    pub loss: VoiceLoss,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Control {
-    Ping { sequence: u64 },
-    Pong { ping_sequence: u64 },
+    Ping {
+        sequence: u64,
+    },
+    Pong {
+        ping_sequence: u64,
+        reception: Option<Reception>,
+    },
     Leave,
 }
 
@@ -64,11 +83,18 @@ impl Session {
         Some((self.sent, packet))
     }
 
-    pub fn pong(&mut self, ping_sequence: u64) -> Option<Vec<u8>> {
+    pub fn pong(&mut self, ping_sequence: u64, reception: Option<Reception>) -> Option<Vec<u8>> {
         if ping_sequence == 0 {
             return None;
         }
-        self.seal(PONG, &ping_sequence.to_be_bytes())
+        let Some(report) = reception else {
+            return self.seal(PONG, &ping_sequence.to_be_bytes());
+        };
+        let mut body = [0; PONG_WITH_FEEDBACK];
+        body[..8].copy_from_slice(&ping_sequence.to_be_bytes());
+        body[8..12].copy_from_slice(&report.elapsed_ms.to_be_bytes());
+        body[12] = report.loss.missing | if report.loss.clustered { CLUSTERED } else { 0 };
+        self.seal(PONG, &body)
     }
 
     pub(crate) fn leave(&mut self) -> Option<Vec<u8>> {
@@ -136,12 +162,14 @@ impl Session {
 
     pub fn open_control(&mut self, packet: &[u8]) -> Option<Control> {
         let kind = packet_kind(packet)?;
-        let mut plaintext = [0; 8];
+        let mut plaintext = [0; PONG_WITH_FEEDBACK];
         let body = match kind {
             PING | LEAVE => &mut plaintext[..0],
             PONG => {
-                plaintext.copy_from_slice(&packet[HEADER_SIZE..HEADER_SIZE + 8]);
-                &mut plaintext[..]
+                let data = &packet[HEADER_SIZE..packet.len() - TAG_SIZE];
+                let body = &mut plaintext[..data.len()];
+                body.copy_from_slice(data);
+                body
             }
             _ => return None,
         };
@@ -156,8 +184,23 @@ fn decode_control(kind: u8, sequence: u64, body: &[u8]) -> Option<Control> {
         (PING, []) => Some(Control::Ping { sequence }),
         (LEAVE, []) => Some(Control::Leave),
         (PONG, bytes) => {
-            let ping_sequence = u64::from_be_bytes(bytes.try_into().ok()?);
-            (ping_sequence != 0).then_some(Control::Pong { ping_sequence })
+            let (ping, extra) = bytes.split_first_chunk::<8>()?;
+            let ping_sequence = u64::from_be_bytes(*ping);
+            let reception = match extra {
+                [] => None,
+                [a, b, c, d, loss] => Some(Reception {
+                    elapsed_ms: u32::from_be_bytes([*a, *b, *c, *d]),
+                    loss: VoiceLoss {
+                        missing: loss & !CLUSTERED,
+                        clustered: loss & CLUSTERED != 0,
+                    },
+                }),
+                _ => return None,
+            };
+            (ping_sequence != 0).then_some(Control::Pong {
+                ping_sequence,
+                reception,
+            })
         }
         _ => None,
     }

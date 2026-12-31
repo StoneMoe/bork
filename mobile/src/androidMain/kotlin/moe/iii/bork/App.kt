@@ -10,9 +10,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -43,6 +47,9 @@ internal fun Model.darkMode() = when (state.theme) {
 }
 
 @Composable
+internal fun Model.warningColor() = if (darkMode()) Color(0xFFE1B867) else Color(0xFF775818)
+
+@Composable
 internal fun BorkPage(app: BorkApplication, page: Page, front: Boolean = true) {
     val model = app.model
     var inviting by remember(model.roomId) { mutableStateOf(false) }
@@ -58,13 +65,18 @@ internal fun BorkPage(app: BorkApplication, page: Page, front: Boolean = true) {
                     .fillMaxSize().padding(horizontal = 16.dp)) {
                     Header(model, page, invite)
                     when (page) {
-                        Page.Home -> model.state.room?.let { RoomView(model, it, invite) } ?: Lobby(app)
+                        Page.Home -> model.state.room?.let { RoomView(app, it, invite) } ?: Lobby(app)
                         Page.Settings -> Settings(model)
-                        Page.Files -> Files(model)
+                        Page.Chat -> model.roomId?.let { room ->
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                key(room, model.chatPeer) { Chat(app, room) }
+                                if (front) Notice(model, Modifier.align(Alignment.TopCenter))
+                            }
+                        }
                     }
                 }
                 if (front) {
-                    Notice(model, Modifier.align(Alignment.BottomCenter))
+                    if (page != Page.Chat) Notice(model, Modifier.align(Alignment.BottomCenter))
                     if (inviting) InviteSheet(app) { inviting = false }
                     if (model.showingUpdate) UpdateSheet(model)
                 }
@@ -91,8 +103,13 @@ private fun Header(model: Model, page: Page, invite: () -> Unit) = with(model.st
     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {
         if (page != Page.Home) {
             Action(Glyph.Back, t("返回", "Back"), onClick = model.host::back)
-            val title = if (page == Page.Settings) t("设置", "Settings") else t("文件传输", "File transfers")
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            if (page == Page.Chat) {
+                ChatSelector(model, Modifier.weight(1f))
+                Controls(model, compact = true)
+            } else {
+                Text(t("设置", "Settings"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             return@Row
         }
         Text("Bork", Modifier.weight(1f).padding(start = 6.dp), maxLines = 1, fontFamily = FontFamily.Monospace,
@@ -100,10 +117,6 @@ private fun Header(model: Model, page: Page, invite: () -> Unit) = with(model.st
         if (room != null) {
             if (model.showTunnelWarning) TunnelWarning(model)
             Action(Glyph.Share, t("邀请朋友加入", "Invite friends"), onClick = invite)
-            val incoming = room.files.count { it.incoming }
-            BadgedBox(badge = { if (incoming > 0) Badge { Text(incoming.toString()) } }) {
-                Action(Glyph.Files, t("文件传输", "File transfers")) { model.host.open(Page.Files) }
-            }
         }
         UpdateIndicator(model)
         Action(Glyph.Settings, t("设置", "Settings")) { model.host.open(Page.Settings) }
@@ -143,7 +156,11 @@ internal fun Label(text: String) {
 }
 
 @Composable
-internal fun Line(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+internal fun MemberName.styled(): AnnotatedString {
+    if (suffix.isEmpty()) return AnnotatedString(nickname)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    return buildAnnotatedString {
+        append(nickname)
+        withStyle(SpanStyle(color = muted)) { append(suffix) }
+    }
 }

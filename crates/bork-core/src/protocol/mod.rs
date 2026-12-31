@@ -12,9 +12,9 @@ use sha2::Sha256;
 pub(crate) use datagram::Datagram;
 pub use hello::{Handshake, SessionHello};
 pub(crate) use session::ReplayWindow;
-pub use session::{Control, Session};
-pub use wire::MAX_DATAGRAM;
+pub use session::{Control, Reception, Session, VoiceLoss};
 pub(crate) use wire::*;
+pub use wire::{MAX_DATAGRAM, MEDIA_PAYLOAD};
 
 const MAGIC: &[u8; 4] = b"BRK3";
 

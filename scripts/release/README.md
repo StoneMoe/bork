@@ -76,7 +76,7 @@ node scripts/release/setup.mjs configure "E:\BorkReleaseKeys"
 | 渠道 | 交付与安装 |
 | --- | --- |
 | Windows x64 | 仅发布单文件 `bork.exe`。构建时检查 x64 架构和 DLL 导入表。用户确认更新后在原目录替换。 |
-| Linux x86_64 | `bork-linux-x86_64` 是原始可执行文件。首次下载后执行 `chmod +x bork-linux-x86_64`，放到自己拥有且不允许其他用户写入的目录。以普通用户运行。系统包由包管理器更新。 |
+| Linux x86_64 | `bork-linux-x86_64` 是原始可执行文件。首次下载后执行 `chmod +x bork-linux-x86_64`，放到自己拥有且不允许其他用户写入的目录。以普通用户运行。安装在 `/usr`、`/opt` 等系统目录时，客户端引导用户前往官网手动更新。 |
 | macOS ARM64 | 解压 `Bork-macos-arm64.zip`，在可写目录运行完整的 `Bork.app`。更新时验证包签名和标识、交换整个应用包。使用临时签名，尚未接入 Developer ID 和公证。 |
 | Android 直装版 | `Bork.apk` 支持 arm64-v8a 和 x86_64。经[系统安装器](https://developer.android.com/google/play/app-updates)校验同包签名。调试签名无法直接升级为正式签名。 |
 | iOS 侧载 | iOS 16 及以上的 ARM64 真机可在「设置 → 偏好」手动检查版本。应用只提示新版。用户从主页的 iOS 安装指南获取 `Bork-ios-unsigned.ipa`，每次自行签名后安装。 |

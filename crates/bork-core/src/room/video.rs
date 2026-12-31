@@ -3,9 +3,28 @@ use bytes::{Buf, BufMut};
 
 pub const MAX_CHUNK: usize = 256 * 1024;
 const MAX_BUFFERED: usize = 4 * 1024 * 1024;
+// 大帧末片在弱网下可能晚于后面几张小帧。收齐即可交付，不等窗口填满。
+const MAX_FRAMES_PER_PEER: usize = 4;
 pub const MAX_AGE: Duration = Duration::from_millis(750);
 const HEADER: usize = 23;
 const FRAGMENT: usize = protocol::MEDIA_PAYLOAD - HEADER;
+const PARITY: u8 = 2;
+
+// 静止窗口的关键帧可能只有一片，丢失后很久才有新画面。单片预测帧不逐帧复制。
+fn parity_groups(count: usize, key: bool) -> usize {
+    if key || count >= 2 {
+        count.div_ceil(12)
+    } else {
+        0
+    }
+}
+
+fn xor(dst: &mut [u8], src: &[u8]) {
+    // 末片不足一个分片的部分按零计算。
+    for (byte, other) in dst.iter_mut().zip(src) {
+        *byte ^= other;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -29,9 +48,6 @@ impl Profile {
         }
     }
 }
-
-// 旧版快照从档次开始。扩展快照使用独立标记，允许两条有序通道先后到达。
-const CODEC_STATE: u8 = 0x80;
 
 /// H.264 始终作为兼容格式。区分缺少能力和实际失败，后者不在同一次共享内重试。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -133,25 +149,17 @@ pub(super) fn state(
     screen: Option<Screen>,
     watching: [u8; 16],
     targets: &[PeerId],
-    codecs: Option<VideoCodecs>,
+    codecs: VideoCodecs,
 ) -> Bytes {
     let mut out = Vec::with_capacity(43 + targets.len() * 16);
-    if let Some(codecs) = codecs {
-        out.put_u8(CODEC_STATE | codecs.available | codecs.failed << 2);
-    }
+    out.put_u8(codecs.available | codecs.failed << 2);
     if let Some(Screen {
         stream,
         format,
         paused,
     }) = screen
     {
-        // 旧端需要能列出共享并发起观看。实际发包前还会检查观看能力。
-        let profile = if codecs.is_none() && !format.profile.is_h264() {
-            Profile::Main
-        } else {
-            format.profile
-        };
-        out.put_u8(profile as u8);
+        out.put_u8(format.profile as u8);
         out.put_u16(format.width);
         out.put_u16(format.height);
         out.extend_from_slice(&stream);
@@ -165,11 +173,8 @@ pub(super) fn state(
 }
 
 pub(super) fn parse_state(body: &[u8], local: PeerId) -> Option<(Option<Screen>, Viewing)> {
-    let (codecs, body) = match body.split_first()? {
-        (&tag, rest) if tag & CODEC_STATE != 0 => (VideoCodecs::decode(tag ^ CODEC_STATE)?, rest),
-        (&(0..=2), _) => (VideoCodecs::default(), body),
-        _ => return None,
-    };
+    let (&bits, body) = body.split_first()?;
+    let codecs = VideoCodecs::decode(bits)?;
     let (base, rest) = body.split_first_chunk::<22>()?;
     let screen = parse_screen(base).ok()?;
     let (&stream, assignment) = rest.split_first_chunk::<16>()?;
@@ -241,39 +246,60 @@ impl VideoChunk {
         self.meta.valid(format) && (1..=MAX_CHUNK).contains(&self.data.len())
     }
 
-    pub(super) fn fragments(&self) -> impl Iterator<Item = Bytes> + '_ {
+    fn fragment(&self, index: usize, parity: bool, data: &[u8]) -> Bytes {
         let m = self.meta;
-        self.data
-            .chunks(FRAGMENT)
+        let mut out = Vec::with_capacity(HEADER + data.len());
+        out.put_u8(u8::from(m.key) | if parity { PARITY } else { 0 });
+        out.put_u16(index as u16);
+        out.put_u64(m.timestamp);
+        out.put_u32(m.duration);
+        out.put_u32(self.data.len() as u32);
+        out.put_u16(m.width);
+        out.put_u16(m.height);
+        out.extend_from_slice(data);
+        Bytes::from(out)
+    }
+
+    pub(super) fn fragments(&self, protect: bool) -> impl Iterator<Item = (Bytes, bool)> + '_ {
+        let data = self.data.chunks(FRAGMENT);
+        let groups = if protect {
+            parity_groups(data.len(), self.meta.key)
+        } else {
+            0
+        };
+        let originals = data
             .enumerate()
-            .map(move |(index, data)| {
-                let mut out = Vec::with_capacity(HEADER + data.len());
-                out.put_u8(u8::from(m.key));
-                out.put_u16(index as u16);
-                out.put_u64(m.timestamp);
-                out.put_u32(m.duration);
-                out.put_u32(self.data.len() as u32);
-                out.put_u16(m.width);
-                out.put_u16(m.height);
-                out.extend_from_slice(data);
-                Bytes::from(out)
-            })
+            .map(|(i, bytes)| (self.fragment(i, false, bytes), false));
+        // 先发原始分片。正常到达时，接收端可在第一个纠错包之前交付整帧。
+        // 交错分组，让连续丢失的分片有机会由不同的纠错包恢复。
+        let parity = (0..groups).map(move |group| {
+            let mut bytes = [0; FRAGMENT];
+            for part in self.data.chunks(FRAGMENT).skip(group).step_by(groups) {
+                xor(&mut bytes, part);
+            }
+            let len = self.data.len().min(FRAGMENT);
+            (self.fragment(group, true, &bytes[..len]), true)
+        });
+        originals.chain(parity)
     }
 }
 
-pub(super) struct Fragment<'a> {
+pub(super) struct Fragment {
+    pub parity: bool,
     meta: VideoMeta,
     total: usize,
     index: usize,
-    data: &'a [u8],
+    data: Bytes,
 }
 
-impl<'a> Fragment<'a> {
-    pub(super) fn parse(format: VideoFormat, mut body: &'a [u8]) -> Option<Self> {
-        if body.len() <= HEADER || body[0] > 1 {
+impl Fragment {
+    pub(super) fn parse(format: VideoFormat, mut body: Bytes) -> Option<Self> {
+        if body.len() <= HEADER || body[0] > 3 {
             return None;
         }
-        let key = body.get_u8() == 1;
+        let flags = body.get_u8();
+        let key = flags & 1 != 0;
+        let parity = flags & PARITY != 0;
         let index = body.get_u16() as usize;
         let timestamp = body.get_u64();
         let duration = body.get_u32();
@@ -285,13 +311,20 @@ impl<'a> Fragment<'a> {
             width: body.get_u16(),
             height: body.get_u16(),
         };
-        if !meta.valid(format)
-            || !(1..=MAX_CHUNK).contains(&total)
-            || body.len() != total.checked_sub(index * FRAGMENT)?.min(FRAGMENT)
-        {
+        if !meta.valid(format) || !(1..=MAX_CHUNK).contains(&total) {
+            return None;
+        }
+        if parity {
+            if index >= parity_groups(total.div_ceil(FRAGMENT), key)
+                || body.len() != total.min(FRAGMENT)
+            {
+                return None;
+            }
+        } else if body.len() != total.checked_sub(index * FRAGMENT)?.min(FRAGMENT) {
             return None;
         }
         Some(Self {
+            parity,
             meta,
             total,
             index,
@@ -306,10 +339,11 @@ struct PartialFrame {
     expires: Instant,
     seen: Vec<bool>,
     left: usize,
+    early: Option<(usize, Bytes)>, // 纠错包先于同组原始分片到达时，每帧最多保留一个。
 }
 
 impl PartialFrame {
-    fn new(now: Instant, frag: &Fragment<'_>) -> Self {
+    fn new(now: Instant, frag: &Fragment) -> Self {
         let count = frag.total.div_ceil(FRAGMENT);
         Self {
             meta: frag.meta,
@@ -317,24 +351,61 @@ impl PartialFrame {
             expires: now + MAX_AGE,
             seen: vec![false; count],
             left: count,
+            early: None,
         }
     }
 
-    fn insert(&mut self, frag: Fragment<'_>) -> bool {
-        if self.data.len() != frag.total || self.meta != frag.meta || self.seen[frag.index] {
+    fn insert(&mut self, frag: Fragment) -> bool {
+        if self.data.len() != frag.total || self.meta != frag.meta {
             return false;
         }
-        let start = frag.index * FRAGMENT;
-        self.data[start..start + frag.data.len()].copy_from_slice(frag.data);
-        self.seen[frag.index] = true;
+        if frag.parity {
+            return self.repair(frag.index, frag.data);
+        }
+        if self.seen[frag.index] {
+            return false;
+        }
+        self.write(frag.index, &frag.data)
+            || self
+                .early
+                .take()
+                .is_some_and(|(group, data)| self.repair(group, data))
+    }
+
+    fn write(&mut self, index: usize, data: &[u8]) -> bool {
+        let start = index * FRAGMENT;
+        self.data[start..start + data.len()].copy_from_slice(data);
+        self.seen[index] = true;
         self.left -= 1;
         self.left == 0
+    }
+
+    fn repair(&mut self, group: usize, parity: Bytes) -> bool {
+        let groups = parity_groups(self.seen.len(), self.meta.key);
+        let mut missing = (group..self.seen.len())
+            .step_by(groups)
+            .filter(|&i| !self.seen[i]);
+        let Some(index) = missing.next() else {
+            return false;
+        };
+        if missing.next().is_some() {
+            self.early.get_or_insert((group, parity));
+            return false;
+        }
+        let mut bytes = [0; FRAGMENT];
+        bytes[..parity.len()].copy_from_slice(&parity);
+        // 未收到的分片在重组缓冲内仍是零，可以一起异或。
+        for data in self.data.chunks(FRAGMENT).skip(group).step_by(groups) {
+            xor(&mut bytes, data);
+        }
+        let len = (self.data.len() - index * FRAGMENT).min(FRAGMENT);
+        self.write(index, &bytes[..len])
     }
 }
 
 #[derive(Default)]
 pub(super) struct Assembly {
-    pending: BTreeMap<(PeerId, u32), PartialFrame>,
+    pending: BTreeMap<(PeerId, u32), Option<PartialFrame>>,
     last: BTreeMap<PeerId, u32>,
 }
 
@@ -345,59 +416,88 @@ impl Assembly {
     }
 
     pub fn expire(&mut self, now: Instant) {
-        self.pending.retain(|_, f| f.expires > now);
+        // 释放数据后把帧号留在原来的窗口中，避免迟到的分片和纠错包重新拼出过期画面。
+        for frame in self.pending.values_mut() {
+            frame.take_if(|f| f.expires <= now);
+        }
     }
 
-    fn allocate(&mut self, id: PeerId, unit: u32, now: Instant, frag: &Fragment<'_>) -> bool {
+    fn allocate(&mut self, id: PeerId, unit: u32, now: Instant, frag: &Fragment) -> bool {
         self.expire(now);
         let mut frames = self.pending.range((id, 0)..=(id, u32::MAX));
         if let Some((&first, _)) = frames.next()
-            && frames.next().is_some()
+            && frames.count() >= MAX_FRAMES_PER_PEER - 1
         {
             if first.1 >= unit {
                 return false;
             }
             self.pending.remove(&first);
         }
-        let retained = self.pending.values().map(|f| f.data.len()).sum::<usize>();
-        if retained + frag.total > MAX_BUFFERED {
+        // 为每张重组中的画面计入一个可能提前到达的纠错包。
+        let retained = self
+            .pending
+            .values()
+            .flatten()
+            .map(|f| f.data.len() + protocol::MAX_DATAGRAM)
+            .sum::<usize>();
+        if retained + frag.total + protocol::MAX_DATAGRAM > MAX_BUFFERED {
             return false;
         }
         self.pending
-            .insert((id, unit), PartialFrame::new(now, frag));
+            .insert((id, unit), Some(PartialFrame::new(now, frag)));
         true
     }
 
     pub fn insert(
         &mut self,
         id: PeerId,
+        screen: Screen,
         unit: u32,
         now: Instant,
-        frag: Fragment<'_>,
-    ) -> Option<VideoChunk> {
+        frag: Fragment,
+        out: &mut Actions,
+    ) {
         let last = self.last.get(&id).copied().unwrap_or(0);
-        if unit <= last || (!frag.meta.key && last == 0) {
-            return None;
+        if unit <= last {
+            return;
         }
         let key = (id, unit);
         if !self.pending.contains_key(&key) && !self.allocate(id, unit, now, &frag) {
-            return None;
+            return;
         }
-        let frame = self.pending.get_mut(&key)?;
+        let Some(Some(frame)) = self.pending.get_mut(&key) else {
+            return;
+        };
         if frame.expires <= now || !frame.insert(frag) {
-            return None;
+            return;
         }
-        let frame = self.pending.remove(&key)?;
-        // 缺帧后 P 帧所依赖的参考图像不完整。下一帧 IDR 自带恢复解码需要的参数。
-        if !frame.meta.key && unit != last + 1 {
-            return None;
+        // 关键帧自带解码配置，可以直接跨过缺口。
+        if frame.meta.key || (last != 0 && unit == last + 1) {
+            self.deliver(id, screen, unit, now, out);
         }
-        self.last.insert(id, unit);
+    }
+
+    fn deliver(&mut self, id: PeerId, screen: Screen, first: u32, now: Instant, out: &mut Actions) {
         self.pending
-            .retain(|&(owner, n), _| owner != id || n > unit);
-        Some(VideoChunk {
-            meta: frame.meta,
-            data: frame.data.into(),
-        })
+            .retain(|&(owner, n), _| owner != id || n >= first);
+        for unit in first..=u32::MAX {
+            let Some(Some(frame)) = self.pending.get(&(id, unit)) else {
+                break;
+            };
+            if frame.left != 0 || frame.expires <= now {
+                break;
+            }
+            let frame = self.pending.remove(&(id, unit)).flatten().unwrap();
+            self.last.insert(id, unit);
+            out.push(Action::Video {
+                source: id,
+                screen,
+                unit,
+                chunk: VideoChunk {
+                    meta: frame.meta,
+                    data: frame.data.into(),
+                },
+            });
+        }
     }
 }

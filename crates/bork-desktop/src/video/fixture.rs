@@ -1,4 +1,4 @@
-//! 用专属窗口做采集和浮窗验证，避免采集桌面或其他应用。
+//! 用专属窗口验证采集和播放，避免采集桌面或其他应用。
 use bork_engine::{ScreenSource, screen_sources};
 use std::{
     ptr::{null, null_mut},

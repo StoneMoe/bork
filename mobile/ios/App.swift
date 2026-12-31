@@ -61,6 +61,14 @@ final class MobileHost: NSObject, Host {
                            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
     lazy var audio = CallAudio(host: self)
     private lazy var documents = Documents(host: self)
+    private var drafts: [String?: ChatDraft] = [:]
+    var chatDraft: ChatDraft {
+        let peer = model.chatPeer
+        if let draft = drafts[peer] { return draft }
+        let draft = ChatDraft(peer: peer)
+        drafts[peer] = draft
+        return draft
+    }
 
     init(manager: FileManager = .default) throws {
         var data = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -79,7 +87,8 @@ final class MobileHost: NSObject, Host {
         DispatchQueue(label: "moe.iii.bork.updates").async { [weak self] in
             while self != nil {
                 guard let change = updates.wait(timeoutMs: 1000) else { continue }
-                DispatchQueue.main.sync { self?.receive(change) }
+                let next = ModelKt.decodeState(snapshot: change.snapshot)
+                DispatchQueue.main.sync { self?.receive(next, warning: change.warning) }
             }
         }
     }
@@ -93,13 +102,14 @@ final class MobileHost: NSObject, Host {
         if !app.path.isEmpty { app.path.removeLast() }
     }
 
-    private func receive(_ change: Change) {
-        let previous = model.roomId
-        model.update(snapshot: change.snapshot)
+    private func receive(_ next: BorkUI.State, warning: String?) {
+        let previous = model.state.room
+        model.update(next: next)
         (controller.presentedViewController as? ScreenPlayer)?.updatePause()
-        documents.refresh()
-        if let warning = change.warning { model.notifyUser(code: warning) }
-        guard previous != model.roomId else { return }
+        documents.refresh(previous)
+        if let warning { model.notifyUser(code: warning) }
+        guard previous?.id != model.roomId else { return }
+        drafts.removeAll()
         app.invitation = nil
         app.path = NavigationPath()
         if previous != nil { audio.leave() }
@@ -110,6 +120,31 @@ final class MobileHost: NSObject, Host {
         commands.async { [self] in
             guard let error = client.execute(request: request) else { return }
             DispatchQueue.main.async { self.model.notifyUser(code: error) }
+        }
+    }
+
+    func sendChat(room: String, draft: ChatDraft) {
+        guard model.roomId == room, chatDraft === draft, !draft.sending else { return }
+        let peer = draft.peer
+        let sent = draft.text, text = draft.message, photo = draft.photo
+        draft.sending = true
+        commands.async { [self] in
+            let error: String?
+            if let photo {
+                error = client.sendChatImage(room: room, peer: peer, text: text, width: photo.width,
+                                             height: photo.height, data: photo.data)
+            } else {
+                error = client.execute(request: model.chatRequest(room: room, peer: peer, text: text))
+            }
+            DispatchQueue.main.async {
+                guard self.model.roomId == room else { return }
+                draft.sending = false
+                if let error { self.model.notifyUser(code: error) }
+                else {
+                    if draft.text == sent { draft.text = "" }
+                    draft.photo = nil
+                }
+            }
         }
     }
 
@@ -146,8 +181,9 @@ final class MobileHost: NSObject, Host {
         }
     }
 
-    func sendFile(peer: String) { documents.pickSource(peer) }
+    func sendFile(room: String, peer: String?) { documents.pickSource(room: room, peer: peer) }
     func pickFolder() { documents.pickFolder() }
+    func showSavedFile(id: String) { documents.showSavedFile(id: id) }
     func watch(peer: String) {
         let player = ScreenPlayer(host: self, peer: peer)
         player.modalPresentationStyle = .fullScreen

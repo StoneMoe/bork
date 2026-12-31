@@ -54,9 +54,9 @@ export class Swarm {
     const index = peers.findIndex(
       (peer) => peer.peerID === announce.peerID && peer.address === announce.address && peer.port === announce.port,
     );
-    const previous = index < 0 ? undefined : peers.splice(index, 1)[0];
-    // 先选出当前全部可用地址，避免新成员在满员时错过最早的一条映射。
-    const { selected, next } = selectPeers(peers, announce.peerID, announce.numWant, previous?.next ?? 0);
+    if (index >= 0) peers.splice(index, 1);
+    // 先选候选再淘汰旧记录，满员时新成员仍能获取最早的一条映射。
+    const selected = selectPeers(peers, announce.peerID, announce.numWant);
     if (!announce.stopped) {
       if (peers.length >= MAX_SWARM_PEERS) peers.shift();
       peers.push({
@@ -64,7 +64,6 @@ export class Swarm {
         address: announce.address,
         port: announce.port,
         seenAt: now,
-        next,
       });
     }
     await this.savePeers(peers);
@@ -290,23 +289,15 @@ function ipv6WordsToBytes(words) {
   return bytes;
 }
 
-function selectPeers(active, currentPeerID, limit, offset) {
-  if (limit === 0) {
-    return { selected: [], next: offset };
-  }
+function selectPeers(active, currentPeerID, limit) {
   const endpoints = new Map();
   for (const peer of active) {
+    if (endpoints.size === limit) break;
     if (peer.peerID !== currentPeerID) {
       endpoints.set(`${peer.address}:${peer.port}`, peer);
     }
   }
-  if (endpoints.size <= limit) {
-    return { selected: [...endpoints.values()], next: 0 };
-  }
-  // 旧客户端每次只取一页。按端点排序，续约改变的存储顺序不会让同一批地址一直占据首页。
-  const keys = [...endpoints.keys()].sort();
-  const selected = Array.from({ length: limit }, (_, index) => endpoints.get(keys[(offset + index) % keys.length]));
-  return { selected, next: (offset + limit) % keys.length };
+  return [...endpoints.values()];
 }
 
 export function buildSuccessBody(externalIP, peers) {

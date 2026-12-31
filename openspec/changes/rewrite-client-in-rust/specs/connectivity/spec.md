@@ -45,6 +45,10 @@
 - **WHEN** 客户端向 Tracker 公告
 - **THEN** Tracker 可见派生的 tracker hash、由本次临时身份派生的 20 字节 `peer_id`、候选与源地址，收不到种子、房间状态或媒体明文
 
+#### Scenario: Tracker 请求限制候选数
+- **WHEN** 客户端请求的数量少于可用候选数量
+- **THEN** 自带 Tracker SHALL 排除请求者并按端点去重，按本次请求的上限返回候选。续约不需要保存分页位置，当前客户端可一次请求全部候选。
+
 #### Scenario: iOS 不具备原始多播权限
 
 - **WHEN** 用户在 iOS 上启用网关映射

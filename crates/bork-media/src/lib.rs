@@ -7,10 +7,11 @@ mod voice;
 pub use mixer::Mixer;
 pub use opus::Error;
 pub use playout::PlayoutStats;
-pub use voice::{Encoder, Processing, SystemEncoder};
+pub use voice::{Encoder, Processing, SystemEncoder, pack_voice};
 
 pub const SAMPLE_RATE: usize = 48_000;
 pub const FRAME_MS: usize = 10;
+pub const MAX_VOICE_FRAMES: usize = 4; // 一个 Opus 语音包可携带的新帧和副本总数。
 pub const FRAME_SAMPLES: usize = SAMPLE_RATE * FRAME_MS / 1_000;
 pub type PcmFrame = [f32; FRAME_SAMPLES];
 pub const SILENCE: PcmFrame = [0.; FRAME_SAMPLES];

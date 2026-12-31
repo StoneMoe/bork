@@ -40,7 +40,7 @@ pub(crate) enum Incoming {
     Packet(SocketAddr, usize),
     Discovery(Input<'static>),
     Status,
-    Sent,
+    Flush,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -372,11 +372,7 @@ impl Network {
         let endpoint = &mut self.endpoint;
         tokio::select! {
             msg = endpoint.socket.recv_from(buf) => self.received(msg, buf),
-            ready = endpoint.writable(), if endpoint.pending() => {
-                ready?;
-                endpoint.flush();
-                Ok(Incoming::Sent)
-            }
+            ready = endpoint.writable(), if endpoint.pending() => ready.map(|_| Incoming::Flush),
             Some(event) = self.rx.recv() => Ok(self.handle(event)),
             Some(_) = async { Some(self.stun_refresh.as_mut()?.tick().await) } => {
                 if self.stun.expire() {
@@ -391,7 +387,7 @@ impl Network {
                     self.update_trackers();
                     return Ok(Incoming::Status);
                 }
-                Ok(Incoming::Sent)
+                Ok(Incoming::Flush)
             }
         }
     }
@@ -407,7 +403,7 @@ impl Network {
                 if err.kind() == io::ErrorKind::ConnectionReset
                     || err.raw_os_error() == Some(10040) =>
             {
-                return Ok(Incoming::Sent);
+                return Ok(Incoming::Flush);
             }
             Err(err) => return Err(err),
         };
@@ -419,7 +415,7 @@ impl Network {
             tracing::info!(server = %addr, mapped = %self.stun.mapped[&addr].address, "STUN 映射变化");
             return Ok(self.addresses_changed());
         }
-        Ok(Incoming::Sent)
+        Ok(Incoming::Flush)
     }
 
     fn handle(&mut self, event: Event) -> Incoming {
@@ -431,17 +427,17 @@ impl Network {
                 } else {
                     self.stun.dns_errors.insert(server);
                 }
-                return Incoming::Sent;
+                return Incoming::Flush;
             }
             Event::Binding(addr, attempt) => {
                 if let Some(packet) = self.stun.request(addr, attempt) {
                     self.endpoint.enqueue(addr, packet, Delivery::Control);
                 }
-                return Incoming::Sent;
+                return Incoming::Flush;
             }
             Event::Interfaces(addrs) => {
                 if self.local == addrs {
-                    return Incoming::Sent;
+                    return Incoming::Flush;
                 }
                 tracing::info!(addresses = addrs.len(), "本机地址变化，重新发现");
                 self.local = addrs;
@@ -465,7 +461,7 @@ impl Network {
             }
             Event::Tracker(provider, addr, status) => {
                 if !self.announcements.borrow().contains(&addr) {
-                    return Incoming::Sent;
+                    return Incoming::Flush;
                 }
                 let key = (provider, addr);
                 let result = status.peers.as_ref().map(|p| p.len());

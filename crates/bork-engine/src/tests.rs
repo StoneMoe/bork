@@ -67,12 +67,22 @@ fn preferences_and_history_survive_restart_without_exposing_links() {
     let id = a.snapshot().recent[2].id;
     a.execute(Command::Rejoin(id)).unwrap();
     let first = a.snapshot().room.as_ref().unwrap().id;
+    let message = || Command::SendChat {
+        room: first,
+        peer: None,
+        text: "private-chat".into(),
+        image: None,
+    };
+    a.execute(message()).unwrap();
     let link = a.share_invite().unwrap();
     let snapshot = a.snapshot();
+    assert_eq!(snapshot.room.as_ref().unwrap().chat.len(), 1);
     assert_eq!(snapshot.recent[0].id, id);
     assert_eq!(snapshot.recent.len(), 6);
     assert!(!format!("{snapshot:?}").contains(&link));
     assert!(!a.diagnostics().unwrap().contains(&link));
+    assert!(!format!("{snapshot:?}").contains("private-chat"));
+    assert!(!a.diagnostics().unwrap().contains("private-chat"));
     drop(a);
     let b = open();
     assert_eq!(b.snapshot().local.nickname(), "小城");
@@ -80,6 +90,8 @@ fn preferences_and_history_survive_restart_without_exposing_links() {
     assert_eq!(b.snapshot().recent, snapshot.recent);
     b.execute(Command::Rejoin(id)).unwrap();
     assert_ne!(b.snapshot().room.as_ref().unwrap().id, first);
+    assert!(matches!(b.execute(message()), Err(Error::NotJoined)));
+    assert!(b.snapshot().room.as_ref().unwrap().chat.is_empty());
     assert_eq!(b.share_invite().unwrap(), link);
     b.execute(Command::Leave).unwrap();
     assert!(matches!(b.share_invite(), Err(Error::NotJoined)));
@@ -255,11 +267,18 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
     let second = b.subscribe(|| {});
     a.execute(Command::Create("文件".into())).unwrap();
     b.execute(Command::Join(a.share_invite().unwrap())).unwrap();
-    wait(&first, |s| s.audio.playback_level > 0);
+    // 入房提示音也会抬高播放电平。等会话可用且收到对端语音后再发送。
+    wait(&first, |s| {
+        !s.audio.speakers.is_empty()
+            && s.room
+                .as_ref()
+                .is_some_and(|room| room.members.iter().any(|m| m.rtt.is_some()))
+    });
     let peer = second.snapshot().room.as_ref().unwrap().id;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("报告.txt");
-    let send = || a.offer_file(peer, path.clone()).unwrap();
+    let room = first.snapshot().room.as_ref().unwrap().id;
+    let send = || a.share_file(room, Some(peer), path.clone()).unwrap();
     std::fs::write(&path, b"").unwrap();
     drop(second);
     let offered = send();
@@ -272,18 +291,19 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
     let id = await_file(&second, FileStatus::Offered);
     a.execute(Command::CancelFile(id)).unwrap();
     await_file(&second, FileStatus::Canceled);
-    for n in [0, 3 * bork_core::room::BLOCK + 7] {
-        let contents = (0..n).map(|i| i as u8).collect::<Vec<_>>();
+    for n in [0, 6 * bork_core::room::BLOCK + 7] {
+        // 每块的内容不同，后续块提前收齐时也要按文件顺序保存。
+        let contents = (0..n).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         std::fs::write(&path, &contents).unwrap();
         let target = dir.path().join(format!("接收-{n}"));
         send();
         let id = await_file(&second, FileStatus::Offered);
         assert!(!target.exists());
-        b.execute(Command::DismissFile(id)).unwrap();
         if n > 0 {
             std::fs::write(&target, b"old").unwrap();
         }
         b.execute(Command::AcceptFile {
+            room: peer,
             id,
             path: target.clone(),
             mode: SaveMode::from_dialog(&target).unwrap(),
@@ -292,25 +312,6 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
         let refreshed = b.subscribe(|| {});
         assert_eq!(await_file(&refreshed, FileStatus::Completed), id);
         assert_eq!(await_file(&first, FileStatus::Completed), id);
-        b.execute(Command::DismissFile(id)).unwrap();
-        wait(&refreshed, |s| {
-            s.room
-                .as_ref()
-                .unwrap()
-                .transfers
-                .iter()
-                .all(|t| t.id != id)
-        });
-        assert_eq!(await_file(&first, FileStatus::Completed), id);
-        a.execute(Command::DismissFile(id)).unwrap();
-        wait(&first, |s| {
-            s.room
-                .as_ref()
-                .unwrap()
-                .transfers
-                .iter()
-                .all(|t| t.id != id)
-        });
         assert_eq!(std::fs::read(target).unwrap(), contents);
         assert_eq!(refreshed.snapshot().room.as_ref().unwrap().id, peer);
         wait(&refreshed, |s| s.audio.playback_level > 0);
@@ -322,13 +323,14 @@ fn offers_survive_detached_ui_and_progress_during_voice() {
     let target = dir.path().join("不应覆盖");
     std::fs::write(&target, b"old").unwrap();
     b.execute(Command::AcceptFile {
+        room: peer,
         id,
         path: target.clone(),
         mode: SaveMode::from_dialog(&target).unwrap(),
     })
     .unwrap();
     await_file(&second, FileStatus::Failed(FileError::Integrity));
-    await_file(&first, FileStatus::Canceled);
+    await_file(&first, FileStatus::Failed(FileError::Integrity));
     assert_eq!(std::fs::read(target).unwrap(), b"old");
     let report = b.diagnostics().unwrap();
     assert!(report.contains("Failed(Integrity)"));

@@ -99,13 +99,14 @@ test("parallel mappings on one public IP renew and stop independently", async ()
   assert.deepEqual(new Uint8Array(await second.arrayBuffer()), expected);
 });
 
-test("numwant can return the entire swarm and legacy pages advance across renewals", async () => {
+test("numwant limits unique endpoints independently for each announce", async () => {
   const storage = new MemoryStorage();
   const swarm = new Swarm({ storage });
   const owner = "01".repeat(20);
   const ip = "c0000201";
   const candidates = Array.from({ length: 60 }, (_, index) => ({ address: ip, port: 6881 + index }));
   storage.peers = candidates.map((candidate) => ({ ...candidate, peerID: owner, seenAt: Date.now() }));
+  storage.peers.unshift({ ...storage.peers[0], peerID: "02".repeat(20) });
   const env = { SWARMS: { idFromName: (name) => name, get: () => swarm } };
   const query = `info_hash=${"a".repeat(20)}&peer_id=${"b".repeat(20)}&port=7000&uploaded=0&downloaded=0&left=0`;
   async function request(numwant, expected) {
@@ -119,8 +120,8 @@ test("numwant can return the entire swarm and legacy pages advance across renewa
 
   await request("&numwant=500", candidates);
   await request("", candidates.slice(0, 50));
-  await announce(swarm, owner, ip, 6881);
-  await request("&numwant=-1", [...candidates.slice(50), ...candidates.slice(0, 40)]);
+  await request("&numwant=-1", candidates.slice(0, 50));
+  await request("&numwant=2", candidates.slice(0, 2));
   await request("&numwant=0", []);
 });
 

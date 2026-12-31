@@ -106,7 +106,7 @@ fn compose_name_then_enter_and_leave() {
     w.idle();
     let room = w.app.state.room.as_ref().expect("提交中文房间名");
     assert_eq!(room.name, "房间");
-    w.click(46., 47.);
+    w.click(28., 28.);
     assert!(w.app.state.room.is_none());
     w.click(285., 435.);
     assert_eq!(
@@ -159,12 +159,13 @@ fn volume_popup_survives_pointer_crossing() {
     let mut w = Window::new();
     w.app.execute(Command::Create("Audio".into()));
     w.idle();
-    w.hover(794., 553.);
-    w.hover(790., 530.);
-    w.click(730., 504.);
+    let mic = if cfg!(windows) { 44. } else { 110. };
+    w.hover(mic, 583.);
+    w.hover(mic, 560.);
+    w.click(107., 536.);
     assert_ne!(w.app.state.settings.capture_gain, 100);
     assert_eq!(w.app.state.settings.playback_gain, 100);
-    w.click(795., 553.);
+    w.click(mic, 583.);
     assert!(w.app.state.local.muted);
 }
 
@@ -188,4 +189,35 @@ fn minimize_coalesces_updates_until_restore() {
     w.idle();
     assert_eq!(w.app.state.local.nickname(), "乙");
     assert!(w.app.state.room.is_some());
+}
+
+#[test]
+fn opening_chat_with_enter_does_not_send_the_draft() {
+    let mut w = Window::new();
+    w.app.execute(Command::Create("聊天".into()));
+    w.app.room.view = RoomView::VideoWithChat;
+    w.idle();
+    w.click(715., 583.);
+    w.step(vec![Event::Text("留在输入框".into())]);
+    w.click(if cfg!(windows) { 705. } else { 822. }, 28.);
+    // Windows 标题栏的拖动区和按钮可同时处于悬停状态。
+    let toggle = w
+        .ctx
+        .interaction_snapshot(|i| i.hovered.clone())
+        .into_iter()
+        .find(|&id| {
+            w.ctx
+                .read_response(id)
+                .is_some_and(|r| r.sense == egui::Sense::click())
+        })
+        .unwrap();
+    w.ctx.memory_mut(|m| m.request_focus(toggle));
+    w.key(Key::Enter);
+    w.idle();
+    assert!(w.app.state.room.as_ref().unwrap().chat.is_empty());
+    w.key(Key::Enter);
+    w.idle();
+    let chat = &w.app.state.room.as_ref().unwrap().chat;
+    assert_eq!(chat.len(), 1);
+    assert_eq!(&*chat[0].text, "留在输入框");
 }

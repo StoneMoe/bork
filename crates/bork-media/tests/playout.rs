@@ -56,6 +56,70 @@ fn wrap_reorder_and_late_playout() {
 }
 
 #[test]
+fn paired_voice_handles_timestamp_wrap_and_one_playback_deadline() {
+    let mut encoder = Encoder::voice().unwrap();
+    encoder.set_voice_rate(21).unwrap();
+    let start = Instant::now();
+    let mut mixer = Mixer::default();
+    for i in [0, 2] {
+        let mut first = speech(&mut encoder, start, i);
+        let second = speech(&mut encoder, start, i + 1);
+        first.data = pack_voice(&[&first.data, &second.data]).unwrap();
+        mixer.add(start, first).unwrap();
+        if i == 0 {
+            // 设备交给混音器的是预计播放时刻，通常比实际混音晚一个周期。
+            let next = start + Duration::from_millis(10);
+            assert_eq!(mixer.mix(next, false), STEREO_SILENCE);
+            assert_eq!(mixer.stats().decoded, 0);
+        }
+    }
+    // 首包的第二帧跨过时间戳回绕。下一包的两帧都不能以拆包时刻延长播放寿命。
+    for ms in [20, 30] {
+        let _ = mixer.mix(start + Duration::from_millis(ms), false);
+    }
+    assert_eq!(mixer.stats().decoded, 2);
+    assert_eq!(
+        mixer.mix(start + Duration::from_millis(120), false),
+        STEREO_SILENCE
+    );
+    assert_eq!(mixer.stats().expired, 2);
+}
+
+#[test]
+fn overlapping_voice_recovers_lost_packets_without_restarting_playout() {
+    let mut encoder = Encoder::voice().unwrap();
+    encoder.set_voice_rate(16).unwrap();
+    let mut mixer = Mixer::default();
+    let start = Instant::now();
+    let frames = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| speech(&mut encoder, start, n));
+    let batch = |start: usize, end: usize| {
+        let data = frames[start..=end]
+            .iter()
+            .map(|p| p.data.as_ref())
+            .collect::<Vec<_>>();
+        AudioPacket {
+            sequence: frames[end].sequence,
+            data: pack_voice(&data).unwrap(),
+            ..frames[start]
+        }
+    };
+    // 三帧包和四帧包交替。连续丢失三包后，用最新一包补齐缺口。
+    for (first, last) in [(0, 2), (1, 3), (1, 4), (5, 8)] {
+        mixer.add(start, batch(first, last)).unwrap();
+    }
+    for i in 0..9 {
+        mixer.mix(start + Duration::from_millis(i * 10), false);
+    }
+    assert_eq!(mixer.stats().decoded, 9);
+    // 重叠的帧已播放，不应重新起播。
+    let now = start + Duration::from_millis(90);
+    mixer.add(now, batch(6, 9)).unwrap();
+    mixer.mix(now, false);
+    assert_eq!(mixer.stats().decoded, 10);
+    assert_eq!(mixer.stats().late, 0);
+}
+
+#[test]
 fn out_of_order_start_keeps_the_first_frame_until_playback_can_start() {
     let mut mixer = Mixer::default();
     let mut encoder = Encoder::voice().unwrap();
@@ -165,7 +229,7 @@ fn processing_switches_independently_and_opus_stops_in_silence() {
 }
 
 #[test]
-fn late_burst_never_replays_compensated_time_and_delay_returns_to_normal() {
+fn late_burst_preserves_delayed_frames_and_delay_returns_to_normal() {
     let mut encoder = Encoder::voice().unwrap();
     let mut mixer = Mixer::default();
     let start = Instant::now();
@@ -187,12 +251,13 @@ fn late_burst_never_replays_compensated_time_and_delay_returns_to_normal() {
         let _ = mixer.mix(now, false);
     }
     let stats = mixer.stats();
-    assert_eq!(stats.concealed, 4);
-    assert_eq!(stats.late, 4);
+    // 停顿持续五个周期，原有余量够播一帧。其余四个周期等待，不丢弃稍后赶到的原帧。
+    assert_eq!(stats.concealed, 0);
+    assert_eq!(stats.late, 0);
     assert_eq!(stats.fec_attempts, 1);
-    assert_eq!(stats.expanded, 1);
-    assert_eq!(stats.accelerated, 1);
-    assert_eq!(stats.decoded, 195);
+    assert_eq!(stats.expanded, 4);
+    assert_eq!(stats.accelerated, stats.expanded);
+    assert_eq!(stats.decoded, 199);
     assert_eq!(stats.decode_errors, 0);
 }
 
@@ -277,9 +342,11 @@ fn persistent_network_delay_step_does_not_cause_a_run_of_losses() {
         }
         let _ = mixer.mix(now, false);
     }
-    assert_eq!(mixer.stats().late, 1);
-    assert_eq!(mixer.stats().concealed, 1);
-    assert_eq!(mixer.stats().decoded, 48);
+    let stats = mixer.stats();
+    assert_eq!(stats.late, 0);
+    assert_eq!(stats.concealed, 0);
+    assert_eq!(stats.expanded, 1);
+    assert_eq!(stats.decoded, sent);
 }
 
 #[test]
@@ -315,7 +382,7 @@ fn expired_speaker_does_not_silence_fresh_speech_in_the_same_mix() {
     let mut mixer = Mixer::default();
     let mut encoder = Encoder::voice().unwrap();
     let first = Instant::now();
-    let now = first + Duration::from_millis(95);
+    let now = first + Duration::from_millis(115);
     for n in 0..2 {
         let p = speech(&mut encoder, first, n);
         mixer
@@ -333,7 +400,7 @@ fn expired_speaker_does_not_silence_fresh_speech_in_the_same_mix() {
     }
     let (frame, deadline) = mixer.mix_with_deadline(now + Duration::from_millis(10), false);
     assert!(rms(frame.as_flattened()) > 0.01);
-    assert_eq!(deadline, now + Duration::from_millis(100));
+    assert_eq!(deadline, now + Duration::from_millis(120));
     assert_eq!(mixer.stats().expired, 2);
 }
 

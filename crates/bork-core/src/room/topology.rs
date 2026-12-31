@@ -4,7 +4,59 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-pub(super) const REFRESH: Duration = Duration::from_secs(10);
+pub(super) const SMALL_ROOM_PEERS: usize = 7; // 不含本机。
+const REFRESH: Duration = Duration::from_secs(10);
+const MAX_GROUPS: usize = 50;
+
+pub(super) struct Refresh {
+    pub at: Instant,
+    group: usize,
+    pending: usize, // 拓扑变化后，剩余需要尽快通知的组数。
+}
+
+impl Refresh {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            at: now + REFRESH,
+            group: 0,
+            pending: 0,
+        }
+    }
+
+    pub fn changed(&mut self, now: Instant) {
+        // 加入或离开可能接连发生。保持轮转位置，以免总是发给最前面的几人。
+        if self.pending == 0 {
+            self.at = now;
+        }
+        self.pending = MAX_GROUPS;
+    }
+
+    pub fn targets<'a>(
+        &mut self,
+        now: Instant,
+        local: PeerId,
+        active: &'a [(PeerId, Path)],
+    ) -> impl Iterator<Item = (PeerId, Path)> + 'a {
+        let groups = if active.len() <= SMALL_ROOM_PEERS {
+            1
+        } else {
+            active.len().min(MAX_GROUPS)
+        };
+        // 轮换起点随发布者变化，分散接收端的压力。只按已连接成员分组。
+        let start = active.partition_point(|(id, _)| *id < local);
+        let slot = (start + self.group) % groups;
+        self.group = (self.group + 1) % groups;
+        self.pending = self.pending.min(groups).saturating_sub(1);
+        // 每轮只需唤醒有限次数。发生变化时用较短的周期尽快更新，避免一次挤满出口。
+        let cycle = if self.pending > 0 {
+            Duration::from_millis(500)
+        } else {
+            REFRESH
+        };
+        self.at = now + cycle / groups as u32;
+        active.iter().copied().skip(slot).step_by(groups)
+    }
+}
 pub(super) const TTL: Duration = Duration::from_secs(30);
 
 pub(super) fn usable(address: SocketAddr, path: Path) -> bool {
@@ -55,7 +107,7 @@ fn read_addresses(mut input: &[u8], list: &mut Vec<SocketAddr>) -> Option<usize>
 
 pub(super) fn encode(
     local: &BTreeSet<SocketAddr>,
-    direct: &BTreeMap<PeerId, SocketAddr>,
+    active: &[(PeerId, Path)],
     recipient: PeerId,
     path: Path,
 ) -> Bytes {
@@ -70,7 +122,8 @@ pub(super) fn encode(
         count += 1;
     }
     encoded[..2].copy_from_slice(&count.to_be_bytes());
-    for (&id, &addr) in direct {
+    for &(id, member) in active {
+        let Path::Direct(addr) = member else { continue };
         if id == recipient {
             continue;
         }
@@ -135,19 +188,17 @@ pub(super) fn decode_assignment(mut input: &[u8], local: PeerId) -> Option<Vec<P
     Some(ids.into_iter().collect())
 }
 
-/// 每次选择能多覆盖最多成员的直连节点。BTreeMap 使覆盖量相同时 PeerID 小者优先。
+/// 优先选择在转发额度内能覆盖最多新听众的直连成员。
 pub(super) fn fanout(
     local: PeerId,
     peers: &BTreeMap<PeerId, Peer>,
     now: Instant,
 ) -> BTreeMap<PeerId, Vec<PeerId>> {
-    let mut uncovered = BTreeSet::new();
     let mut plan: BTreeMap<PeerId, Vec<PeerId>> = BTreeMap::new();
     let mut direct = Vec::new();
     for (&id, peer) in peers {
         match peer.path() {
             Some(Path::Direct(_)) => {
-                uncovered.insert(id);
                 direct.push((id, peer));
             }
             Some(Path::Bridge { via, .. }) => {
@@ -158,35 +209,32 @@ pub(super) fn fanout(
         }
     }
     // 小房间先减少一跳的排队和绕路。只通过桥接可达的成员保留上面的分配。
-    if direct.len() + plan.values().map(Vec::len).sum::<usize>() < 8 {
+    if direct.len() + plan.values().map(Vec::len).sum::<usize>() <= SMALL_ROOM_PEERS {
         for (id, _) in direct {
             plan.entry(id).or_default();
         }
         return plan;
     }
-    // 覆盖人数相同时从自己的下一个 PeerID 开始选。全互连房间的转发负载因此分布在所有成员上。
+    // 每个第一跳还可覆盖若干听众。将可选转发上限设为 √(n−1)，
+    // 使全互连时发言者和最忙转发者发送的副本数相近。必要桥接先占用额度。
+    let limit = direct.len().saturating_sub(1).isqrt();
+    // 从本机之后选转发者，从本机之前反向分配听众。大多数听众加入或离开时，
+    // 已经在转发的成员能继续承担原有工作，不必让后续所有人一起切换角色。
     let start = direct.partition_point(|(id, _)| *id < local);
     direct.rotate_left(start);
-    while !uncovered.is_empty() {
-        let mut best = None;
-        let mut best_count = 0;
-        for &(id, peer) in &direct {
-            let count = uncovered
-                .iter()
-                .filter(|&&target| target == id || peer.claims(target, now))
-                .count();
-            if count > best_count {
-                best = Some((id, peer));
-                best_count = count;
-            }
-        }
-        let Some((via, peer)) = best else {
-            break;
-        };
-        uncovered.remove(&via);
+    let mut uncovered = direct
+        .iter()
+        .rev()
+        .map(|&(id, _)| id)
+        .filter(|id| !plan.contains_key(id))
+        .collect::<Vec<_>>();
+    while let Some((via, peer)) = forwarder(&direct, &uncovered, &plan, limit, now) {
         let assigned = plan.entry(via).or_default();
         uncovered.retain(|&id| {
-            if !peer.claims(id, now) {
+            if id == via {
+                return false;
+            }
+            if assigned.len() >= limit || !peer.claims(id, now) {
                 return true;
             }
             assigned.push(id);
@@ -201,6 +249,37 @@ pub(super) fn fanout(
     plan
 }
 
+fn forwarder<'a>(
+    direct: &[(PeerId, &'a Peer)],
+    uncovered: &[PeerId],
+    plan: &BTreeMap<PeerId, Vec<PeerId>>,
+    limit: usize,
+    now: Instant,
+) -> Option<(PeerId, &'a Peer)> {
+    if uncovered.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut best_count = 0;
+    for &(id, peer) in direct {
+        let spare = limit.saturating_sub(plan.get(&id).map_or(0, Vec::len));
+        let forward = uncovered
+            .iter()
+            .filter(|&&target| target != id && peer.claims(target, now))
+            .take(spare)
+            .count();
+        let count = forward + usize::from(uncovered.contains(&id));
+        if count == limit + 1 {
+            return Some((id, peer));
+        }
+        if count > best_count {
+            best = Some((id, peer));
+            best_count = count;
+        }
+    }
+    best
+}
+
 pub(super) fn screen_fanout(
     peers: &BTreeMap<PeerId, Peer>,
     screen: super::Screen,
@@ -209,7 +288,8 @@ pub(super) fn screen_fanout(
     let mut plan: BTreeMap<PeerId, Vec<PeerId>> = BTreeMap::new();
     let mut direct = Vec::new();
     for (&id, peer) in peers {
-        if peer.viewing.stream != screen.stream || !peer.decoders().supports(screen.format.profile)
+        if peer.viewing.stream != screen.stream
+            || !peer.viewing.codecs.supports(screen.format.profile)
         {
             continue;
         }
@@ -222,7 +302,8 @@ pub(super) fn screen_fanout(
     // 仅转发时无需解码。若中转者自己也开始观看，换流前不能再把不兼容的帧交给它。
     plan.retain(|via, _| {
         peers.get(via).is_some_and(|peer| {
-            peer.viewing.stream != screen.stream || peer.decoders().supports(screen.format.profile)
+            peer.viewing.stream != screen.stream
+                || peer.viewing.codecs.supports(screen.format.profile)
         })
     });
     // 视频单路带宽大，避免让同一人给几十个观看者转发。全互连时两跳各发约 √N 份。

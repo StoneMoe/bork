@@ -9,7 +9,7 @@ Tracker 在 `/announce` 接受 BEP 3 的 HTTP 请求。请求的 `User-Agent` �
 
 响应使用 BEP 23 紧凑格式，IPv6 候选放在 BEP 7 的 `peers6` 中，BEP 24 的 `external ip` 返回请求源地址。
 Tracker 排除请求方 `peer_id` 的全部记录，按 IP 和端口去重。`numwant=500` 可一次获取全部剩余候选。
-省略 `numwant` 或指定 `-1` 时默认返回最多 50 个候选。若一页放不下，同一注册下次续约时从下一页继续。
+每次请求按 `numwant` 限制返回数量。省略或指定 `-1` 时最多返回 50 个候选，指定 `0` 时不返回候选。
 
 每个 `info_hash` 使用独立的 [SQLite Durable Object](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#synchronous-kv-api)。
 每次请求读取一次房间记录。每个房间最多存储 500 条注册，满时淘汰最久未续约的记录。

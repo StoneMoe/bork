@@ -2,8 +2,9 @@ mod install;
 
 use crate::{
     icons::{Icon, accessible},
-    style::{Text, bold, colors, popup_frame},
+    style::{Text, bold, colors, popup_frame, progress_ring},
 };
+use bork_engine::{RoomSnapshot, UpdateRequired};
 use bork_update::{Phase, State, Updater};
 use eframe::egui::{self, Align, Context, Layout, Response, RichText, Ui, vec2};
 use install::{Installation, Prepared};
@@ -28,6 +29,10 @@ pub struct Updates {
 struct PendingInstall {
     result: mpsc::Receiver<io::Result<Prepared>>,
     popup: egui::Id, // 安装失败时回到发起操作的标题栏或诊断页。
+}
+
+fn header_popup() -> egui::Id {
+    egui::Id::unique("header-update")
 }
 
 impl Updates {
@@ -60,40 +65,91 @@ impl Updates {
         Some(state)
     }
 
-    pub fn header(&mut self, ui: &mut Ui, lang: Text, in_room: bool) {
-        let Some(state) = self.state() else { return };
+    fn check(&self) {
+        if let Some((updater, _)) = &self.live {
+            updater.check();
+        }
+    }
+
+    pub fn header(&mut self, ui: &mut Ui, lang: Text, room: Option<&RoomSnapshot>) {
+        // 成员只决定入口是否可见。已经打开的更新界面不随成员离开而消失。
+        let open = egui::Popup::is_id_open(ui.ctx(), header_popup());
+        let show_check = open
+            || room.is_some_and(|r| {
+                r.members
+                    .iter()
+                    .any(|m| m.update_required() == Some(UpdateRequired::Local))
+            });
+        let Some(mut state) = self.state() else {
+            if show_check && self.live.is_none() {
+                manual_update(ui, lang);
+            }
+            return;
+        };
+        #[cfg(feature = "screenshots")]
+        let show_check = show_check || self.preview_header;
+        let response = match state.phase {
+            Phase::Checking | Phase::Current | Phase::CheckFailed => {
+                if !show_check {
+                    return;
+                }
+                self.check_button(ui, lang, open, &mut state)
+            }
+            _ => self.download_button(ui, lang, &state),
+        };
+        self.popup(ui, response, lang, room.is_some(), &state, true);
+    }
+
+    fn check_button(&self, ui: &mut Ui, lang: Text, open: bool, state: &mut State) -> Response {
+        let label = if state.phase == Phase::Checking {
+            self.title(lang, state.phase)
+        } else {
+            lang.t("检查更新", "Check for updates")
+        };
+        let response = Icon::Update.tinted(ui, label, colors(ui).accent);
+        if response.clicked()
+            && !open
+            && state.phase != Phase::Checking
+            && let Some((updater, _)) = &self.live
+        {
+            updater.check();
+            *state = updater.state();
+        }
+        response
+    }
+
+    fn download_button(&self, ui: &mut Ui, lang: Text, state: &State) -> Response {
         let p = colors(ui);
         let tint = match state.phase {
             phase if self.failed(phase) => p.warning,
-            Phase::Available | Phase::Downloading => p.accent,
             Phase::Ready => p.green,
-            _ => return,
+            _ => p.accent,
         };
-        let label = self.title(lang, state.phase);
-        let response = Icon::Download.tinted(ui, label, tint);
+        let response = Icon::Download.tinted(ui, self.title(lang, state.phase), tint);
         if state.phase == Phase::Downloading {
-            let rect = response.rect.shrink(7.);
-            let end = rect.left() + rect.width() * fraction(&state);
-            ui.painter()
-                .hline(rect.left()..=end, rect.bottom() + 2., p.hairline(tint));
+            progress_ring(ui, response.rect.center(), 13., fraction(state));
         }
-        self.popup(ui, response, lang, in_room, &state, true);
+        response
     }
 
     pub fn diagnostics(&mut self, ui: &mut Ui, lang: Text, in_room: bool) {
-        let Some(state) = self.state() else { return };
+        let state = self.state();
         let p = colors(ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let Some(state) = state else {
+                if self.live.is_none() {
+                    website_link(ui, lang);
+                }
+                return;
+            };
             match state.phase {
                 Phase::Checking => {
                     ui.add(egui::Spinner::new().size(13.).color(p.accent));
                     ui.colored_label(p.muted, lang.t("正在检查更新", "Checking for updates"));
                 }
                 Phase::Current | Phase::CheckFailed => {
-                    if ui.link(lang.t("检查更新", "Check for updates")).clicked()
-                        && let Some((updater, _)) = &self.live
-                    {
-                        updater.check();
+                    if ui.link(lang.t("检查更新", "Check for updates")).clicked() {
+                        self.check();
                     }
                     let (color, text) = if state.phase == Phase::Current {
                         (p.muted, lang.t("已是最新版本", "Up to date"))
@@ -117,13 +173,16 @@ impl Updates {
 
     fn title(&self, lang: Text, phase: Phase) -> &'static str {
         match phase {
+            Phase::Checking => lang.t("正在检查更新", "Checking for updates"),
+            Phase::Current => lang.t("暂无可用更新", "No update available"),
+            Phase::CheckFailed => lang.t("检查更新失败", "Could not check for updates"),
             Phase::Available | Phase::Ready if self.install_error.is_some() => {
                 lang.t("更新未安装", "Update not installed")
             }
             Phase::Downloading => lang.t("正在下载更新", "Downloading update"),
             Phase::Ready => lang.t("更新已就绪", "Update ready"),
             Phase::DownloadFailed => lang.t("下载未完成", "Download incomplete"),
-            _ => lang.t("发现新版本", "Update available"),
+            Phase::Available => lang.t("发现新版本", "Update available"),
         }
     }
 
@@ -138,7 +197,11 @@ impl Updates {
     ) {
         let p = colors(ui);
         let frame = popup_frame(ui.ctx()).inner_margin(15);
-        let id = ui.scope_id().with(("update", header));
+        let id = if header {
+            header_popup()
+        } else {
+            ui.scope_id().with("update")
+        };
         let popup = egui::Popup::from_toggle_button_response(&r)
             .id(id)
             .align(egui::RectAlign::BOTTOM_END)
@@ -156,7 +219,9 @@ impl Updates {
             ui.set_width(256.);
             ui.spacing_mut().item_spacing = vec2(8., 8.);
             ui.horizontal(|ui| {
-                if self.failed(state.phase) {
+                if state.phase == Phase::Checking {
+                    ui.add(egui::Spinner::new().size(15.).color(p.accent));
+                } else if self.failed(state.phase) {
                     let (rect, _) = ui.allocate_exact_size(vec2(18., 18.), egui::Sense::hover());
                     Icon::Warning.paint(ui.painter(), rect.center(), 18., p.warning);
                 }
@@ -171,27 +236,48 @@ impl Updates {
                     }
                 });
             });
-            let version = format!("Bork {}  →  {}", crate::VERSION, state.version);
-            ui.label(
-                RichText::new(version)
-                    .monospace()
-                    .size(12.)
-                    .color(p.emphasized),
-            );
-            ui.add_space(4.);
-            if state.phase == Phase::Downloading {
-                progress(ui, state);
-            } else {
-                self.action(ui, lang, in_room, state, id);
+            match state.phase {
+                Phase::Checking => {}
+                Phase::Current => {
+                    ui.colored_label(
+                        p.muted,
+                        lang.t(
+                            "当前发布渠道还没有新版本，请稍后再试。",
+                            "No newer version is available on this channel yet. Try again later.",
+                        ),
+                    );
+                }
+                Phase::CheckFailed => {
+                    if ui.link(lang.t("重新检查", "Try again")).clicked() {
+                        self.check();
+                    }
+                }
+                _ => self.release(ui, lang, in_room, state, id),
             }
         });
+    }
+
+    fn release(&mut self, ui: &mut Ui, lang: Text, in_room: bool, state: &State, id: egui::Id) {
+        let version = format!("Bork {}  →  {}", crate::VERSION, state.version);
+        ui.label(
+            RichText::new(version)
+                .monospace()
+                .size(12.)
+                .color(colors(ui).emphasized),
+        );
+        ui.add_space(4.);
+        if state.phase == Phase::Downloading {
+            progress(ui, state);
+        } else {
+            self.action(ui, lang, in_room, state, id);
+        }
     }
 
     fn hint(&self, lang: Text, phase: Phase, blocked: bool) -> &'static str {
         match phase {
             Phase::Ready if blocked => lang.t(
-                "校验通过。离开房间后即可安装。",
-                "Verified. Leave the room to install.",
+                "校验通过。离房后点右上角的更新图标安装。",
+                "Verified. Leave the room and use the update icon at the top right to install.",
             ),
             Phase::Ready if self.install_error.is_some() => lang.t(
                 "未能开始安装，请重试。",
@@ -248,11 +334,12 @@ impl Updates {
         let blocked = ready && in_room;
         let hint = self.hint(lang, state.phase, blocked);
         ui.add(egui::Label::new(RichText::new(hint).size(12.).color(p.muted)).wrap());
+        if blocked {
+            return;
+        }
         ui.add_space(6.);
         let label = self.action_label(lang, state);
-        let pressed = ui.add_enabled_ui(!blocked, |ui| primary_button(ui, &label));
-        if pressed.inner
-            && !blocked
+        if primary_button(ui, &label)
             && let Some((updater, installation)) = &self.live
         {
             self.install_error = None;
@@ -308,10 +395,16 @@ impl Updates {
             self.preview_preparing = true;
             return;
         }
-        self.preview_header = !scene.contains("settings");
-        let version = String::from("1.4.0");
+        self.preview_header = !scene.contains("settings") && !scene.contains("closed");
+        let version = String::from("2026.1230.1");
         self.sample = Some(State {
-            phase: if scene.contains("progress") {
+            phase: if scene.contains("checking") {
+                Phase::Checking
+            } else if scene.contains("current") {
+                Phase::Current
+            } else if scene.contains("check-failed") {
+                Phase::CheckFailed
+            } else if scene.contains("progress") {
                 Phase::Downloading
             } else if scene.contains("ready") {
                 Phase::Ready
@@ -328,6 +421,24 @@ impl Updates {
             size: 29_312_512,
         });
     }
+}
+
+fn manual_update(ui: &mut Ui, lang: Text) {
+    let label = lang.t("获取最新版", "Get the latest version");
+    let response = Icon::Update.tinted(ui, label, colors(ui).accent);
+    egui::Popup::from_toggle_button_response(&response)
+        .id(header_popup())
+        .align(egui::RectAlign::BOTTOM_END)
+        .frame(popup_frame(ui.ctx()).inner_margin(15))
+        .accessible_name(label)
+        .show(|ui| website_link(ui, lang));
+}
+
+fn website_link(ui: &mut Ui, lang: Text) {
+    ui.hyperlink_to(
+        lang.t("前往官网下载最新版", "Download from Bork’s website"),
+        "https://bork.iii.moe/",
+    );
 }
 
 fn preparing(ctx: &Context, lang: Text) {

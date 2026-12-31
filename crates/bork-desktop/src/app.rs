@@ -1,13 +1,15 @@
 use crate::{
     icons::Icon,
     lobby::Lobby,
-    room::RoomUi,
+    room::{RoomUi, RoomView, SIDEBAR_WIDTH},
     settings::Settings,
     style::{self, Text, colors},
     update::Updates,
 };
 use bork_engine::{Command, Engine, Error, Event, Locale, RoomError, Snapshot, Subscription};
-use eframe::egui::{self, Align, Context, Layout, RichText, Ui, UiBuilder, ViewportCommand, vec2};
+use eframe::egui::{
+    self, Align, Context, Layout, Rect, RichText, Ui, UiBuilder, ViewportCommand, vec2,
+};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ impl App {
         use bork_engine::InviteError;
         match error {
             Error::File(problem) => crate::room::file_failure(*problem, self.lang()),
+            Error::Chat(problem) => crate::room::chat_failure(*problem, self.lang()),
             _ if self.state.locale == Locale::Chinese => return error.to_string(),
             Error::Room(RoomError::Invite(InviteError::InvalidInvite)) => "Invalid room invite",
             Error::Room(RoomError::Invite(InviteError::InvalidName)) => {
@@ -123,12 +126,13 @@ impl App {
         if let Some(old) = &self.state.room
             && next.room.as_ref().is_none_or(|room| room.id != old.id)
         {
+            self.room.forget_draft(ctx);
             self.room = RoomUi::default();
             self.invite = None;
         }
         self.state = next;
         #[cfg(feature = "screenshots")]
-        self.preview_transfers();
+        self.preview_room();
         let focused = ctx.input(|i| i.focused);
         if focused && !self.focused {
             self.execute(Command::SystemLanguage(bork_engine::system_language()));
@@ -137,39 +141,41 @@ impl App {
         self.room.sync(&self.engine, &self.state, ctx);
     }
 
-    fn header(&mut self, ui: &mut Ui) {
-        let p = colors(ui);
+    fn room_title(&mut self, ui: &mut Ui, bar: Rect, room: &bork_engine::RoomSnapshot) {
         let lang = self.lang();
-        let state = self.state.clone();
-        let bar = ui.max_rect();
-        ui.painter()
-            .hline(bar.x_range(), bar.bottom() - 0.5, p.border);
-        if cfg!(windows) {
-            let drag = ui.interact(
-                bar,
-                ui.scope_id().with("drag"),
-                egui::Sense::click_and_drag(),
-            );
-            if drag.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if drag.double_clicked() {
-                maximize(ui);
-            }
+        let p = colors(ui);
+        let mut title = ui.new_child(
+            UiBuilder::new()
+                .max_rect(bar.shrink2(vec2(10., 0.)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        self.leave_button(&mut title, room);
+        title.add_space(5.);
+        Self::brand(&mut title, "/");
+        let label = RichText::new(&room.name)
+            .font(style::bold(15.))
+            .variation("wght", 550.)
+            .line_height(Some(15.))
+            .extra_letter_spacing(1.2)
+            .color(p.strong);
+        // 给邀请按钮留位。Label 截断长房名时，悬停可见完整名称。
+        const INVITE_GAP: f32 = 10.;
+        let width = (title.available_width() - 36. - INVITE_GAP).max(0.);
+        title.scope(|ui| {
+            ui.set_max_width(width);
+            ui.add(egui::Label::new(label).selectable(false).truncate());
+        });
+        title.add_space(INVITE_GAP);
+        if Icon::Invite
+            .button(&mut title, lang.t("分享房间邀请", "Share room invite"))
+            .clicked()
+        {
+            self.open_invite(ui.ctx());
         }
-        ui.spacing_mut().item_spacing.x = 0.;
-        if state.room.is_some() {
-            ui.add_space(16.);
-            if Icon::Back
-                .button(ui, lang.t("离开房间", "Leave room"))
-                .clicked()
-            {
-                self.execute(Command::Leave);
-            }
-            ui.add_space(10.);
-        } else {
-            ui.add_space(24.);
-        }
+    }
+
+    fn brand(ui: &mut Ui, tail: &str) {
+        let p = colors(ui);
         // egui 只在同一个标签的字符之间加字距，分段着色时需保留段间的字距。
         let spacing = 2.7;
         let brand = RichText::new("BORK")
@@ -179,7 +185,7 @@ impl App {
             .color(p.text);
         ui.add(egui::Label::new(brand).selectable(false).extend());
         ui.add_space(spacing);
-        let tail = if state.room.is_some() { "/" } else { "/VOICE" };
+
         ui.add(
             egui::Label::new(
                 RichText::new(tail)
@@ -192,45 +198,67 @@ impl App {
             .selectable(false)
             .extend(),
         );
-        if let Some(room) = &state.room {
-            ui.add_space(spacing);
-            let label = RichText::new(&room.name)
-                .font(style::bold(15.))
-                .variation("wght", 550.)
-                .line_height(Some(15.))
-                .extra_letter_spacing(1.2)
-                .color(p.strong);
-            ui.scope(|ui| {
-                ui.set_max_width((bar.width() * 0.4).min(360.));
-                ui.add(egui::Label::new(label).selectable(false).truncate());
-            });
-            ui.add_space(3.);
-            if Icon::Invite
-                .sized(
-                    ui,
-                    lang.t("分享房间邀请", "Share room invite"),
-                    p.muted,
-                    30.,
-                    19.,
-                )
-                .clicked()
-            {
-                self.open_invite(ui.ctx());
+        ui.add_space(spacing);
+    }
+
+    fn header(&mut self, ui: &mut Ui) -> Rect {
+        let p = colors(ui);
+        let lang = self.lang();
+        let state = self.state.clone();
+        let bar = ui.max_rect();
+        ui.painter()
+            .hline(bar.x_range(), bar.bottom() - 0.5, p.border);
+        if cfg!(windows) {
+            let drag = ui.interact(
+                bar,
+                ui.scope_id().with("drag"),
+                egui::Sense::CLICK | egui::Sense::DRAG,
+            );
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                maximize(ui);
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if cfg!(windows) {
-                window_controls(ui, lang);
-            } else {
-                ui.add_space(24.);
-            }
-            let settings = Icon::Settings.button(ui, lang.t("设置", "Settings"));
-            if settings.clicked() {
-                self.settings = Some(Settings::new(&state));
-            }
-            self.warnings(ui);
-            self.updates.header(ui, lang, state.room.is_some());
-        });
+        ui.spacing_mut().item_spacing.x = 0.;
+        if state.room.is_none() {
+            ui.add_space(24.);
+            Self::brand(ui, "/VOICE");
+        }
+        let space = ui
+            .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if cfg!(windows) {
+                    window_controls(ui, lang);
+                } else {
+                    ui.add_space(24.);
+                }
+                let settings = Icon::Settings.button(ui, lang.t("设置", "Settings"));
+                if settings.clicked() {
+                    self.settings = Some(Settings::new(&state));
+                }
+                self.warnings(ui);
+                self.updates.header(ui, lang, state.room.as_ref());
+                if let Some(room) = &state.room
+                    && self.room.view != RoomView::Members
+                {
+                    self.chat_toggle(ui, room);
+                }
+                ui.available_rect_before_wrap()
+            })
+            .inner;
+        let Some(room) = &state.room else {
+            return space;
+        };
+        // 更新和告警随时会出现。先预留右侧按钮，再把空闲的标签区让给长房名。
+        let width = if self.room.view == RoomView::Members {
+            SIDEBAR_WIDTH.min(space.width())
+        } else {
+            space.width()
+        };
+        let (title, tabs) = space.split_left_right_at_x(space.left() + width);
+        self.room_title(ui, title, room);
+        tabs
     }
 
     fn show_settings(&mut self, ctx: &Context) {
@@ -261,17 +289,23 @@ impl eframe::App for App {
         if !self.room.fullscreen {
             style::paint_background(ui);
         }
-        let shell = style::shell(ui);
-        let (header, body) = shell.split_top_bottom_at_y(shell.top() + 70.);
-        if !self.room.fullscreen {
+        let (shell, height) = if self.state.room.is_some() {
+            (ui.max_rect(), 56.)
+        } else {
+            (style::shell(ui), 70.)
+        };
+        let (header, body) = shell.split_top_bottom_at_y(shell.top() + height);
+        let tabs = if self.room.fullscreen {
+            Rect::NOTHING
+        } else {
             self.header(
                 &mut ui.new_child(
                     UiBuilder::new()
                         .max_rect(header)
                         .layout(Layout::left_to_right(Align::Center)),
                 ),
-            );
-        }
+            )
+        };
         let content = if self.room.fullscreen {
             ui.max_rect()
         } else {
@@ -279,7 +313,7 @@ impl eframe::App for App {
         };
         let mut main = ui.new_child(UiBuilder::new().max_rect(content));
         if self.state.room.is_some() {
-            self.show_room(&mut main, frame);
+            self.show_room(&mut main, frame, tabs);
         } else {
             self.show_lobby(&mut main, self.settings.is_none());
         }

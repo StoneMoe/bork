@@ -27,6 +27,8 @@ class BorkApplication : Application(), Host {
     internal var activity: MainActivity? = null
     internal var page by mutableStateOf(Page.Home)
     internal var video by mutableStateOf<String?>(null)
+    private val drafts = mutableMapOf<String?, ChatDraft>()
+    internal val chatDraft get() = drafts.getOrPut(model.chatPeer) { ChatDraft(model.chatPeer) }
 
     override fun onCreate() {
         super.onCreate()
@@ -47,8 +49,9 @@ class BorkApplication : Application(), Host {
             updates.use {
                 while (isActive) {
                     val change = updates.wait(1000u) ?: continue
+                    val next = decodeState(change.snapshot)
                     withContext(Dispatchers.Main) {
-                        receive(change.snapshot)
+                        receive(next)
                         change.warning?.let(model::notifyUser)
                     }
                 }
@@ -56,11 +59,12 @@ class BorkApplication : Application(), Host {
         }
     }
 
-    private fun receive(snapshot: String) {
-        val previous = model.roomId
+    private fun receive(snapshot: State) {
+        val previous = model.state.room
         model.update(snapshot)
-        documents.refresh()
-        if (previous == model.roomId) return
+        documents.refresh(previous)
+        if (previous?.id == model.roomId) return
+        drafts.clear()
         back()
         // 快照可能合并掉中间的离房状态。上次的后台授权和音频服务只属于上个房间。
         if (previous != null) {
@@ -74,6 +78,27 @@ class BorkApplication : Application(), Host {
         scope.launch {
             val error = withContext(commands) { client.execute(request) }
             if (error != null) model.notifyUser(error)
+        }
+    }
+
+    // 收起聊天页不取消已经确认的发送，结果只作用于原来那份草稿。
+    internal fun sendChat(room: String, draft: ChatDraft) {
+        if (model.roomId != room || chatDraft !== draft || draft.sending) return
+        val text = draft.text
+        val photo = draft.photo
+        draft.sending = true
+        scope.launch {
+            val issue = withContext(commands) {
+                if (photo == null) client.execute(model.chatRequest(room, draft.peer, text.trim()))
+                else client.sendChatImage(room, draft.peer, text.trim(), photo.width.toUShort(), photo.height.toUShort(), photo.bytes)
+            }
+            if (model.roomId != room) return@launch
+            draft.sending = false
+            if (issue != null) model.notifyUser(issue)
+            else {
+                if (draft.text == text) draft.text = ""
+                draft.photo = null
+            }
         }
     }
 
@@ -99,14 +124,13 @@ class BorkApplication : Application(), Host {
 
     override fun saveDiagnostics() = documents.saveDiagnostics()
 
-    override fun sendFile(peer: String) {
-        documents.sendingTo = peer
-        activity?.pickFile?.launch(arrayOf("*/*"))
-    }
+    override fun sendFile(room: String, peer: String?) = documents.pickSource(room, peer)
 
     override fun pickFolder() {
         activity?.chooseOutput?.launch(null)
     }
+
+    override fun showSavedFile(id: String) = documents.showSavedFile(id)
 
     override fun watch(peer: String) { video = peer }
 }

@@ -156,11 +156,7 @@ private fun Diagnostics(model: Model) = with(model.state) {
     Panel {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(t("房间连接", "Room connections"), style = MaterialTheme.typography.titleMedium)
-            val peers = room?.members.orEmpty()
-            val direct = peers.count { it.direct }
-            val relayed = peers.size - direct
-            Text(if (room == null) t("未加入房间", "Outside a room")
-                else t("直连 $direct · 转发 $relayed", "$direct direct · $relayed via peers"))
+            Text(model.roomConnections)
             Text(t("公网出口", "Internet route"), style = MaterialTheme.typography.titleMedium)
             Text(when (viaTunnel) {
                 true -> t("检测到隧道", "Tunnel detected")

@@ -1,5 +1,5 @@
 use super::*;
-use protocol::{Datagram, ReplayWindow, SCREEN_AUDIO, VIDEO, VOICE};
+use protocol::{Datagram, ReplayWindow, SCREEN_AUDIO, VIDEO, VOICE, VoiceLoss};
 use rand_core::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,20 +63,34 @@ impl Streams {
         }
     }
 
-    pub fn state_for(&self, id: PeerId, peer: &Peer) -> Bytes {
-        let watch = self
+    pub fn state_for(&self, id: PeerId) -> Bytes {
+        let (watch, codecs) = self
             .watching
             .filter(|(owner, _)| id == *owner)
-            .map_or([0; 16], |(_, stream)| stream);
+            .map(|(_, stream)| (stream, self.decoders))
+            .unwrap_or_default();
         let targets = self.viewers.get(&id).map_or(&[][..], Vec::as_slice);
-        let codecs = peer.supports(Capability::ScreenCodecs).then(|| {
-            if watch == [0; 16] {
-                VideoCodecs::default()
-            } else {
-                self.decoders
-            }
-        });
         video::state(self.screen, watch, targets, codecs)
+    }
+
+    pub(super) fn voice_loss(&self, source: PeerId, now: Instant) -> VoiceLoss {
+        let key = (source, *source.as_bytes(), VOICE);
+        let Some((window, seen)) = self.seen.get(&key) else {
+            return VoiceLoss::default();
+        };
+        if now - *seen > Duration::from_millis(240) {
+            return VoiceLoss::default();
+        }
+        // 最近 8 包留给乱序。首轮还没收满时，只数已收到的序号之间的空缺。
+        let samples = window.seen >> 8;
+        let span = (u64::BITS - samples.leading_zeros()).min(48);
+        let gaps = !samples & ((1u64 << span) - 1);
+        // 只要还有孤立的空缺，就按普通丢包处理，避免偶然相邻的两个包长期拉低音质。
+        let neighbors = (gaps << 1) | (gaps >> 1);
+        VoiceLoss {
+            missing: gaps.count_ones() as u8,
+            clustered: gaps != 0 && gaps & neighbors == gaps,
+        }
     }
 
     fn record(&mut self, key: ReplayKey, sequence: u64, now: Instant) {
@@ -121,6 +135,14 @@ impl Streams {
 }
 
 impl Room {
+    pub(super) fn voice_feedback(&self) -> Option<VoiceFeedback> {
+        if self.state.muted {
+            return None;
+        }
+        let paths = self.fanout.keys().filter_map(|&id| self.link(id));
+        Link::voice_feedback(self.now, paths)
+    }
+
     pub fn screen(&self) -> Option<Screen> {
         self.streams.screen
     }
@@ -130,7 +152,7 @@ impl Room {
         self.peers
             .values()
             .filter(|p| p.viewing.stream != [0; 16] && p.path().is_some())
-            .map(Peer::decoders)
+            .map(|peer| peer.viewing.codecs)
             .reduce(VideoCodecs::common)
     }
 
@@ -150,7 +172,7 @@ impl Room {
             if peer.reliable.pending(Channel::Screen) {
                 return None;
             }
-            Some(max.max(peer.active.as_ref()?.extra_rtt()?))
+            Some(max.max(peer.link()?.extra_rtt()?))
         });
         ScreenPaths {
             copies: targets.len(),
@@ -229,23 +251,10 @@ impl Room {
     fn publish_screen(&mut self, out: &mut Actions) {
         for (&id, peer) in self.peers.iter_mut().filter(|(_, p)| p.path().is_some()) {
             peer.reliable
-                .queue(Channel::Screen, self.streams.state_for(id, peer));
+                .queue(Channel::Screen, self.streams.state_for(id));
         }
         self.next_reliable = Some(self.now);
         out.push(Action::Changed);
-    }
-
-    pub(super) fn sync_screen_codecs(&mut self, id: PeerId, out: &mut Actions) {
-        // 共享通道可能先送达观看请求。现在才能使用其中的扩展能力。
-        if self.screen().is_some() {
-            self.refresh_viewers(out);
-        } else if self.streams.watching.is_none_or(|(owner, _)| owner != id) {
-            return;
-        }
-        let peer = self.peers.get_mut(&id).unwrap();
-        peer.reliable
-            .queue(Channel::Screen, self.streams.state_for(id, peer));
-        self.next_reliable = Some(self.now);
     }
 
     pub(super) fn watch(&mut self, owner: Option<PeerId>, codecs: VideoCodecs) {
@@ -263,9 +272,9 @@ impl Room {
             if changed {
                 self.streams.video.forget(id);
             }
-            if let Some(peer) = self.peers.get_mut(&id) {
+            if let Some(peer) = self.peers.get_mut(&id).filter(|p| p.path().is_some()) {
                 peer.reliable
-                    .queue(Channel::Screen, self.streams.state_for(id, peer));
+                    .queue(Channel::Screen, self.streams.state_for(id));
                 self.next_reliable = Some(self.now);
             }
         }
@@ -301,7 +310,7 @@ impl Room {
             && self
                 .streams
                 .screen
-                .is_some_and(|s| !s.paused && peer.decoders().supports(s.format.profile))
+                .is_some_and(|s| !s.paused && peer.viewing.codecs.supports(s.format.profile))
         {
             out.push(Action::RequestKeyFrame);
         }
@@ -338,7 +347,7 @@ impl Room {
             {
                 // 分配经可靠通道确认后才向此节点恢复发送，并由确认触发关键帧。
                 peer.reliable
-                    .queue(Channel::Screen, self.streams.state_for(id, peer));
+                    .queue(Channel::Screen, self.streams.state_for(id));
                 self.next_reliable = Some(self.now);
             }
             need_key |=
@@ -349,7 +358,7 @@ impl Room {
         }
     }
 
-    fn destinations(&self, screen: bool) -> Vec<SocketAddr> {
+    fn destinations(&mut self, screen: bool) -> Vec<SocketAddr> {
         if screen {
             if self.screen().is_none_or(|s| s.paused) {
                 return Vec::new();
@@ -363,15 +372,12 @@ impl Room {
                 .filter_map(Peer::direct)
                 .collect();
         }
-        let ready = self.now >= self.fanout_at
-            && self.fanout.keys().all(|id| {
-                self.peers
-                    .get(id)
-                    .is_some_and(|p| p.direct().is_some() && !p.reliable.pending(Channel::Fanout))
-            });
+        self.finish_fanout();
         self.peers
             .iter()
-            .filter(|(id, _)| !ready || self.fanout.contains_key(*id))
+            .filter(|(id, _)| {
+                self.fanout.contains_key(*id) || self.temporary_direct.contains_key(*id)
+            })
             .filter_map(|(_, p)| p.direct())
             .collect()
     }
@@ -390,7 +396,7 @@ impl Room {
         let (tag, delivery) = match kind {
             AudioKind::Microphone if self.state.muted => return,
             AudioKind::Microphone => (VOICE, Delivery::Microphone(deadline)),
-            AudioKind::System => (SCREEN_AUDIO, Delivery::Voice(deadline)),
+            AudioKind::System => (SCREEN_AUDIO, Delivery::SystemAudio(deadline)),
         };
         let targets = self.destinations(tag == SCREEN_AUDIO);
         if targets.is_empty() {
@@ -400,8 +406,18 @@ impl Room {
             .streams
             .seal(&self.keys, self.local, tag, timestamp, data)
         {
-            deliver(&targets, packet, delivery, out);
+            deliver(targets, packet, delivery, self.streams.voice_seq, out);
         }
+    }
+
+    fn protect_video(&self, key: bool) -> bool {
+        // 纠错包有独立标记。丢弃它不影响原始分片，所有观看者可以共用同一份画面。
+        key || self
+            .streams
+            .viewers
+            .keys()
+            .filter_map(|&id| self.link(id))
+            .any(|link| link.recent_probe_loss(self.now))
     }
 
     pub(super) fn send_video(&mut self, frame: VideoChunk, out: &mut Actions) {
@@ -421,7 +437,7 @@ impl Room {
         }
         let targets: Arc<[SocketAddr]> = targets.into();
         let deadline = self.now + video::MAX_AGE;
-        for part in frame.fragments() {
+        for (part, parity) in frame.fragments(self.protect_video(frame.meta.key)) {
             let Some(packet) = self.streams.seal(&self.keys, self.local, VIDEO, unit, part) else {
                 return;
             };
@@ -429,6 +445,7 @@ impl Room {
                 targets: targets.clone(),
                 packet,
                 deadline,
+                parity,
             });
         }
     }
@@ -448,7 +465,13 @@ impl Room {
         let kind = raw[4];
         let stream = raw[5..21].try_into().ok()?;
         let id = self.origin_stream(kind, stream)?;
-        self.peers.get(&id)?.path()?;
+        let source = self.peers.get(&id)?;
+        let path = source.path()?;
+        // 接手转发时，旧转发者的副本可能先到。为直发包留出重放窗口，
+        // 否则只能通过本机桥接的听众会断音。已经转发过的包不能再转发。
+        if kind == VOICE && *sender != id && path.direct() && !source.forward_to.is_empty() {
+            return None;
+        }
         let key = (id, stream, kind);
         let seq = u64::from_be_bytes(raw[21..29].try_into().ok()?);
         if seq == 0
@@ -468,10 +491,12 @@ impl Room {
             return;
         };
         let (source, stream, kind) = key;
+        let mut parity = false;
         if kind == VIDEO {
-            if !self.receive_video(source, &packet, out) {
+            let Some(is_parity) = self.receive_video(source, packet.unit, packet.data, out) else {
                 return;
-            }
+            };
+            parity = is_parity;
         } else if kind == VOICE || self.streams.watching == Some((source, stream)) {
             out.push(Action::Audio(AudioPacket {
                 source,
@@ -492,11 +517,19 @@ impl Room {
         let peer = self.peers.get_mut(&sender).unwrap();
         peer.active.as_mut().unwrap().last_rx = self.now;
         if sender == source {
-            self.forward_media(sender, kind, raw, out);
+            self.forward_media(sender, kind, packet.sequence, parity, raw, out);
         }
     }
 
-    fn forward_media(&self, source: PeerId, kind: u8, raw: &[u8], out: &mut Actions) {
+    fn forward_media(
+        &self,
+        source: PeerId,
+        kind: u8,
+        sequence: u64,
+        parity: bool,
+        raw: &[u8],
+        out: &mut Actions,
+    ) {
         let peer = &self.peers[&source];
         let forward = match kind {
             VOICE => &peer.forward_to,
@@ -504,7 +537,8 @@ impl Room {
         };
         let targets: Vec<_> = forward
             .iter()
-            .filter_map(|id| self.peers.get(id)?.direct())
+            .filter_map(|id| self.peers.get(id))
+            .filter_map(Peer::direct)
             .collect();
         if targets.is_empty() {
             return;
@@ -515,48 +549,90 @@ impl Room {
                 targets: targets.into(),
                 packet,
                 deadline: self.now + video::MAX_AGE,
+                parity,
             });
         } else {
-            deliver(
-                &targets,
-                packet,
-                Delivery::Voice(self.now + Duration::from_millis(10)),
-                out,
-            );
+            let deadline = self.now + Duration::from_millis(10);
+            let delivery = if kind == VOICE {
+                Delivery::Voice(deadline)
+            } else {
+                Delivery::SystemAudio(deadline)
+            };
+            deliver(targets, packet, delivery, sequence, out);
         }
     }
 
-    fn receive_video(&mut self, source: PeerId, packet: &Datagram, out: &mut Actions) -> bool {
-        let screen = self.peers[&source].screen.unwrap();
-        let Some(part) = video::Fragment::parse(screen.format, &packet.data) else {
-            return false;
-        };
-        let unit = packet.unit;
+    // 有效分片返回是否为纠错包。转发时保留可舍弃的属性。
+    fn receive_video(
+        &mut self,
+        source: PeerId,
+        unit: u32,
+        data: Bytes,
+        out: &mut Actions,
+    ) -> Option<bool> {
+        let screen = self.peers[&source].screen?;
+        let part = video::Fragment::parse(screen.format, data)?;
+        let parity = part.parity;
         if unit == 0 {
-            return false;
+            return None;
         }
         // 中转节点验证分片后直接转发，只有当前观看的画面需要分配重组缓冲。
         if self.streams.watching != Some((source, screen.stream))
             || !self.streams.decoders.supports(screen.format.profile)
         {
-            return true;
+            return Some(parity);
         }
-        if let Some(chunk) = self.streams.video.insert(source, unit, self.now, part) {
-            out.push(Action::Video {
-                source,
-                screen,
-                unit,
-                chunk,
-            });
-        }
-        true
+        self.streams
+            .video
+            .insert(source, screen, unit, self.now, part, out);
+        Some(parity)
     }
 }
 
-fn deliver(targets: &[SocketAddr], packet: Bytes, delivery: Delivery, out: &mut Actions) {
-    out.extend(targets.iter().map(|&to| Action::Send {
+fn deliver(
+    mut targets: Vec<SocketAddr>,
+    packet: Bytes,
+    delivery: Delivery,
+    sequence: u64,
+    out: &mut Actions,
+) {
+    // 出口满时，固定的队尾会连续丢失同一位成员的语音。按包轮换，无需延后任何副本。
+    let count = targets.len();
+    if count > 1 && matches!(delivery, Delivery::Microphone(_) | Delivery::Voice(_)) {
+        targets.rotate_left(sequence as usize % count);
+    }
+    out.extend(targets.into_iter().map(|to| Action::Send {
         to,
         packet: packet.clone(),
         delivery,
     }));
+}
+
+#[test]
+fn early_voice_feedback_counts_only_observed_gaps_and_allows_reordering() {
+    let mut streams = Streams::default();
+    let source = PeerId::from_bytes([1; 16]).unwrap();
+    let key = (source, *source.as_bytes(), VOICE);
+    let now = Instant::now();
+    // 半途入房。收齐第一轮之前也要报告空缺，最近八包仍有乱序余量。
+    streams.record(key, 31, now);
+    streams.record(key, 42, now);
+    let first = streams.voice_loss(source, now);
+    assert_eq!(first.missing, 3);
+    assert!(first.clustered);
+    streams.record(key, 32, now);
+    streams.record(key, 40, now);
+    let pair = streams.voice_loss(source, now);
+    assert_eq!(pair.missing, 2);
+    assert!(pair.clustered);
+    // 补齐中间的包。缺包数相同，但两个空缺已不相邻。
+    streams.record(key, 34, now);
+    streams.record(key, 43, now);
+    let separate = streams.voice_loss(source, now);
+    assert_eq!(separate.missing, 2);
+    assert!(!separate.clustered);
+    assert_eq!(
+        streams.voice_loss(source, now + Duration::from_secs(1)),
+        VoiceLoss::default()
+    );
 }

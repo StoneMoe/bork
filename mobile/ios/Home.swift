@@ -21,7 +21,6 @@ final class BorkAppModel: ObservableObject {
     func refresh() {
         objectWillChange.send()
         if let code = model.takeNotice() { notice = message(code) }
-        if showingUpdate && model.updateInfo?.visible != true { showingUpdate = false }
     }
 
     var theme: ColorScheme? {
@@ -45,9 +44,9 @@ struct BorkRoot: View {
                         SettingsView(app: app)
                             .navigationTitle(app.t("设置", "Settings"))
                             .navigationBarTitleDisplayMode(.inline)
-                    } else {
-                        TransfersView(app: app)
-                            .navigationTitle(app.t("文件传输", "File transfers"))
+                    } else if page == .chat, let room = app.model.roomId {
+                        ChatView(app: app, room: room)
+                            .id(room + (app.model.chatPeer ?? ""))
                             .navigationBarTitleDisplayMode(.inline)
                     }
                 }
@@ -67,9 +66,7 @@ struct BorkRoot: View {
             InviteSheet(app: app, invitation: invitation)
         }
         .sheet(isPresented: $app.showingUpdate) {
-            if let version = app.model.updateInfo?.version {
-                VersionSheet(app: app, version: version)
-            }
+            VersionSheet(app: app)
         }
         .preferredColorScheme(app.theme)
         .environment(\.locale, Locale(identifier: app.model.isChinese ? "zh-Hans" : "en"))
@@ -82,7 +79,7 @@ struct BorkRoot: View {
 
     @ViewBuilder private var home: some View {
         if let room = app.state.room {
-            RoomView(app: app, room: room)
+            RoomView(app: app, room: room, draft: app.host.chatDraft)
                 .navigationTitle(room.name).navigationBarTitleDisplayMode(.inline)
         } else if #available(iOS 17, *) {
             LobbyView(app: app)
@@ -110,11 +107,21 @@ struct BorkRoot: View {
             if app.model.showTunnelWarning {
                 TunnelWarning(app: app)
             }
-            if app.model.updateInfo?.visible == true {
-                Button { app.showingUpdate = true } label: {
-                    Label(app.t("发现新版本", "Update available"), systemImage: "arrow.up.circle.fill")
+            if let action = app.model.updateAction {
+                if let info = app.model.updateInfo {
+                    Button {
+                        app.model.checkUpdate()
+                        app.showingUpdate = true
+                    } label: {
+                        Label(action, systemImage: info.hasUpdate ? "arrow.up.circle.fill" : "arrow.up.circle")
+                    }
+                    .tint(.blue)
+                } else {
+                    Menu { UpdateWebsiteLink(model: app.model) } label: {
+                        Label(action, systemImage: "arrow.up.circle")
+                    }
+                    .tint(.blue)
                 }
-                .tint(.blue)
             }
             Button { app.host.open(page: .settings) } label: {
                 Label(app.t("设置", "Settings"), systemImage: "gearshape")

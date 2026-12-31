@@ -27,6 +27,12 @@ impl Gates {
     pub fn generation(&self) -> u64 {
         self.capture.load(Ordering::Acquire)
     }
+
+    // 低位只表示静音。重开设备或收听者清空后，之前排队的录音和编码帧都不能再发。
+    pub fn invalidate_capture(&self) {
+        self.capture.fetch_add(2, Ordering::Release);
+    }
+
     pub fn mute_capture(&self) {
         self.capture.fetch_or(1, Ordering::Release);
     }
@@ -131,6 +137,7 @@ pub(super) struct Callback {
     at: usize,
     reference: StereoFrame,
     local_only: bool,
+    deadline: Option<Instant>, // 设备分次取同一帧时，后面的采样也受原截止时刻限制。
 }
 
 pub(super) fn pair(gates: Arc<Gates>) -> (Callback, Capture, ProcessorPort) {
@@ -156,6 +163,7 @@ pub(super) fn pair_for(
             at: 0,
             reference: STEREO_SILENCE,
             local_only: false,
+            deadline: None,
         },
         Capture {
             tx,
@@ -198,6 +206,7 @@ impl Callback {
                 self.pulled(now);
                 self.reference = frame.frame;
                 self.local_only = frame.local_only;
+                self.deadline = Some(frame.deadline);
                 return;
             }
             self.gates.drop_frame();
@@ -206,6 +215,7 @@ impl Callback {
         self.spare = 0;
         self.reference = STEREO_SILENCE;
         self.local_only = false;
+        self.deadline = None;
         if self.last_cycle.is_some() {
             self.gates.underruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -237,6 +247,12 @@ impl Callback {
 
     // miniaudio 的回调长度由驱动决定。这里只拼接固定帧，不分配内存或获取互斥锁。
     pub fn transfer(&mut self, mut output: &mut [[f32; 2]]) {
+        if self.at != 0 && self.deadline.is_some_and(|end| Instant::now() >= end) {
+            // 保留设备已经取走的部分，回声参考和实际输出一起截断。
+            self.reference[self.at..].fill([0.; 2]);
+            self.deadline = None;
+            self.gates.drop_frame();
+        }
         while !output.is_empty() {
             if self.at == 0 {
                 self.begin();
@@ -331,5 +347,24 @@ mod tests {
         assert_eq!(mic.generation, gates.generation());
         assert_eq!(mic.timestamp, FRAME_SAMPLES as u32);
         assert_eq!(after.reference, SILENCE);
+
+        // 解除静音后，设备在两次拉取之间暂停到过期。
+        gates.set(false, false);
+        assert!(
+            port.render
+                .push(Playback {
+                    frame: [[0.5, 0.5]; FRAME_SAMPLES],
+                    local_only: false,
+                    deadline: Instant::now() + BUFFER_TIME,
+                })
+                .is_ok()
+        );
+        callback.transfer(&mut output[..127]);
+        callback.deadline = Some(Instant::now());
+        callback.transfer(&mut output[127..]);
+        let expired = port.played.pop().unwrap();
+        assert_eq!(&output[..127], &[[0.5, 0.5]; 127]);
+        assert_eq!(&output[127..], &[[0.; 2]; 353]);
+        assert_eq!(expired.reference, downmix(&output));
     }
 }

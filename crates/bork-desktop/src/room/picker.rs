@@ -189,6 +189,29 @@ fn header(ui: &mut Ui, lang: Text) {
     );
 }
 
+fn start_button(ui: &mut Ui, lang: Text) -> bool {
+    let p = colors(ui);
+    let ink = if ui.visuals().dark_mode {
+        p.bg
+    } else {
+        Color32::WHITE
+    };
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = p.accent;
+    widgets.hovered.weak_bg_fill = p.emphasized;
+    widgets.active.weak_bg_fill = p.emphasized;
+    let label = RichText::new(lang.t("开始分享", "Share"))
+        .size(12.)
+        .color(ink);
+    ui.add(
+        egui::Button::new(label)
+            .stroke(egui::Stroke::NONE)
+            .min_size(vec2(56., 29.)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
+}
+
 fn footer(ui: &mut Ui, lang: Text, enabled: bool) -> bool {
     let p = colors(ui);
     ui.add_space(8.);
@@ -201,9 +224,7 @@ fn footer(ui: &mut Ui, lang: Text, enabled: bool) -> bool {
             ui.add_space(20.);
             ui.spacing_mut().button_padding.x = 18.;
             let start = ui
-                .add_enabled_ui(enabled, |ui| {
-                    card::action(ui, lang.t("开始分享", "Share"), true).clicked()
-                })
+                .add_enabled_ui(enabled, |ui| start_button(ui, lang))
                 .inner;
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add_space(20.);

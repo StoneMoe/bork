@@ -1,6 +1,16 @@
 import SwiftUI
 import BorkUI
 
+struct UpdateWebsiteLink: View {
+    let model: Model
+
+    var body: some View {
+        Link(destination: URL(string: model.websiteUrl)!) {
+            Label(model.websiteAction, systemImage: "arrow.up.right")
+        }
+    }
+}
+
 struct SoftwareSection: View {
     @ObservedObject var app: BorkAppModel
 
@@ -8,10 +18,10 @@ struct SoftwareSection: View {
         Section(app.t("软件更新", "Software Update")) {
             LabeledContent(app.t("当前版本", "Installed version"), value: app.model.version)
             if let info = app.model.updateInfo {
-                if info.visible {
+                if info.hasUpdate {
                     Button { app.showingUpdate = true } label: {
                         HStack {
-                            Label(app.t("发现新版本", "Update available"), systemImage: "arrow.up.circle.fill")
+                            Label(info.title(state: app.state), systemImage: "arrow.up.circle.fill")
                             Spacer()
                             Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
                                 .foregroundStyle(.tertiary)
@@ -19,18 +29,19 @@ struct SoftwareSection: View {
                     }
                 } else if info.phase == .checking {
                     HStack {
-                        Text(app.t("正在检查更新…", "Checking for updates…"))
+                        Text(info.title(state: app.state))
                         Spacer()
                         ProgressView()
                     }
                 } else {
                     LabeledContent {
-                        Text(info.phase == .current ? app.t("已是最新版本", "Up to date") :
-                             app.t("暂时无法检查", "Couldn’t check for updates"))
+                        Text(info.phase == .current ? app.t("已是最新版本", "Up to date") : info.title(state: app.state))
                     } label: {
                         Button(app.t("检查更新", "Check for Updates"), action: app.model.checkUpdate)
                     }
                 }
+            } else {
+                UpdateWebsiteLink(model: app.model)
             }
         }
     }
@@ -38,33 +49,52 @@ struct SoftwareSection: View {
 
 struct VersionSheet: View {
     @ObservedObject var app: BorkAppModel
-    let version: String
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            content
-            ScrollView { content.padding(.vertical, 28) }
+        if let info = app.model.updateInfo {
+            ViewThatFits(in: .vertical) {
+                content(info)
+                ScrollView { content(info).padding(.vertical, 28) }
+            }
+            .presentationDragIndicator(.visible)
+            .presentationDetents(textSize.isAccessibilitySize ? [.large] : [.height(info.hasUpdate ? 302 : 220), .large])
         }
-        .presentationDragIndicator(.visible)
-        .presentationDetents(textSize.isAccessibilitySize ? [.large] : [.height(302), .large])
     }
 
-    private var content: some View {
+    private func content(_ info: UpdateInfo) -> some View {
         VStack(spacing: 12) {
-            Image(systemName: "arrow.up.circle.fill").font(.largeTitle).foregroundStyle(.blue)
-                .accessibilityHidden(true)
-            Text(app.t("发现新版本", "Update available"))
-                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text(app.t("请从 Bork 主页或 GitHub Releases 下载新版 IPA，签名后安装。",
-                       "Download the IPA from the Bork website or GitHub Releases. Sign it before installing."))
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Bork \(version)").font(.footnote).foregroundStyle(.secondary)
-            Button { dismiss() } label: {
-                Text(app.t("知道了", "Got it")).frame(maxWidth: .infinity)
+            if info.phase == .checking {
+                ProgressView()
+            } else if info.hasUpdate {
+                Image(systemName: "arrow.up.circle.fill").font(.largeTitle).foregroundStyle(.blue)
+                    .accessibilityHidden(true)
             }
-            .controlSize(.large).glassButton(prominent: true).padding(.top, 8)
+            Text(info.title(state: app.state))
+                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            if info.hasUpdate {
+                Text(app.t("下载新版 IPA 后，请自行签名安装。",
+                           "Sign the new IPA before installing it."))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Bork \(info.version)").font(.footnote).foregroundStyle(.secondary)
+            } else if info.phase == .current {
+                Text(app.t("请稍后再检查。", "Please check again later."))
+                    .foregroundStyle(.secondary)
+            }
+            if info.hasUpdate {
+                UpdateWebsiteLink(model: app.model)
+                    .controlSize(.large).glassButton(prominent: true).padding(.top, 8)
+            } else if info.phase != .checking {
+                let failed = info.phase == .checkFailed
+                Button {
+                    if failed { app.model.checkUpdate() } else { dismiss() }
+                } label: {
+                    Text(failed ? app.t("重试", "Try again") : app.t("知道了", "Got it"))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.large).glassButton(prominent: true).padding(.top, 8)
+            }
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: 420)

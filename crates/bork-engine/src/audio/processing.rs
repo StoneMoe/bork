@@ -77,8 +77,8 @@ impl Worker {
         let mut device: Option<Running> = None;
         while let Some(reopen) = self.update(&mut encoder) {
             if reopen || device.as_mut().is_none_or(|d| !self.maintain(d)) {
+                self.gates.invalidate_capture();
                 drop(device.take());
-                let _ = encoder.reset();
                 device = self.open();
             }
             if let Some(device) = &mut device {
@@ -188,8 +188,7 @@ impl Worker {
     }
 
     fn update(&mut self, encoder: &mut Encoder) -> Option<bool> {
-        let now = Instant::now();
-        let (settings, reopen, screen, voice_targets, forgotten, packets) = {
+        let (settings, reopen, screen, voice_targets, voice_kbps, forgotten, packets) = {
             let mut inbox = self.inbox.lock().unwrap();
             if self.tone.as_ref().is_none_or(tone::Tone::finished) {
                 self.tone = inbox.cue.take().map(tone::Tone::new);
@@ -202,19 +201,22 @@ impl Worker {
                 std::mem::take(&mut inbox.reopen),
                 inbox.screen,
                 inbox.voice_targets,
+                inbox.voice_kbps.take(),
                 std::mem::take(&mut inbox.forget),
                 std::mem::take(&mut inbox.packets),
             )
         };
-        if self.voice_targets && !voice_targets {
-            // 下次有人加入时不沿用上次通话的预测和静音状态。
-            let _ = encoder.reset();
+        if let Some(kbps) = voice_kbps
+            && let Err(e) = encoder.set_voice_rate(kbps)
+        {
+            self.status.error = Some(e.to_string());
         }
         self.voice_targets = voice_targets;
         self.mixer.select_screen(screen);
         for id in forgotten {
             self.mixer.forget(id);
         }
+        let now = Instant::now();
         for p in packets.into_values().flatten() {
             let _ = self.mixer.add(now, p);
         }
@@ -350,12 +352,14 @@ impl Worker {
         }
         match encoder.encode(&mic.samples) {
             Ok(Some(data)) => {
+                let now = Instant::now();
+                let expires = mic.at + BUFFER_TIME;
                 let frame = Encoded {
                     generation: mic.generation,
                     timestamp: mic.timestamp,
                     data,
-                    deadline: (mic.at + BUFFER_TIME)
-                        .min(Instant::now() + Duration::from_millis(20)),
+                    deadline: expires.min(now + Duration::from_millis(20)),
+                    copy_until: expires.min(now + Duration::from_millis(40)),
                 };
                 if self.frames.try_send(frame).is_err() {
                     self.gates.drop_frame();

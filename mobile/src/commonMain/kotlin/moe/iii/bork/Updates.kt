@@ -17,11 +17,22 @@ data class UpdateInfo(
     val received: Long,
     val size: Long,
 ) {
-    val visible get() = when (phase) {
+    val hasUpdate get() = when (phase) {
         UpdatePhase.Checking, UpdatePhase.Current, UpdatePhase.CheckFailed -> false
         else -> true
     }
     val progress get() = received / size.coerceAtLeast(1).toFloat()
+    fun title(state: State) = with(state) {
+        when (phase) {
+            UpdatePhase.Checking -> t("正在检查更新…", "Checking for updates…")
+            UpdatePhase.Current -> t("暂无可用更新", "No update available yet")
+            UpdatePhase.CheckFailed -> t("暂时无法检查更新", "Couldn’t check for updates")
+            UpdatePhase.Available -> t("发现新版本", "Update available")
+            UpdatePhase.Downloading -> t("正在下载更新", "Downloading update")
+            UpdatePhase.Ready -> t("更新已就绪", "Update ready")
+            UpdatePhase.DownloadFailed -> t("下载未完成", "Download incomplete")
+        }
+    }
 }
 
 internal open class AppUpdater(

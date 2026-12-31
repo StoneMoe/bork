@@ -127,7 +127,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var diagnostics: some View {
         Section(app.t("当前状态", "Status")) {
-            LabeledContent(app.t("房间连接", "Room connections"), value: connections)
+            LabeledContent(app.t("房间连接", "Room connections"), value: app.model.roomConnections)
             LabeledContent(app.t("公网出口", "Internet route"), value: tunnelStatus)
             LabeledContent(app.t("音频设备", "Audio devices"), value: audioStatus)
             if let issue = app.state.issue {
@@ -149,13 +149,6 @@ struct SettingsView: View {
     private var tunnelStatus: String {
         guard let viaTunnel else { return app.t("无法判断", "Unknown") }
         return viaTunnel ? app.t("检测到隧道", "Tunnel detected") : app.t("未检测到隧道", "No tunnel detected")
-    }
-
-    private var connections: String {
-        guard let peers = app.state.room?.members else { return app.t("未加入房间", "Outside a room") }
-        let direct = peers.filter(\.direct).count
-        let relayed = peers.count - direct
-        return app.t("直连 \(direct) · 转发 \(relayed)", "\(direct) direct · \(relayed) via peers")
     }
 
     private var audioStatus: String {

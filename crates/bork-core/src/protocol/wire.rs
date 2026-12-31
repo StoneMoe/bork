@@ -19,10 +19,11 @@ pub(crate) const HELLO_SIZE: usize = 5 + 16 + 16 + 32 + 32;
 pub(crate) const HEADER_SIZE: usize = 5 + 16 + 8;
 pub(crate) const TAG_SIZE: usize = 16;
 const SEALED: usize = HEADER_SIZE + TAG_SIZE;
+pub(super) const PONG_WITH_FEEDBACK: usize = 8 + 4 + 1;
 const MAX_INNER: usize = MAX_DATAGRAM - SEALED - 16;
 const MIN_RELIABLE: usize = SEALED + 30;
 pub(crate) const MSS: usize = MAX_INNER - MIN_RELIABLE;
-pub(crate) const MEDIA_PAYLOAD: usize = MAX_DATAGRAM - SEALED - 4;
+pub const MEDIA_PAYLOAD: usize = MAX_DATAGRAM - SEALED - 4;
 
 /// 在分配和解密前按 v3 类型限制报文长度。桥接内层也遵守相同边界。
 pub(crate) fn packet_kind(packet: &[u8]) -> Option<u8> {
@@ -32,7 +33,7 @@ pub(crate) fn packet_kind(packet: &[u8]) -> Option<u8> {
         PROBE => n == PROBE_SIZE,
         HELLO => n == HELLO_SIZE,
         PING | LEAVE => n == SEALED,
-        PONG => n == SEALED + 8,
+        PONG => n == SEALED + 8 || n == SEALED + PONG_WITH_FEEDBACK,
         BRIDGE => (SEALED + 16 + SEALED..=MAX_DATAGRAM).contains(&n),
         BRIDGE_LOW => (SEALED + 16 + MIN_RELIABLE..=MAX_DATAGRAM).contains(&n),
         VOICE | VIDEO | SCREEN_AUDIO => (SEALED + 5..=MAX_DATAGRAM).contains(&n),
