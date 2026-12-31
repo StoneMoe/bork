@@ -52,3 +52,7 @@ futures-util = "0.3"
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+bork-media = { path = "../bork-media", features = ["playout-trace"] }

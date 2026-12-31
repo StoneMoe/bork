@@ -16,6 +16,8 @@ pub const MAX_AGE: Duration = Duration::from_millis(120);
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct PlayoutStats {
+    #[cfg(feature = "playout-trace")]
+    pub last_timestamp: u32, // 仅供弱网测试匹配采集和混音。合并播放时取较早一帧。
     pub decoded: u64,
     pub late: u64,
     pub expired: u64,
@@ -408,6 +410,10 @@ impl Playout {
                 == Some(FRAME_SAMPLES))
             .then_some(now)
         } else if present {
+            #[cfg(feature = "playout-trace")]
+            {
+                stats.last_timestamp = time;
+            }
             let merge = self.accelerate(now, time);
             self.decode_ready(merge, pcm, stats)
         } else {

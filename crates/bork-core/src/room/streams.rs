@@ -73,6 +73,28 @@ impl Streams {
         video::state(self.screen, watch, targets, codecs)
     }
 
+    fn needs_keyframe(
+        &self,
+        id: PeerId,
+        peer: &Peer,
+        screen: Option<Screen>,
+        viewing: &video::Viewing,
+    ) -> bool {
+        if self.screen.is_none_or(|s| {
+            s.stream != viewing.stream || s.paused || !viewing.codecs.supports(s.format.profile)
+        }) {
+            return false;
+        }
+        let first_hop = self.viewers.contains_key(&id);
+        if first_hop && peer.reliable.pending(Channel::Screen) {
+            return false; // 首跳确认共享参数后才发送关键帧。
+        }
+        // 中转者开始观看时，原有分配可能不变。仅观看者失联时，恢复后会重发同一份订阅。
+        // 比较完整快照，避免对端换流或调整转发名单也触发关键帧。分片重传已由可靠通道过滤。
+        (first_hop && peer.viewing.stream != viewing.stream)
+            || (peer.screen == screen && peer.viewing == *viewing)
+    }
+
     pub(super) fn voice_loss(&self, source: PeerId, now: Instant) -> VoiceLoss {
         let key = (source, *source.as_bytes(), VOICE);
         let Some((window, seen)) = self.seen.get(&key) else {
@@ -189,9 +211,8 @@ impl Room {
         if id == self.local {
             return self.screen();
         }
-        let peer = self.peers.get(&id)?;
-        peer.path()?;
-        peer.screen
+        // 临时失联时保留观看选择。收发媒体仍须等路径重新确认。
+        self.peers.get(&id).filter(|peer| peer.ready())?.screen
     }
 
     pub(super) fn set_screen(&mut self, format: Option<VideoFormat>, out: &mut Actions) {
@@ -285,6 +306,9 @@ impl Room {
             return;
         };
         let peer = self.peers.get_mut(&id).unwrap();
+        if self.streams.needs_keyframe(id, peer, screen, &viewing) {
+            out.push(Action::RequestKeyFrame);
+        }
         if screen != peer.screen {
             peer.screen = screen;
             self.streams.video.forget(id);
@@ -298,22 +322,9 @@ impl Room {
             viewing.stream = [0; 16];
             viewing.codecs = VideoCodecs::default();
         }
-        // 中转者开始观看时，第一跳和转发名单都可能不变，不能只靠分配变更触发关键帧。
-        let relay_started = peer.viewing.stream != viewing.stream
-            && viewing.stream != [0; 16]
-            && self.streams.viewers.contains_key(&id)
-            && !peer.reliable.pending(Channel::Screen);
         let changed =
             peer.viewing.stream != viewing.stream || peer.viewing.codecs != viewing.codecs;
         peer.viewing = viewing;
-        if relay_started
-            && self
-                .streams
-                .screen
-                .is_some_and(|s| !s.paused && peer.viewing.codecs.supports(s.format.profile))
-        {
-            out.push(Action::RequestKeyFrame);
-        }
         if changed {
             self.refresh_viewers(out);
             out.push(Action::Changed);

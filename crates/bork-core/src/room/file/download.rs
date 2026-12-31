@@ -138,7 +138,9 @@ impl Room {
     ) {
         let d = self.files[i].download.as_mut().unwrap();
         if !d.requests[slot].pending() {
-            d.requests[slot].wire = None;
+            // 对方在整片收齐后停止上传。保留待写入的片，放行等待同一来源的文件。
+            let peer = d.requests[slot].peer;
+            self.detach_source(i, peer, out);
             return;
         }
         let r = d.requests.swap_remove(slot);
@@ -277,7 +279,7 @@ impl Room {
         }
     }
 
-    pub(super) fn detach_source(&mut self, i: usize, peer: PeerId) {
+    pub(super) fn detach_source(&mut self, i: usize, peer: PeerId, out: &mut Actions) {
         let Some(d) = &mut self.files[i].download else {
             return;
         };
@@ -297,6 +299,7 @@ impl Room {
         if let Some(p) = self.peers.get_mut(&peer) {
             p.reliable.discard_file(false);
         }
+        self.start_next_receive(peer, out);
     }
 
     pub(super) fn close_download(&mut self, i: usize, out: &mut Actions) {

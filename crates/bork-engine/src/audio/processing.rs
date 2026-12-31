@@ -352,15 +352,7 @@ impl Worker {
         }
         match encoder.encode(&mic.samples) {
             Ok(Some(data)) => {
-                let now = Instant::now();
-                let expires = mic.at + BUFFER_TIME;
-                let frame = Encoded {
-                    generation: mic.generation,
-                    timestamp: mic.timestamp,
-                    data,
-                    deadline: expires.min(now + Duration::from_millis(20)),
-                    copy_until: expires.min(now + Duration::from_millis(40)),
-                };
+                let frame = Encoded::new(&mic, data);
                 if self.frames.try_send(frame).is_err() {
                     self.gates.drop_frame();
                 }
@@ -426,28 +418,11 @@ impl Worker {
         self.status.capture = true;
         self.status.playback = true;
         while self.update(encoder).is_some() {
-            // 恒定纯音会被 Opus 的 DTX 当作背景声。周期性改变音高和音量，覆盖握手较慢的场景。
-            let frame = timestamp / FRAME_SAMPLES as u32;
-            let pitch = 2. + ((frame / 11) % 4) as f32;
-            let gain = 0.11 + 0.015 * (frame % 10) as f32;
-            let mic = std::array::from_fn(|i| {
-                let phase = std::f32::consts::TAU * i as f32 / FRAME_SAMPLES as f32;
-                gain * ((phase * pitch).sin() + 0.4 * (phase * 7.).sin())
-            });
-            let generation = self.gates.generation();
-            let at = Instant::now();
+            let mic = simulated::recording(timestamp, &self.gates);
             self.configure_capture(encoder);
             self.reference(reference);
-            if generation & 1 == 0 {
-                self.capture(
-                    Recording {
-                        samples: mic,
-                        timestamp,
-                        generation,
-                        at,
-                    },
-                    encoder,
-                );
+            if mic.generation & 1 == 0 {
+                self.capture(mic, encoder);
             }
             let output = self.render(Instant::now() + Duration::from_millis(10));
             reference = if !output.local_only && self.gates.playback_muted() {

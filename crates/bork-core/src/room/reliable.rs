@@ -412,7 +412,7 @@ impl Flow {
         }
         let ack = self.receipts.take(now);
         let data = part.map(|p| {
-            congestion.sent(p, now);
+            congestion.sent(p, now, channel.bulk());
             &p.data
         });
         // 纯确认可以直接走控制队列，双向传输时不用等本机的正文发完。
@@ -423,7 +423,8 @@ impl Flow {
 
 struct Congestion {
     bulk_sample: Option<(Instant, Duration)>, // 每轮保留最快的低优先级分片确认，减少单包抖动对出口调速的影响。
-    inflight: usize,
+    bulk_inflight: usize,
+    control_inflight: usize,
     window: usize,
     threshold: usize,
     rto: Duration,
@@ -436,7 +437,8 @@ impl Default for Congestion {
     fn default() -> Self {
         Self {
             bulk_sample: None,
-            inflight: 0,
+            bulk_inflight: 0,
+            control_inflight: 0,
             window: 4 * MSS,
             threshold: 64 * MSS,
             rto: Duration::from_millis(500),
@@ -462,23 +464,30 @@ impl Congestion {
             return None;
         }
         let window = self.window.min(limit.unwrap_or(usize::MAX));
+        let mut available = window.saturating_sub(self.bulk_inflight);
+        if limit.is_none() {
+            // 文件占满窗口或超时缩窗时，控制通道仍共用一个分片的额度，避免暂停期间卡住取消和静音。
+            available = available.max(MSS);
+        }
         match item.sent {
             Some(sent) if limit.is_none() => Some(sent + self.rto.max(Duration::from_millis(100))),
             Some(sent) => Some(sent + self.rto),
-            None if self.inflight + item.data.bytes.len() <= window => Some(now),
+            None if self.control_inflight + item.data.bytes.len() <= available => Some(now),
             None => None,
         }
     }
 
-    fn sent(&mut self, item: &mut Outgoing, now: Instant) {
+    fn sent(&mut self, item: &mut Outgoing, now: Instant, bulk: bool) {
         if let Some(sent) = item.sent.replace(now) {
             if self.last_loss.is_none_or(|loss| sent > loss) {
                 self.back_off(item);
                 self.last_loss = Some(now);
             }
             item.attempt = Attempt::Retried;
+        } else if bulk {
+            self.bulk_inflight += item.data.bytes.len();
         } else {
-            self.inflight += item.data.bytes.len();
+            self.control_inflight += item.data.bytes.len();
         }
     }
 
@@ -501,7 +510,11 @@ impl Congestion {
     }
 
     fn acked(&mut self, size: usize, sample: Option<Duration>, bulk: bool) {
-        self.inflight -= size;
+        if bulk {
+            self.bulk_inflight -= size;
+        } else {
+            self.control_inflight -= size;
+        }
         let step = if self.window < self.threshold {
             size
         } else {
@@ -561,8 +574,7 @@ impl Reliable {
 
     pub fn bulk_backlog(&self) -> bool {
         // 零星分片尚未确认时，不因单个探测丢失就判定整个出口拥塞。
-        self.congestion.inflight >= 2 * MSS
-            && (self.pending(Channel::FileData) || self.pending(Channel::ChatData))
+        self.congestion.bulk_inflight >= 2 * MSS
     }
 
     pub fn take_bulk_rtt(&mut self, now: Instant) -> Option<Duration> {
@@ -578,7 +590,7 @@ impl Reliable {
             for item in data.outbound.drain(..) {
                 self.queued.remove(item.data.bytes.len());
                 if item.sent.is_some() {
-                    self.congestion.inflight -= item.data.bytes.len();
+                    self.congestion.bulk_inflight -= item.data.bytes.len();
                 }
             }
         } else {
@@ -775,6 +787,22 @@ fn canceled_and_duplicate_file_fragments_do_not_keep_a_download_alive() {
     assert_eq!(rx.buffered.parts, 1);
     rx.discard_file(false);
     assert_eq!(rx.buffered.bytes, 0);
+}
+
+#[test]
+fn a_full_file_window_still_allows_control_during_a_pause() {
+    let now = Instant::now();
+    let mut tx = Reliable::default();
+    let data = Bytes::from(vec![1; tx.congestion.window]);
+    assert!(tx.queue_bulk(Channel::FileData, data, MSS));
+    while tx.poll(now, usize::MAX).is_some() {}
+
+    // 旧分片还没获得确认，出口已暂停发送文件。静音状态仍须立即发出。
+    assert!(tx.queue(Channel::Member, Bytes::from_static(&[1])));
+    assert_eq!(tx.next_send(now, 0), Some(now));
+    let (low, packet) = tx.poll(now, 0).unwrap();
+    assert!(!low && Reliable::is_member_frame(&packet));
+    assert!(tx.poll(now, 0).is_none());
 }
 
 #[test]

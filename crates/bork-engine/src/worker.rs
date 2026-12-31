@@ -163,7 +163,13 @@ impl Active {
                         .enqueue_video(targets, packet, deadline, parity);
                 }
                 Action::Changed => changed = true,
-                Action::VoiceTargets(available) => self.audio.set_voice_targets(available),
+                Action::VoiceTargets(available) => {
+                    self.audio.set_voice_targets(available);
+                    if !available {
+                        // 已交给 UDP 队列的本机语音不再受采集代次检查。
+                        self.net.endpoint.mute();
+                    }
+                }
                 // Opus 停讲时仍有心跳。没有音频占用出口时，队列变短不能说明带宽已恢复。
                 Action::VoiceFeedback(_) if !self.net.endpoint.audio_active() => {}
                 Action::VoiceFeedback(feedback) => {

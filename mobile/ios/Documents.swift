@@ -106,7 +106,7 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
                 let current = DispatchQueue.main.sync {
                     guard host.model.roomId == room else { return false }
                     if let old = pending.updateValue(copy, forKey: id) { work.async { old.clean() } }
-                    refresh(before, registering: true)
+                    refresh(before)
                     return true
                 }
                 guard current else { copy.clean(); return }
@@ -162,7 +162,7 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
         return try result.get()
     }
 
-    func refresh(_ previous: BorkUI.Room?, registering: Bool = false) {
+    func refresh(_ previous: BorkUI.Room?) {
         if let previous, previous.id != host.model.roomId {
             sendingTo = nil
             saved.removeAll()
@@ -177,7 +177,7 @@ final class Documents: NSObject, UIDocumentPickerDelegate {
             retry.removeAll()
         }
         for (id, copy) in pending {
-            guard let status = host.model.transferResult(id: id, previous: previous, registering: registering) else { continue }
+            guard let status = host.model.transferResult(id: id, previous: previous) else { continue }
             pending.removeValue(forKey: id)
             if status == "completed", let folder = copy.folder {
                 save(id, source: copy.path, folder: folder)

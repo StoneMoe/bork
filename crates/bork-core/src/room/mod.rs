@@ -413,7 +413,7 @@ impl Room {
         self.next_reliable.map_or(due, |when| when.min(due))
     }
 
-    fn heartbeat(&mut self, from: Instant, spread: bool) {
+    fn heartbeat(&mut self, from: Instant, spread: bool, overdue_from: Option<Duration>) {
         let step = PING_INTERVAL / 4;
         let start = self.next_ping - PING_INTERVAL;
         // 定时唤醒也可能迟到。一次处理已经到期的组，下一组仍按本轮起点计时。
@@ -425,12 +425,9 @@ impl Room {
         for (&id, peer) in &mut self.peers {
             // 同时用两端的标识分组，分散每个成员发出的请求和收到的回复。
             let slot = id.as_bytes()[0].wrapping_sub(self.local.as_bytes()[0]) % 4;
-            let due = if spread {
-                start + step * u32::from(slot)
-            } else {
-                start
-            };
-            let ping = (from..next).contains(&due);
+            let delay = step * u32::from(slot);
+            let due = if spread { start + delay } else { start };
+            let ping = (from..next).contains(&due) || overdue_from.is_some_and(|at| delay >= at);
             for link in peer.active.iter_mut().chain(&mut peer.pending) {
                 if ping {
                     link.ping(self.now, &mut self.outbound);
@@ -452,11 +449,19 @@ impl Room {
             self.expire_files(out);
             self.streams.video.expire(self.now);
             self.resume_screen(out);
+            // 唤醒可能跨过周期边界。把上一轮未发的组并入新一轮首批，每条路径只探测一次。
+            let overdue_from = self
+                .next_recheck
+                .and_then(|(at, spread)| spread.then_some(at - (self.next_ping - PING_INTERVAL)));
             self.next_ping = self.now + PING_INTERVAL;
             // 本轮中途有人离开也要发完剩余批次。只在周期开始时决定是否分批。
-            self.heartbeat(self.now, self.peers.len() > topology::SMALL_ROOM_PEERS);
+            self.heartbeat(
+                self.now,
+                self.peers.len() > topology::SMALL_ROOM_PEERS,
+                overdue_from,
+            );
         } else if let Some((at, spread)) = self.next_recheck.filter(|&(at, _)| at <= self.now) {
-            self.heartbeat(at, spread);
+            self.heartbeat(at, spread, None);
         }
         if self.next_hint.is_some_and(|when| self.now >= when) {
             self.probe_hints(out);

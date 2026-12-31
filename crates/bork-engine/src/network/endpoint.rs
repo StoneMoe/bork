@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod calls;
+
 #[cfg(windows)]
 use crate::screen::{Feedback, Observation};
 use bork_core::{
@@ -472,6 +475,8 @@ struct Queue {
 }
 
 pub(crate) struct Endpoint {
+    #[cfg(test)]
+    captured: Option<Vec<(usize, SocketAddr, Bytes)>>, // 弱网模拟在 UDP 出口接管已经调度的包。
     pub socket: UdpSocket,
     pub addr: SocketAddr,
     queues: [Queue; 5],
@@ -494,6 +499,8 @@ impl Endpoint {
         let socket = UdpSocket::from_std(socket.into())?;
         let addr = socket.local_addr()?;
         Ok(Self {
+            #[cfg(test)]
+            captured: None,
             socket,
             addr,
             queues: Default::default(),
@@ -508,12 +515,12 @@ impl Endpoint {
     }
 
     pub fn audio_active(&self) -> bool {
-        self.upload.audio_active(Instant::now())
+        self.upload.audio_active(crate::now())
     }
 
     pub fn bulk_constrained(&self) -> bool {
         let upload = &self.upload;
-        let now = Instant::now();
+        let now = crate::now();
         // 极低速时一个文件包的发送间隔就可能超过 RECENT。下一片还得等时，维持受限判断。
         upload.rate <= Upload::MIN_RATE
             && upload.file_sent.is_some()
@@ -523,7 +530,7 @@ impl Endpoint {
     }
 
     pub fn prepare_bulk(&self, room: &mut Room) -> Instant {
-        let now = Instant::now();
+        let now = crate::now();
         // 低速时让分片尽量留在可靠层，避免等待本机发送时钟的时间计入确认时延。
         let pause = if self.upload.audio_active(now)
             && self.queues[VIDEO].packets.is_empty()
@@ -566,7 +573,7 @@ impl Endpoint {
     }
 
     pub fn probe_upload(&mut self, room: &mut Room) {
-        let now = Instant::now();
+        let now = crate::now();
         if self.upload.next_probe.is_some_and(|at| now < at) {
             return;
         }
@@ -745,7 +752,7 @@ impl Endpoint {
     }
 
     fn track_upload(&mut self, datagram: &Datagram) {
-        let now = Instant::now();
+        let now = crate::now();
         let bulk = matches!(datagram.delivery, Delivery::Low);
         if matches!(datagram.delivery, Delivery::Video(_)) || bulk {
             self.upload.recent = Some(UploadTarget {
@@ -903,7 +910,7 @@ impl Endpoint {
         let Some(d) = queue.packets.front() else {
             return Ok(false);
         };
-        let now = Instant::now();
+        let now = crate::now();
         if matches!(d.delivery, Delivery::VideoParity(_))
             && self.upload.last_delay > Duration::from_millis(20)
         {
@@ -921,9 +928,17 @@ impl Endpoint {
             queue.packets.pop_front();
             return Ok(true);
         }
-        let socket = &self.socket;
-        let ipv6 = self.addr.is_ipv6();
-        if let Err(err) = socket.try_send_to(&d.packet, d.address(ipv6)) {
+        let to = d.address(self.addr.is_ipv6());
+        let send = || self.socket.try_send_to(&d.packet, to);
+        #[cfg(test)]
+        let mut send = || match &mut self.captured {
+            Some(packets) => {
+                packets.push((index, to, d.packet.clone()));
+                Ok(d.packet.len())
+            }
+            None => send(),
+        };
+        if let Err(err) = send() {
             if err.kind() == io::ErrorKind::WouldBlock {
                 return Err(err);
             }
@@ -972,7 +987,7 @@ impl Endpoint {
             let Some(index) = self.bulk_queue() else {
                 break;
             };
-            if self.paced_until(Instant::now()).is_some() || self.send(index).is_err() {
+            if self.paced_until(crate::now()).is_some() || self.send(index).is_err() {
                 break;
             }
         }

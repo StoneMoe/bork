@@ -2,8 +2,12 @@ mod callback;
 #[cfg_attr(target_os = "ios", path = "ios.rs")]
 mod device;
 mod processing;
+#[cfg(test)]
+mod simulated;
 mod tone;
 mod voice;
+#[cfg(test)]
+pub(crate) use simulated::Speaker;
 pub(crate) use tone::Cue;
 
 use crate::{MemberState, PeerId};
@@ -142,6 +146,18 @@ struct Encoded {
 }
 
 impl Encoded {
+    fn new(mic: &callback::Recording, data: Bytes) -> Self {
+        let now = crate::now();
+        let expires = mic.at + BUFFER_TIME;
+        Self {
+            generation: mic.generation,
+            timestamp: mic.timestamp,
+            data,
+            deadline: expires.min(now + Duration::from_millis(20)),
+            copy_until: expires.min(now + Duration::from_millis(40)),
+        }
+    }
+
     fn precedes(&self, next: &Self) -> bool {
         self.generation == next.generation
             && self
@@ -161,7 +177,7 @@ impl Encoded {
             frames[start] = next;
             start -= 1;
         }
-        let now = Instant::now();
+        let now = crate::now();
         for frame in previous.iter().map_while(Option::as_ref) {
             if now >= frame.copy_until || !frame.precedes(frames[start]) {
                 break;
@@ -278,7 +294,7 @@ impl Audio {
 
     pub fn set_voice_targets(&mut self, available: bool) {
         if available {
-            self.set_rate(voice::Rate::start(Instant::now()));
+            self.set_rate(voice::Rate::start(crate::now()));
         } else {
             self.held = None;
             self.set_rate(voice::Rate::default());
@@ -290,7 +306,7 @@ impl Audio {
     }
 
     pub fn voice_feedback(&mut self, feedback: VoiceFeedback, bulk_constrained: bool) {
-        self.set_rate(self.rate.next(Instant::now(), feedback, bulk_constrained));
+        self.set_rate(self.rate.next(crate::now(), feedback, bulk_constrained));
     }
 
     fn set_rate(&mut self, rate: voice::Rate) {
@@ -368,7 +384,7 @@ impl Audio {
         if self.gates.generation() != frame.generation {
             return false;
         }
-        if frame.deadline <= Instant::now() {
+        if frame.deadline <= crate::now() {
             self.gates.drop_frame();
             return false;
         }
@@ -424,6 +440,21 @@ impl Audio {
         tokio::time::sleep_until((frame.deadline - SEND_MARGIN).into()).await;
     }
 
+    fn input(&mut self, mut frame: Encoded) -> Option<Input<'static>> {
+        if !self.valid(&frame) {
+            return None;
+        }
+        if !self.rate.paired() && self.rate.copies() > 0 {
+            frame = self.bundle(frame, None);
+        }
+        Some(Input::Audio {
+            kind: AudioKind::Microphone,
+            timestamp: frame.timestamp,
+            deadline: frame.deadline,
+            data: frame.data,
+        })
+    }
+
     pub async fn next(&mut self) -> Change {
         if self.handle.is_none() {
             return std::future::pending().await;
@@ -439,16 +470,8 @@ impl Audio {
                     Ok(()) = self.status.changed() => return Change::Status,
                 }
             };
-            if let Some(mut frame) = next.filter(|frame| self.valid(frame)) {
-                if !pair && self.rate.copies() > 0 {
-                    frame = self.bundle(frame, None);
-                }
-                return Change::Frame(Input::Audio {
-                    kind: AudioKind::Microphone,
-                    timestamp: frame.timestamp,
-                    deadline: frame.deadline,
-                    data: frame.data,
-                });
+            if let Some(input) = next.and_then(|frame| self.input(frame)) {
+                return Change::Frame(input);
             }
         }
     }

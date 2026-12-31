@@ -199,6 +199,19 @@ impl Client {
             .map_err(file_error)
     }
 
+    /// 房间文件下载失败或取消后仍保留气泡。新下载可能在旧快照交给宿主前就已开始。
+    pub fn download_stopped(&self, transfer: String) -> bool {
+        use bork_engine::FileStatus;
+        let Some(id) = transfer_id(&transfer) else {
+            return false;
+        };
+        self.engine.snapshot().room.as_ref().is_some_and(|room| {
+            room.transfers.iter().any(|file| {
+                file.id == id && matches!(file.status, FileStatus::Failed(_) | FileStatus::Offered)
+            })
+        })
+    }
+
     pub fn watch_video(&self, peer: String) -> Result<Arc<VideoStream>, ClientError> {
         let id = peer
             .parse::<PeerId>()

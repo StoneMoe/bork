@@ -217,7 +217,6 @@ impl Room {
             local.replicas.remove(&peer);
         } else if let Some(i) = self.files.iter().position(|e| e.info.id == id) {
             self.source_left(i, peer, out);
-            self.start_next_receive(peer, out);
         }
     }
 
@@ -225,7 +224,7 @@ impl Room {
         if self.files[i].sources.remove(&peer).is_none() {
             return;
         }
-        self.detach_source(i, peer);
+        self.detach_source(i, peer, out);
         self.sources_changed(i, out);
     }
 }

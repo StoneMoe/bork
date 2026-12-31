@@ -536,6 +536,43 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_first_ping_does_not_hide_the_next_slow_reply() {
+        let (mut room, mut remote, _) = pending();
+        let peer = addr(4000);
+        let second = heartbeat(&mut room, peer);
+        let third = heartbeat(&mut room, peer);
+        // 第一轮丢失。第二轮的回复晚于第三轮发出，仍在故障切换等待期内。
+        let delay = Duration::from_millis(100);
+        room.now += delay;
+        connect(&mut room, &mut remote, peer, &second);
+        assert_eq!(
+            room.members().next().unwrap().rtt,
+            Some(PING_INTERVAL + delay)
+        );
+        receive(&mut room, peer, &pong(&mut remote, &third));
+        assert_eq!(room.members().next().unwrap().rtt, Some(delay));
+    }
+
+    #[test]
+    fn late_tick_includes_the_last_heartbeat_group() {
+        let (mut room, mut remote, _) = pending();
+        let peer = addr(4000);
+        // 加上已有的对端，刚好超过小房间人数，触发分批心跳。
+        for n in 3..3 + topology::SMALL_ROOM_PEERS as u8 {
+            room.initiate(
+                PeerId::from_bytes([n; 16]).unwrap(),
+                Path::Direct(addr(4000 + u16::from(n))),
+            );
+        }
+        // 对端在最后一组。计时器越过下一轮的起点，仍应发出上一轮的常规探测。
+        room.handle(room.next_ping, Input::Tick, &mut vec![]);
+        let late = room.next_ping + Duration::from_millis(10);
+        let ping = ping_at(&mut room, peer, late);
+        connect(&mut room, &mut remote, peer, &ping);
+        assert_eq!(room.members().count(), 1);
+    }
+
+    #[test]
     fn upload_probes_do_not_reconnect_or_replace_a_newer_measurement() {
         let (mut room, mut remote, first) = pending();
         let peer = addr(4000);

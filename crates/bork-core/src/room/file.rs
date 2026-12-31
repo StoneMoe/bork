@@ -525,7 +525,8 @@ impl Room {
     }
 
     fn start_next_receive(&mut self, peer: PeerId, out: &mut Actions) {
-        if self.link(peer).is_none() || self.file_channel_busy(peer, false) {
+        // 短暂失联时也要把已确认的私聊接收请求排入原会话，路径恢复后由可靠通道发出。
+        if !self.peers.get(&peer).is_some_and(Peer::ready) || self.file_channel_busy(peer, false) {
             return;
         }
         // 私聊只能从指定成员下载，优先让它使用刚释放的通道。

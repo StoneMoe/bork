@@ -1,7 +1,10 @@
 //! 使用虚拟时钟推进真实协议，不依赖 sleep 或系统网络。
+#[path = "support/files.rs"]
+mod files;
+
 use bork_core::{Invite, protocol::PeerId, room::*};
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
+use files::TestFiles;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -500,6 +503,29 @@ fn screen_ack_requests_a_fresh_keyframe() {
             (1, Action::Video { unit: 5, .. })
         ]
     ));
+
+    // 短暂失联时宿主仍需找到同一条流，否则会关闭播放器并撤销观看请求。
+    let screen = net.rooms[0].screen().unwrap();
+    net.now += Duration::from_secs(3);
+    net.feed(0, Input::Tick);
+    net.feed(1, Input::Tick);
+    assert!(net.member(1, 0).rtt.is_none());
+    assert_eq!(net.rooms[1].screen_of(identity(0)), Some(screen));
+    assert_eq!(net.rooms[0].screen_paths().copies, 0);
+    net.tick(100);
+    net.feed(0, frame(true));
+    assert!(matches!(&net.flush()[..], [(1, Action::Video { .. })]));
+
+    // 只有观看者这一侧失联时，分享者看不到订阅变化。静止窗口也要重新发出关键帧。
+    net.now += Duration::from_secs(3);
+    net.feed(1, Input::Tick);
+    assert!(net.member(1, 0).rtt.is_none());
+    assert!(net.member(0, 1).rtt.is_some());
+    assert!(
+        net.flush()
+            .iter()
+            .any(|(id, e)| *id == 0 && matches!(e, Action::RequestKeyFrame))
+    );
 }
 
 #[test]
@@ -748,6 +774,7 @@ fn only_accepted_room_files_can_be_served_by_another_member() {
     net.tick(1000);
     let saved = download(&net);
     assert_eq!(saved.status, FileStatus::Completed);
+    net.files.assert_complete(2, public);
     assert_eq!(saved.transferred, saved.size);
     assert!(saved.sharing);
     assert_eq!(net.rooms[2].chat(), &card);
@@ -809,6 +836,30 @@ fn a_partial_room_file_block_can_arrive_slowly_but_cannot_wait_forever() {
         file_statuses(&net.rooms[1]),
         [FileStatus::Failed(FileError::Timeout)]
     );
+}
+
+#[test]
+fn simultaneous_downloads_start_with_different_pieces() {
+    // 1 和 5 单靠各自的 PeerId 会选中同一片。看到同一份成员名单后，首片应当分散。
+    let mut net = Network::with_files(6);
+    let receivers = [1, 2, 5];
+    for (a, b) in [(1, 2), (1, 5), (2, 5)] {
+        net.hint(a, b);
+    }
+    // 只检查首批请求。完整的三人接力交付放在引擎的专项弱网测试中。
+    net.files.read_limit = Some(0);
+    let id = offer_room_file(&mut net, &receivers);
+    for peer in receivers {
+        net.file(peer, FileCommand::Accept(id));
+    }
+    net.tick(100);
+    let pieces: BTreeSet<_> = net
+        .files
+        .reads
+        .iter()
+        .map(|&(_, offset)| offset / PIECE as u64)
+        .collect();
+    assert_eq!(pieces.len(), receivers.len());
 }
 
 #[test]
@@ -895,6 +946,10 @@ fn cancel_and_failed_save_release_room_pieces_before_retry() {
         file_statuses(&net.rooms[1]),
         [FileStatus::Transferring, FileStatus::Queued]
     );
+    // 短暂失联时取消房间下载。恢复原会话后，已确认的私聊仍应继续。
+    net.now += Duration::from_secs(4);
+    net.feed(0, Input::Tick);
+    net.feed(1, Input::Tick);
     net.file(1, FileCommand::Cancel(id));
     net.tick(1000);
     assert!(!has_piece(&net));
@@ -1030,111 +1085,6 @@ fn a_photo_waits_for_bulk_bandwidth_without_delaying_live_text() {
     assert_eq!(net.rooms[1].chat(), net.rooms[2].chat());
 }
 
-// 模拟同一份源文件。每个块内容不同，能识别拼错顺序或把某片写到错误位置。
-#[derive(Default)]
-struct TestFiles {
-    data: Bytes,
-    manifests: usize,
-    reads: Vec<(usize, u64)>,
-    read_limit: Option<usize>,
-    pieces: BTreeSet<(usize, TransferId, u64)>,
-    fail_save: bool,
-}
-
-impl TestFiles {
-    fn piece_digest(data: &[u8]) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        for block in data.chunks(BLOCK) {
-            hash.update(Sha256::digest(block));
-        }
-        hash.finalize().into()
-    }
-
-    fn manifest(&self) -> Bytes {
-        self.data
-            .chunks(PIECE)
-            .flat_map(Self::piece_digest)
-            .collect()
-    }
-
-    fn read(&self, offset: u64, len: usize) -> FileResult {
-        let start = offset as usize;
-        FileResult::Read(self.data.slice(start..start + len))
-    }
-
-    fn hash(&mut self, owner: usize, id: TransferId, share: bool) -> FileResult {
-        let mut root = [0; 32];
-        if share {
-            for offset in (0..self.data.len()).step_by(PIECE) {
-                self.pieces.insert((owner, id, offset as u64));
-            }
-            root = Sha256::digest(self.manifest()).into();
-        }
-        FileResult::Hashed {
-            size: self.data.len() as u64,
-            digest: Sha256::digest(&self.data).into(),
-            root,
-        }
-    }
-
-    fn run(
-        &mut self,
-        owner: usize,
-        id: TransferId,
-        job: FileIo,
-    ) -> Option<Result<FileResult, FileError>> {
-        let result = match job {
-            FileIo::Hash { share } => self.hash(owner, id, share),
-            FileIo::Create { .. } => FileResult::Created,
-            FileIo::Read { offset, len } => self.read(offset, len),
-            FileIo::ReadManifest { .. } => {
-                self.manifests += 1;
-                FileResult::Manifest(self.manifest())
-            }
-            FileIo::ReadShared {
-                source,
-                offset,
-                len,
-            } => {
-                if self.read_limit == Some(self.reads.len()) {
-                    return None;
-                }
-                let piece = offset - offset % PIECE as u64;
-                assert!(
-                    self.pieces.contains(&(owner, source, piece)),
-                    "读取未验证的片"
-                );
-                self.reads.push((owner, offset));
-                self.read(offset, len)
-            }
-            FileIo::Write(_) => FileResult::Written,
-            FileIo::WritePiece {
-                offset,
-                data,
-                expected,
-            } => {
-                let start = offset as usize;
-                let end = (start + PIECE).min(self.data.len());
-                assert_eq!(expected, Self::piece_digest(&data));
-                assert!(data == self.data[start..end]);
-                assert!(self.pieces.insert((owner, id, offset)), "重复写入同一片");
-                FileResult::Written
-            }
-            FileIo::Finalize(_) if self.fail_save => return Some(Err(FileError::Io)),
-            FileIo::Finalize(expected) => {
-                assert_eq!(expected, Sha256::digest(&self.data)[..]);
-                FileResult::Saved
-            }
-            FileIo::Close => {
-                self.pieces
-                    .retain(|&(peer, file, _)| (peer, file) != (owner, id));
-                return None;
-            }
-        };
-        Some(Ok(result))
-    }
-}
-
 struct Network {
     now: Instant,
     rooms: Vec<Room>,
@@ -1160,7 +1110,7 @@ impl Network {
     fn with_files(n: usize) -> Self {
         let mut net = Self::new(n);
         net.simulated_files = true;
-        net.files.data = (0..1024 * 1024).map(|i| (i / BLOCK) as u8).collect();
+        net.files = TestFiles::new(1024 * 1024);
         net
     }
 

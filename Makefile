@@ -1,5 +1,5 @@
 # 桌面构建不需要移动 SDK。各平台在原生环境中构建。
-.PHONY: dev build test check package-mac mobile-bindings android-libs android android-release ios
+.PHONY: dev build test test-network check package-mac mobile-bindings android-libs android android-release ios
 ifdef VERSION
 export BORK_VERSION := $(VERSION)
 endif
@@ -28,6 +28,10 @@ endif
 
 test:
 	cargo test --locked --workspace
+
+test-network:
+	cargo test --locked --release -p bork-engine --lib weak_network -- --ignored --show-output
+	cargo test --locked --release -p bork-core --test room group_load -- --ignored --show-output
 
 check:
 	cargo fmt --all --check

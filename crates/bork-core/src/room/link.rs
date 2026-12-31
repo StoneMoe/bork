@@ -12,15 +12,16 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const PROBE_GRACE: Duration = Duration::from_millis(120);
 // 只限制同一会话中正在等回包的路径。其他地址仍可由发现任务再次发起握手。
 const DIRECT_CHECKS: usize = 4;
+// 故障切换等待期内最多有三轮常规探测，握手时还可能补发一次。
+const PENDING_PINGS: usize = FAILOVER.as_millis().div_ceil(PING_INTERVAL.as_millis()) as usize + 1;
 
 struct PathCheck {
     path: Path,
     since: Instant,
-    ping: Option<(u64, Instant)>,
-    previous_ping: Option<(u64, Instant)>, // 往返超过一个心跳周期时，仍能核对上一轮的回复。
-    upload_ping: Option<(u64, Instant)>,   // 上传和回程复查共用，只能在已确认的主路径上采样。
-    missed_probe: Option<Instant>,         // 最近一次探测超时后重测的时刻，随路径一起更换。
-    rebinding: bool,                       // 只响应通过本会话认证的新源 Ping，不定时向该地址发包。
+    pings: [Option<(u64, Instant)>; PENDING_PINGS], // 最新探测在前。
+    upload_ping: Option<(u64, Instant)>, // 上传和回程复查共用，只能在已确认的主路径上采样。
+    missed_probe: Option<Instant>,       // 最近一次探测超时后重测的时刻，随路径一起更换。
+    rebinding: bool,                     // 只响应通过本会话认证的新源 Ping，不定时向该地址发包。
 }
 
 impl PathCheck {
@@ -28,8 +29,7 @@ impl PathCheck {
         Self {
             path,
             since: now,
-            ping: None,
-            previous_ping: None,
+            pings: [None; PENDING_PINGS],
             upload_ping: None,
             missed_probe: None,
             rebinding: false,
@@ -37,10 +37,7 @@ impl PathCheck {
     }
 
     fn probe(&mut self, session: &mut Session, now: Instant, output: &mut Vec<Outbound>) -> bool {
-        if self
-            .ping
-            .is_some_and(|(_, sent)| now - sent < PING_INTERVAL)
-        {
+        if self.pings[0].is_some_and(|(_, sent)| now - sent < PING_INTERVAL) {
             return false;
         }
         self.send_ping(session, now, output)
@@ -55,30 +52,25 @@ impl PathCheck {
         let Some((seq, packet)) = session.ping() else {
             return false;
         };
-        // 长路径的回复可能跨过两次心跳。给较早的请求留出故障切换等待期，
-        // 否则每个回复都可能刚好在对应的序号被替换后到达。
-        let previous = self.ping.replace((seq, now));
-        if self
-            .previous_ping
-            .is_none_or(|(_, sent)| now - sent >= FAILOVER)
-        {
-            self.previous_ping = previous;
+        // 首轮可能丢失，后续每一轮都需要完整的等待期。
+        self.pings.rotate_right(1);
+        self.pings[0] = Some((seq, now));
+        for ping in &mut self.pings[1..] {
+            ping.take_if(|(_, sent)| now - *sent >= FAILOVER);
         }
         output.push(Outbound::new(self.path, packet));
         true
     }
 
     fn confirm(&mut self, seq: u64) -> Option<Instant> {
-        if let Some((_, sent)) = self.ping.take_if(|(expected, _)| *expected == seq) {
-            // 最新一轮已成功，旧回复不能再更新 RTT 或延长路径寿命。
-            self.previous_ping = None;
-            return Some(sent);
-        }
-        Some(
-            self.previous_ping
-                .take_if(|(expected, _)| *expected == seq)?
-                .1,
-        )
+        let at = self
+            .pings
+            .iter()
+            .position(|p| p.is_some_and(|(s, _)| s == seq))?;
+        let (_, sent) = self.pings[at]?;
+        // 只保留更新的探测，旧回复不能再更新 RTT 或延长路径寿命。
+        self.pings[at..].fill(None);
+        Some(sent)
     }
 }
 
@@ -247,10 +239,10 @@ impl Link {
         now: Instant,
         output: &mut Vec<Outbound>,
     ) {
-        // 补发会把首个请求移到 previous_ping。任意一份回复都能确认路径，
+        // 补发会把首个请求移到第二个位置。任意一份回复都能确认路径，
         // 未确认前再次收到对方的 Ping 也不重复补发。
         if self.path() == path
-            && self.primary.previous_ping.is_none()
+            && self.primary.pings[1].is_none()
             && let Exchange::Ready(session) = &mut self.exchange
         {
             // 这个 Ping 说明响应方发出的 Session Hello 已经到达对端。

@@ -183,6 +183,7 @@ final class MobileHost: NSObject, Host {
 
     func sendFile(room: String, peer: String?) { documents.pickSource(room: room, peer: peer) }
     func pickFolder() { documents.pickFolder() }
+    func downloadStopped(id: String) -> Bool { client.downloadStopped(transfer: id) }
     func showSavedFile(id: String) { documents.showSavedFile(id: id) }
     func watch(peer: String) {
         let player = ScreenPlayer(host: self, peer: peer)

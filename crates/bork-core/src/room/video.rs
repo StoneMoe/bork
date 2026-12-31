@@ -137,7 +137,7 @@ pub struct Screen {
     pub paused: bool, // 上行持续拥塞时保留共享和观看选择，暂停发送画面和系统声音。
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct Viewing {
     pub stream: [u8; 16],     // 对方想从本机收看的共享。全零表示不看。
     pub forward: Vec<PeerId>, // 对方要求本机转发其画面和系统声音的目标。

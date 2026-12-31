@@ -143,7 +143,7 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
                     break
                 }
                 pending.put(id, copy)?.let { old -> scope.launch(work) { old.clean() } }
-                refresh(before, registering = true)
+                refresh(before)
             }
         }
     }
@@ -164,7 +164,7 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         }
     }
 
-    fun refresh(previous: Room?, registering: Boolean = false) {
+    fun refresh(previous: Room?) {
         if (previous != null && previous.id != app.model.roomId) {
             sendingTo = null
             savedFolders.clear()
@@ -177,7 +177,7 @@ internal class Documents(private val app: BorkApplication, private val scope: Co
         val iterator = pending.iterator()
         while (iterator.hasNext()) {
             val (id, copy) = iterator.next()
-            val status = app.model.transferResult(id, previous, registering) ?: continue
+            val status = app.model.transferResult(id, previous) ?: continue
             iterator.remove()
             val tree = copy.destination
             when {

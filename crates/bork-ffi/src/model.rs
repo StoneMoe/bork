@@ -54,12 +54,17 @@ fn room(state: &Snapshot, room: &RoomSnapshot, include_chat: bool) -> Value {
 }
 
 fn message(m: &ChatMessage) -> Value {
-    let author = m.author.to_string();
+    // 固定长度的十六进制让移动端按字符串比较已读位置，顺序与核心的 (sequence, author) 一致。
+    let id = format!(
+        "{:016x}-{}",
+        m.sequence,
+        HEXLOWER.encode(m.author.as_bytes())
+    );
     let (width, height, ready) = m.image.as_ref().map_or((0, 0, true), |image| {
         (image.width, image.height, !image.data.is_empty())
     });
     json!({
-        "id":format!("{author}-{}", m.sequence),"author":author,"nickname":m.nickname.as_ref(),
+        "id":id,"author":m.author.to_string(),"nickname":m.nickname.as_ref(),
         "peer":m.peer.map(|peer| peer.to_string()),
         "sentAt":m.sent_at,"text":m.text.as_ref(),"width":width,"height":height,"ready":ready,
         "file":m.file.map(|id| HEXLOWER.encode(&id.0))
@@ -68,9 +73,9 @@ fn message(m: &ChatMessage) -> Value {
 
 // 快照只带图片尺寸和接收状态。宿主显示图片时才从当前房间读取 JPEG。
 pub(super) fn chat_image(state: &Snapshot, id: &str) -> Option<Vec<u8>> {
-    let (author, sequence) = id.split_once('-')?;
-    let author = author.parse::<PeerId>().ok()?;
-    let sequence = sequence.parse::<u64>().ok()?;
+    let (sequence, author) = id.split_once('-')?;
+    let sequence = u64::from_str_radix(sequence, 16).ok()?;
+    let author = PeerId::from_bytes(HEXLOWER.decode(author.as_bytes()).ok()?.try_into().ok()?)?;
     let message = state
         .room
         .as_ref()?

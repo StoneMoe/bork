@@ -130,6 +130,7 @@ class BorkApplication : Application(), Host {
         activity?.chooseOutput?.launch(null)
     }
 
+    override fun downloadStopped(id: String) = client.downloadStopped(id)
     override fun showSavedFile(id: String) = documents.showSavedFile(id)
 
     override fun watch(peer: String) { video = peer }

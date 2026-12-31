@@ -26,6 +26,7 @@ interface Host {
     fun saveDiagnostics()
     fun sendFile(room: String, peer: String?)
     fun pickFolder()
+    fun downloadStopped(id: String): Boolean
     fun showSavedFile(id: String)
     fun watch(peer: String)
 }
@@ -231,7 +232,6 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
             choosingFolderFor = null
         } else if (state.room?.files != previous.room?.files) {
             if (exports.isNotEmpty()) previous.room?.let(::keepPendingExports)
-            if (old?.chat !== state.room?.chat) preserveReadState(old?.chat.orEmpty())
         }
         if (!inRoom || audioFailed) waitingForMic = false
         if (!inRoom && previous.room != null && state.issue == "network") notifyUser("network")
@@ -286,8 +286,9 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     private val allMessages get() = state.room?.chat.orEmpty()
     val chat get() = allMessages.filter { it.peer == chatPeer }
     private val unreadChats by derivedStateOf {
-        allMessages.asReversed().distinctBy { it.peer }
-            .filter { it.author != roomId && it.id != lastRead[it.peer] }.map { it.peer }
+        // 历史淘汰可能只留下待接收文件。按消息顺序比较，旧文件不会重新变成未读。
+        allMessages.asReversed().asSequence().filter { it.author != roomId }
+            .distinctBy { it.peer }.filter { it.id > lastRead[it.peer].orEmpty() }.map { it.peer }.toList()
     }
     val chatUnread get() = unreadChats.isNotEmpty()
     val unreadElsewhere get() = unreadChats.any { it != chatPeer }
@@ -308,15 +309,6 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
         if (peer != null) member(peer)?.let { privateNames[peer] = it.nickname }
         chatPeer = peer
         changed?.invoke()
-    }
-
-    // 文件记录达到上限时，淘汰已读文件后露出的上一条消息仍然是已读。
-    private fun preserveReadState(before: List<ChatMessage>) {
-        for ((peer, read) in lastRead.toMap()) {
-            if (before.lastOrNull { it.peer == peer }?.id != read) continue
-            val latest = allMessages.lastOrNull { it.peer == peer } ?: continue
-            if (read != latest.id && before.any { it.id == latest.id }) lastRead[peer] = latest.id
-        }
     }
 
     fun memberName(peer: Member) = displayName(peer.id, peer.nickname)
@@ -389,7 +381,7 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
     }
 
     fun readChat(id: String) {
-        if (id == lastRead[chatPeer] || id != allMessages.lastOrNull { it.peer == chatPeer }?.id) return
+        if (id <= lastRead[chatPeer].orEmpty() || id != allMessages.lastOrNull { it.peer == chatPeer }?.id) return
         lastRead[chatPeer] = id
         changed?.invoke()
     }
@@ -469,18 +461,16 @@ class Model(internal val host: Host, snapshot: String, val version: String) {
         exports[id] = if (savedName != null) Export.Saved(savedName) else Export.Retry
         if (savedName == null) notifyUser("saveFailed") else changed?.invoke()
     }
-    // 共享下载取消后会重新变成待下载。只有从传输中退回时才释放目录授权，
-    // 避免在接受命令刚返回、快照还未更新时清理正在使用的文件。
-    fun transferResult(id: String, previous: Room?, registering: Boolean): String? {
+    fun transferResult(id: String, previous: Room?): String? {
         if (previous != null && previous.id != roomId) return "canceled"
         val file = state.room?.files?.find { it.id == id }
-        // 重试命令刚返回时，界面可能还停在上次失败的快照。等本轮通知再清理目标。
-        if (file?.retryable == true && registering) return null
-        if (file?.terminal == true) return file.status
-        if (file != null && !file.incoming) return null
-        val old = previous?.files?.find { it.id == id } ?: return null
-        if (file == null) return "evicted"
-        return if (!registering && !old.incoming) "canceled" else null
+        if (file == null) return if (previous?.files?.any { it.id == id } == true) "evicted" else null
+        // 重试沿用同一文件标识。订阅线程可能仍在解析上次失败或取消的快照，清理新目录前核对引擎状态。
+        if (file.shared && !file.outgoing && (file.incoming || file.status == "failed")) {
+            if (!host.downloadStopped(id)) return null
+            return if (file.incoming) "canceled" else file.status
+        }
+        return file.status.takeIf { file.terminal }
     }
 
     // 快照可以合并。若完成和气泡淘汰发生在同一轮，宿主确认已提交文件后再恢复导出所需的记录。

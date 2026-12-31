@@ -40,6 +40,11 @@ pub use profile::{Language, Locale, Preferences, RecentRoom, Theme, system_langu
 use bork_core::Invite;
 pub use bork_core::{InviteError, protocol::PeerId};
 
+// 语音组包和发送调度跟随同一时钟。弱网测试暂停 Tokio 时间，按模拟链路推进。
+fn now() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RoomError {
     #[error(transparent)]
